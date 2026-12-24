@@ -102,3 +102,21 @@ jobs:
           Write-Host "✓ 32-bit artifacts verified"
           Write-Host "  - $dllPath"
           Write-Host "  - $corkPath"
+
+      - name: Install MinGW (macOS)
+        if: runner.os == 'macOS'
+        run: brew install mingw-w64
+
+      - name: Install MinGW (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-i686
+
+      - name: Lint xtask
+        run: cargo clippy --package xtask --all-targets -- -D warnings
+
+      - name: Verify cargo xtask install
+        shell: bash
+        run: |
+          cargo xtask install --dir "$RUNNER_TEMP/alembic install"
+          "$RUNNER_TEMP/alembic install/alembic" --version
+          test -f "$RUNNER_TEMP/alembic install/cork.exe"

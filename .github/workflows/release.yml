@@ -35,7 +35,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path "release" -Force
           Copy-Item "target/release/desktop.exe" "release/"
-          Copy-Item "target/release/cli.exe" "release/"
+          Copy-Item "target/release/alembic.exe" "release/"
           Copy-Item "target/i686-pc-windows-msvc/release/cork.exe" "release/"
           Copy-Item "target/i686-pc-windows-msvc/release/alembic.dll" "release/"
           Copy-Item "README.md" "release/"
@@ -71,7 +71,7 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/desktop release/
-          cp target/release/cli release/
+          cp target/release/alembic release/
           cp README.md release/
           cp LICENSE release/
 
@@ -106,7 +106,7 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/desktop release/
-          cp target/release/cli release/
+          cp target/release/alembic release/
           cp README.md release/
           cp LICENSE release/
 

@@ -7,6 +7,7 @@ members = [
   "crates/dll",
   "crates/libalembic",
   "crates/tui",
+  "crates/xtask",
 ]
 default-members = [
   "crates/cli",

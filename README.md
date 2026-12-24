@@ -103,6 +103,22 @@ The project is managed as a single Cargo Workspace with four subcrates:
 - Refactor read-heavy shared state from Mutexes to RwLocks. Apparently this is better performance-wise.
 - Hook up tracing/opentelemetry crates instead of the current spotty use of `println!`
 
+## Installing from Source
+
+With the [prerequisites](#prerequisites) in place, run this from a checkout:
+
+```sh
+cargo xtask install
+```
+
+This builds `alembic` (the CLI) and `cork.exe` (the helper it uses to launch the game) and installs both to Cargo's bin directory, usually `~/.cargo/bin`.
+Run it again to update.
+
+- `--dir <DIR>` installs somewhere else. Keep the two files together: `alembic` looks for `cork.exe` next to itself.
+- `--debug` installs debug builds.
+
+On macOS and Linux you also need Wine to launch the game.
+
 ### Prerequisites
 
 This project is written in Rust.
@@ -113,9 +129,12 @@ On Windows, you need the 32-bit MSVC target installed:
 rustup target add i686-pc-windows-msvc
 ```
 
-On Linux, you need the MinGW toolchain for cross-compiling Windows binaries (cork, dll):
+On macOS and Linux, you need the MinGW toolchain for cross-compiling Windows binaries (cork, dll):
 
 ```sh
+# macOS
+brew install mingw-w64
+
 # Debian/Ubuntu
 sudo apt-get install gcc-mingw-w64-i686
 
@@ -123,7 +142,7 @@ sudo apt-get install gcc-mingw-w64-i686
 rustup target add i686-pc-windows-gnu
 ```
 
-Install cargo-make for the build system:
+Install cargo-make for the build system (not needed for `cargo xtask install`):
 
 ```sh
 cargo install cargo-make

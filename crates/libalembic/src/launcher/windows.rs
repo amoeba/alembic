@@ -7,6 +7,7 @@ use std::{
 
 use crate::{
     client_config::WindowsClientConfig,
+    cork::find_cork,
     inject_config::InjectConfig,
     launcher::traits::ClientLauncher,
     settings::{Account, ClientConfigType, ServerInfo},
@@ -18,59 +19,6 @@ pub struct WindowsLauncherImpl {
     server_info: ServerInfo,
     account_info: Account,
     child: Option<Child>,
-}
-
-/// Find cork.exe for native Windows.
-/// Looks for the i686-pc-windows-msvc build since cork must be 32-bit
-/// to inject into 32-bit acclient.exe.
-fn find_cork() -> Result<std::path::PathBuf, std::io::Error> {
-    let exe_path = std::env::current_exe()?;
-    let parent = exe_path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "Cannot determine exe directory",
-        )
-    })?;
-
-    // Strategy 1: Same directory as executable (release/installed)
-    let same_dir = parent.join("cork.exe");
-    if same_dir.exists() {
-        return Ok(same_dir);
-    }
-
-    // Strategy 2: Development mode - look in cargo target directory
-    // e.g., if exe is at target/debug/desktop.exe, look for target/i686-pc-windows-msvc/debug/cork.exe
-    if let Some(target_dir) = parent.parent()
-        && let Some(build_type) = parent.file_name()
-    {
-        // Try same build type first (debug/release)
-        let same_type_path = target_dir
-            .join("i686-pc-windows-msvc")
-            .join(build_type)
-            .join("cork.exe");
-        if same_type_path.exists() {
-            return Ok(same_type_path);
-        }
-
-        // Fall back to opposite build type
-        let other_type = if build_type == "debug" {
-            "release"
-        } else {
-            "debug"
-        };
-        let other_type_path = target_dir
-            .join("i686-pc-windows-msvc")
-            .join(other_type)
-            .join("cork.exe");
-        if other_type_path.exists() {
-            return Ok(other_type_path);
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "cork.exe not found. Expected in same directory as executable or target/i686-pc-windows-msvc/[debug|release]/",
-    ))
 }
 
 impl ClientLauncher for WindowsLauncherImpl {

@@ -7,6 +7,7 @@ use std::{
 
 use crate::{
     client_config::{ClientConfig, WineClientConfig},
+    cork::find_cork,
     inject_config::InjectConfig,
     launcher::traits::ClientLauncher,
     scanner::windows_to_unix_path,
@@ -47,52 +48,7 @@ impl ClientLauncher for WineLauncherImpl {
     fn launch(&mut self) -> Result<NonZero<u32>, std::io::Error> {
         println!("Launching new client via Wine...");
 
-        // Find cork.exe - try multiple locations for dev vs release
-        let cork_path = std::env::current_exe()
-            .ok()
-            .and_then(|exe_path| {
-                let parent = exe_path.parent()?;
-
-                // Strategy 1: Same directory as executable (release/installed)
-                let same_dir = parent.join("cork.exe");
-                if same_dir.exists() {
-                    return Some(same_dir);
-                }
-
-                // Strategy 2: Development mode - look in cargo target directory
-                // e.g., if exe is at target/debug/desktop, look for target/i686-pc-windows-gnu/debug/cork.exe
-                // Try matching build type first (debug/release), then try the other
-                if let Some(target_dir) = parent.parent() {
-                    let build_type = parent.file_name()?; // "debug" or "release"
-
-                    // Try same build type first
-                    let same_type_path = target_dir
-                        .join("i686-pc-windows-gnu")
-                        .join(build_type)
-                        .join("cork.exe");
-                    if same_type_path.exists() {
-                        return Some(same_type_path);
-                    }
-
-                    // Fall back to opposite build type
-                    let other_type = if build_type == "debug" { "release" } else { "debug" };
-                    let other_type_path = target_dir
-                        .join("i686-pc-windows-gnu")
-                        .join(other_type)
-                        .join("cork.exe");
-                    if other_type_path.exists() {
-                        return Some(other_type_path);
-                    }
-                }
-
-                None
-            })
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "cork.exe not found. Expected in same directory as executable or target/i686-pc-windows-gnu/[debug|release]/",
-                )
-            })?;
+        let cork_path = find_cork()?;
 
         let client_exe = self.config.client_path().display().to_string();
         let launch_cmd = &self.config.launch_command;
