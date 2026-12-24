@@ -2,6 +2,7 @@
 
 !include LogicLib.nsh
 !include "MUI2.nsh" # ModernUI
+!include "Win\COM.nsh"
 
 !define APP_NAME "Alembic"
 !define COMP_NAME "Alembic contributors"
@@ -31,6 +32,7 @@
 !define REG_START_MENU "Alembic"
 
 var SM_Folder
+var OldApp # Path of the old desktop app, if this install removed it
 
 VIProductVersion  "${VERSION}"
 VIAddVersionKey "ProductName"  "${APP_NAME}"
@@ -109,6 +111,7 @@ Function RemoveOldApp
         MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not remove the old version of ${APP_NAME}:$\n$R0$\n$\nClose ${APP_NAME} and try again." /SD IDCANCEL IDRETRY +2
         Abort "Could not remove $R0"
     ${Loop}
+    StrCpy $OldApp $R0
 
     # Upgrading with an older installer left the app under its build name too
     Delete "$INSTDIR\desktop.exe"
@@ -126,6 +129,56 @@ Function RemoveOldApp
     !endif
 
     DeleteRegKey ${REG_ROOT} "${REG_OLD_APP_PATH}"
+FunctionEnd
+
+# Point taskbar pins for the removed app to the new one. Pins are the user's own
+# copies of a shortcut, so replacing our shortcuts doesn't update them. This only
+# reaches the pins of the user running the installer.
+Function UpdatePins
+    ${If} $OldApp == ""
+        Return
+    ${EndIf}
+
+    # This installer is 32-bit, and Windows may tell it that a shortcut into
+    # "Program Files" goes to "Program Files (x86)", so accept that path as well
+    StrCpy $R5 $OldApp
+    StrLen $R6 "$PROGRAMFILES64\"
+    StrCpy $R7 $OldApp $R6
+    ${If} $R7 == "$PROGRAMFILES64\"
+        StrCpy $R7 $OldApp "" $R6
+        StrCpy $R5 "$PROGRAMFILES32\$R7"
+    ${EndIf}
+
+    SetShellVarContext current
+    StrCpy $R1 "$QUICKLAUNCH\User Pinned\TaskBar"
+    ${INSTALL_TYPE}
+
+    FindFirst $R2 $R3 "$R1\*.lnk"
+    ${DoWhile} $R3 != ""
+        !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+        ${If} $0 P<> 0
+            ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+            ${If} $1 P<> 0
+                ${IPersistFile::Load} $1 '("$R1\$R3",${STGM_READWRITE}).r2'
+                ${If} $2 = 0
+                    ${IShellLink::GetPath} $0 '(.r3,${NSIS_MAX_STRLEN},0,0)'
+                    ${If} $3 == $OldApp
+                    ${OrIf} $3 == $R5
+                        ${IShellLink::SetPath} $0 '("$INSTDIR\${MAIN_APP_EXE}")'
+                        ${IShellLink::SetWorkingDirectory} $0 '("$INSTDIR")'
+                        ${IShellLink::SetIconLocation} $0 '("$INSTDIR\${MAIN_APP_EXE}",0)'
+                        ${IPersistFile::Save} $1 '("$R1\$R3",1)'
+                        # SHCNE_UPDATEITEM, SHCNF_PATHW
+                        System::Call 'SHELL32::SHChangeNotify(i0x2000,i5,w"$R1\$R3",p0)'
+                    ${EndIf}
+                ${EndIf}
+                ${IUnknown::Release} $1 ""
+            ${EndIf}
+            ${IUnknown::Release} $0 ""
+        ${EndIf}
+        FindNext $R2 $R3
+    ${Loop}
+    FindClose $R2
 FunctionEnd
 
 Section -MainProgram
@@ -152,6 +205,8 @@ Section -MainProgram
     File "${WIN32_BUILD_DIR}\alembic.dll"
     File "..\assets\logo.png"
     Rename "$INSTDIR\alembic.dll" "$INSTDIR\Alembic.dll"
+
+    Call UpdatePins
 SectionEnd
 
 Section -Icons_Reg
