@@ -16,6 +16,11 @@
 !define ICON "../assets/alembic.ico"
 !define BANNER "banner.bmp"
 
+# The desktop app is 64-bit. cork and the DLL have to be 32-bit, like the game
+# client they're injected into.
+!define NATIVE_BUILD_DIR "..\..\..\target\release"
+!define WIN32_BUILD_DIR "..\..\..\target\i686-pc-windows-msvc\release"
+
 !define INSTALL_DIR "$PROGRAMFILES64\${APP_NAME}"
 !define INSTALL_TYPE "SetShellVarContext all"
 !define REG_ROOT "HKLM"
@@ -141,9 +146,11 @@ Section -MainProgram
     SetOverwrite ifnewer
     SetOutPath "$INSTDIR"
 
-    File "/oname=${MAIN_APP_EXE}" "..\..\..\target\i686-pc-windows-msvc\release\desktop.exe"
-    File /r "..\..\..\target\i686-pc-windows-msvc\release\alembic.dll"
-    File /r "..\..\..\target\i686-pc-windows-msvc\release\logo.png"
+    File "/oname=${MAIN_APP_EXE}" "${NATIVE_BUILD_DIR}\desktop.exe"
+    # The app looks for cork.exe next to itself
+    File "${WIN32_BUILD_DIR}\cork.exe"
+    File "${WIN32_BUILD_DIR}\alembic.dll"
+    File "..\assets\logo.png"
     Rename "$INSTDIR\alembic.dll" "$INSTDIR\Alembic.dll"
 SectionEnd
 
