@@ -42,19 +42,7 @@ pub fn inject() -> anyhow::Result<()> {
         }
     };
 
-    // Get cork.exe path
-    let cork_path = std::env::current_exe()
-        .context("Failed to get current executable path")?
-        .parent()
-        .context("Failed to get executable directory")?
-        .join("cork.exe");
-
-    if !cork_path.exists() {
-        bail!(
-            "cork.exe not found at {:?}. Make sure it's built with: cargo build --package cork --target i686-pc-windows-gnu",
-            cork_path
-        );
-    }
+    let cork_path = libalembic::cork::find_cork()?;
 
     println!("Client: {}", wine_config.name);
     if let Some(prefix) = wine_config.launch_command.env.get("WINEPREFIX") {
