@@ -1,5 +1,6 @@
 //! Development tasks for Alembic. Run with `cargo xtask <task>`.
 
+mod build;
 mod install;
 mod mingw;
 mod win32;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "cargo xtask", about = "Development tasks for Alembic")]
@@ -31,18 +32,14 @@ enum Task {
         debug: bool,
     },
 
-    /// Build cork and dll for 32-bit Windows
-    BuildWin32 {
-        /// Build only this package [default: both]
-        #[arg(short, long = "package", value_enum)]
-        packages: Vec<win32::Package>,
+    /// Build Alembic: cork and dll for 32-bit Windows, the rest for this machine
+    Build {
+        /// Build only this package; can be repeated [default: all of them]
+        #[arg(short, long = "package", value_name = "PACKAGE", value_enum)]
+        packages: Vec<build::Package>,
 
-        /// Cargo profile to build with
-        #[arg(long, default_value = "dev")]
-        profile: String,
-
-        /// Same as --profile release
-        #[arg(short, long, conflicts_with = "profile")]
+        /// Make release builds instead of debug builds
+        #[arg(short, long)]
         release: bool,
     },
 }
@@ -50,18 +47,7 @@ enum Task {
 fn main() -> Result<()> {
     match Args::parse().task {
         Task::Install { dir, debug } => install::install(dir, debug),
-        Task::BuildWin32 {
-            packages,
-            profile,
-            release,
-        } => {
-            let packages = if packages.is_empty() {
-                win32::Package::value_variants()
-            } else {
-                &packages
-            };
-            win32::build_win32(packages, if release { "release" } else { &profile })
-        }
+        Task::Build { packages, release } => build::build(&packages, release),
     }
 }
 

@@ -30,9 +30,6 @@ jobs:
         if: runner.os == 'Windows'
         run: rustup target add i686-pc-windows-msvc
 
-      - name: Install cargo-make
-        run: cargo install --locked cargo-make
-
       - name: Cache cargo registry
         uses: actions/cache@v6
         with:
@@ -67,21 +64,15 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install mingw-w64
 
-      - name: Build (Debug, Windows/macOS)
-        if: runner.os != 'Linux'
-        run: cargo make build
-
-      - name: Build (Debug, Linux)
+      - name: Install MinGW (Linux)
         if: runner.os == 'Linux'
-        run: cargo make build-native
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-i686
 
-      - name: Build (Release, Windows/macOS)
-        if: runner.os != 'Linux'
-        run: cargo make build --profile release
+      - name: Build (Debug)
+        run: cargo xtask build
 
-      - name: Build (Release, Linux)
-        if: runner.os == 'Linux'
-        run: cargo make build-native --profile release
+      - name: Build (Release)
+        run: cargo xtask build --release
 
       - name: Run tests
         run: cargo test --verbose
@@ -106,10 +97,6 @@ jobs:
           Write-Host "✓ 32-bit artifacts verified"
           Write-Host "  - $dllPath"
           Write-Host "  - $corkPath"
-
-      - name: Install MinGW (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-i686
 
       - name: Lint xtask
         run: cargo clippy --package xtask --all-targets -- -D warnings

@@ -24,11 +24,8 @@ jobs:
       - name: Add 32-bit Windows target
         run: rustup target add i686-pc-windows-msvc
 
-      - name: Install cargo-make
-        run: cargo install --locked cargo-make
-
       - name: Build release
-        run: cargo make build --profile release
+        run: cargo xtask build --release
 
       - name: Create release directory
         shell: pwsh
