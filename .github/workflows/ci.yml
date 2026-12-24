@@ -63,20 +63,24 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Build (Debug, Windows)
-        if: runner.os == 'Windows'
+      - name: Install MinGW (macOS)
+        if: runner.os == 'macOS'
+        run: brew install mingw-w64
+
+      - name: Build (Debug, Windows/macOS)
+        if: runner.os != 'Linux'
         run: cargo make build
 
-      - name: Build (Debug, macOS/Linux)
-        if: runner.os != 'Windows'
+      - name: Build (Debug, Linux)
+        if: runner.os == 'Linux'
         run: cargo make build-native
 
-      - name: Build (Release, Windows)
-        if: runner.os == 'Windows'
+      - name: Build (Release, Windows/macOS)
+        if: runner.os != 'Linux'
         run: cargo make build --profile release
 
-      - name: Build (Release, macOS/Linux)
-        if: runner.os != 'Windows'
+      - name: Build (Release, Linux)
+        if: runner.os == 'Linux'
         run: cargo make build-native --profile release
 
       - name: Run tests
@@ -102,10 +106,6 @@ jobs:
           Write-Host "✓ 32-bit artifacts verified"
           Write-Host "  - $dllPath"
           Write-Host "  - $corkPath"
-
-      - name: Install MinGW (macOS)
-        if: runner.os == 'macOS'
-        run: brew install mingw-w64
 
       - name: Install MinGW (Linux)
         if: runner.os == 'Linux'

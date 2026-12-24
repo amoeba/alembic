@@ -12,6 +12,17 @@ Install the 32-bit MSVC target:
 rustup target add i686-pc-windows-msvc
 ```
 
+### macOS
+
+Install MinGW toolchain for cross-compiling Windows binaries:
+
+```sh
+brew install mingw-w64
+
+# Add the Rust target
+rustup target add i686-pc-windows-gnu
+```
+
 ### Linux
 
 Install MinGW toolchain for cross-compiling Windows binaries:
@@ -61,6 +72,9 @@ cargo build --target i686-pc-windows-msvc -p cork -p dll
 # Then build native components
 cargo build -p desktop -p cli
 ```
+
+On macOS, build the 32-bit components with `cargo xtask build-win32` instead (add `--release` for release builds).
+Homebrew's MinGW can't link them with plain `cargo build`.
 
 ## Build Artifacts
 

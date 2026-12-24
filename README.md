@@ -187,6 +187,9 @@ cargo build --target i686-pc-windows-msvc -p cork -p dll
 cargo build -p desktop -p cli
 ```
 
+On macOS, build the 32-bit components with `cargo xtask build-win32` instead (add `--release` for release builds).
+Homebrew's MinGW can't link them with plain `cargo build`.
+
 ## Contributing
 
 I'm open to contributions through filing issues, asking questions, or submitting pull requests.

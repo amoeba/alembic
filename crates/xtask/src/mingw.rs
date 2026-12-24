@@ -32,7 +32,7 @@ pub fn rustflags(target_dir: &Path) -> Result<Option<String>> {
             } else {
                 "sudo apt-get install gcc-mingw-w64-i686 (Debian/Ubuntu)"
             };
-            format!("cork needs the 32-bit MinGW compiler. Try: {hint}")
+            format!("cork and dll need the 32-bit MinGW compiler. Try: {hint}")
         })?;
     if !macros.contains("__USING_SJLJ_EXCEPTIONS__") {
         return Ok(None);

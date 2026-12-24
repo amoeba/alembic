@@ -2,12 +2,14 @@
 
 mod install;
 mod mingw;
+mod win32;
 
+use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "cargo xtask", about = "Development tasks for Alembic")]
@@ -28,11 +30,38 @@ enum Task {
         #[arg(long)]
         debug: bool,
     },
+
+    /// Build cork and dll for 32-bit Windows
+    BuildWin32 {
+        /// Build only this package [default: both]
+        #[arg(short, long = "package", value_enum)]
+        packages: Vec<win32::Package>,
+
+        /// Cargo profile to build with
+        #[arg(long, default_value = "dev")]
+        profile: String,
+
+        /// Same as --profile release
+        #[arg(short, long, conflicts_with = "profile")]
+        release: bool,
+    },
 }
 
 fn main() -> Result<()> {
     match Args::parse().task {
         Task::Install { dir, debug } => install::install(dir, debug),
+        Task::BuildWin32 {
+            packages,
+            profile,
+            release,
+        } => {
+            let packages = if packages.is_empty() {
+                win32::Package::value_variants()
+            } else {
+                &packages
+            };
+            win32::build_win32(packages, if release { "release" } else { &profile })
+        }
     }
 }
 
@@ -41,6 +70,13 @@ fn workspace_root() -> &'static Path {
         .ancestors()
         .nth(2)
         .expect("xtask lives two levels below the workspace root")
+}
+
+/// The Cargo that's running this task, set to run in the workspace root.
+fn cargo() -> Command {
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(workspace_root());
+    cmd
 }
 
 /// Run a command, failing if it can't start or exits unsuccessfully.

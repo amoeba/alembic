@@ -6,14 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
-use crate::{mingw, output, run, workspace_root};
-
-/// cork has to be 32-bit to inject into the 32-bit game client.
-const CORK_TARGET: &str = if cfg!(windows) {
-    "i686-pc-windows-msvc"
-} else {
-    "i686-pc-windows-gnu"
-};
+use crate::{run, win32, workspace_root};
 
 pub fn install(dir: Option<PathBuf>, debug: bool) -> Result<()> {
     let dir = match dir {
@@ -23,28 +16,19 @@ pub fn install(dir: Option<PathBuf>, debug: bool) -> Result<()> {
     let target_dir = workspace_root().join("target");
     let profile = if debug { "debug" } else { "release" };
 
-    ensure_cork_target()?;
-    let cork_rustflags = if cfg!(windows) {
-        None
-    } else {
-        mingw::rustflags(&target_dir)?
-    };
+    // Configured first so that a missing toolchain is reported before building.
+    let mut cork = cargo_build("cork", debug, &target_dir);
+    win32::configure(&mut cork)?;
 
     println!("Building alembic ({profile})...");
     run(&mut cargo_build("cli", debug, &target_dir))?;
 
-    println!("Building cork ({profile}, {CORK_TARGET})...");
-    let mut cork = cargo_build("cork", debug, &target_dir);
-    cork.args(["--target", CORK_TARGET]);
-    if let Some(flags) = cork_rustflags {
-        // Unlike RUSTFLAGS, this form allows spaces in paths.
-        cork.env("CARGO_ENCODED_RUSTFLAGS", flags);
-    }
+    println!("Building cork ({profile}, {})...", win32::TARGET);
     run(&mut cork)?;
 
     let alembic = format!("alembic{EXE_SUFFIX}");
     let built = target_dir.join(profile);
-    let built_cork = target_dir.join(CORK_TARGET).join(profile);
+    let built_cork = target_dir.join(win32::TARGET).join(profile);
 
     fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     // Alembic looks for cork.exe next to itself, so they always go together.
@@ -56,9 +40,8 @@ pub fn install(dir: Option<PathBuf>, debug: bool) -> Result<()> {
 }
 
 fn cargo_build(package: &str, debug: bool, target_dir: &Path) -> Command {
-    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.current_dir(workspace_root())
-        .args(["build", "--locked", "--package", package, "--target-dir"])
+    let mut cmd = crate::cargo();
+    cmd.args(["build", "--locked", "--package", package, "--target-dir"])
         .arg(target_dir);
     if !debug {
         cmd.arg("--release");
@@ -74,18 +57,6 @@ fn cargo_bin_dir() -> Result<PathBuf> {
             .join(".cargo"),
     };
     Ok(cargo_home.join("bin"))
-}
-
-/// Make sure the standard library for cork's target is installed.
-fn ensure_cork_target() -> Result<()> {
-    let libdir =
-        output(Command::new("rustc").args(["--print", "target-libdir", "--target", CORK_TARGET]))?;
-    if Path::new(libdir.trim()).is_dir() {
-        return Ok(());
-    }
-    println!("Adding Rust target {CORK_TARGET}...");
-    run(Command::new("rustup").args(["target", "add", CORK_TARGET]))
-        .with_context(|| format!("cork needs the {CORK_TARGET} Rust target"))
 }
 
 /// Copy to a temporary name and rename, rather than writing over the old file:
