@@ -2,8 +2,8 @@
 //!
 //! Rust's standard library for that target uses DWARF exception handling. Some
 //! MinGW packages, Homebrew's included, are built for SJLJ instead, and linking
-//! fails with undefined references to `_Unwind_Resume`. Rust publishes a matching
-//! libgcc_eh in its rust-mingw component, so we link that one when needed.
+//! fails with undefined references to `_Unwind_Resume`. Rust used to publish a
+//! DWARF libgcc_eh in its rust-mingw component, so we link that one when needed.
 
 use std::env;
 use std::fs;
@@ -16,6 +16,11 @@ use crate::{output, run};
 
 const GCC: &str = "i686-w64-mingw32-gcc";
 const TARGET: &str = "i686-pc-windows-gnu";
+
+/// The last Rust release with a rust-mingw component for this target. It doesn't
+/// need to match the installed Rust, as the unwinder's C interface is stable.
+const RUST_MINGW_VERSION: &str = "1.99.0";
+const RUST_MINGW_SHA256: &str = "8ed42873692ebfad20be29695feb6bd10f212cd18f2a8ed8c4ff24ac58d17741";
 
 /// Extra flags for building with the installed MinGW, encoded for
 /// `CARGO_ENCODED_RUSTFLAGS`, or `None` if it works as is.
@@ -56,29 +61,21 @@ fn inherited_rustflags() -> Vec<String> {
     }
 }
 
-/// Download libgcc_eh.a for the current Rust version, returning a directory that
-/// contains only that file so nothing else from MinGW gets overridden.
+/// Download libgcc_eh.a, returning a directory that contains only that file so
+/// nothing else from MinGW gets overridden.
 fn fetch_libgcc_eh(target_dir: &Path) -> Result<PathBuf> {
-    let version = rustc_release()?;
-    if version.contains('-') {
-        bail!(
-            "Your MinGW needs a libgcc_eh matching Rust {version}, which is only \
-             available for stable releases. Try: cargo +stable xtask install"
-        );
-    }
-
     let cache = target_dir
         .join("xtask")
-        .join(format!("rust-mingw-{version}"));
+        .join(format!("rust-mingw-{RUST_MINGW_VERSION}"));
     let lib_dir = cache.join("lib");
     let lib = lib_dir.join("libgcc_eh.a");
     if lib.is_file() {
         return Ok(lib_dir);
     }
 
-    println!("Downloading libgcc_eh for Rust {version} (your MinGW uses SJLJ exceptions)...");
+    println!("Downloading libgcc_eh (your MinGW uses SJLJ exceptions)...");
     fs::create_dir_all(&lib_dir)?;
-    let name = format!("rust-mingw-{version}-{TARGET}");
+    let name = format!("rust-mingw-{RUST_MINGW_VERSION}-{TARGET}");
     let url = format!("https://static.rust-lang.org/dist/{name}.tar.gz");
     let archive = cache.join("rust-mingw.tar.gz");
     run(Command::new("curl")
@@ -86,10 +83,7 @@ fn fetch_libgcc_eh(target_dir: &Path) -> Result<PathBuf> {
         .arg(&archive)
         .arg(&url))?;
 
-    let expected =
-        output(Command::new("curl").args(["-fsSL", "--retry", "3", &format!("{url}.sha256")]))?;
-    let actual = sha256(&archive)?;
-    if expected.split_whitespace().next() != Some(actual.as_str()) {
+    if sha256(&archive)? != RUST_MINGW_SHA256 {
         bail!("Checksum mismatch for {url}");
     }
 
@@ -104,14 +98,6 @@ fn fetch_libgcc_eh(target_dir: &Path) -> Result<PathBuf> {
     fs::remove_dir_all(cache.join(&name)).ok();
     fs::remove_file(&archive).ok();
     Ok(lib_dir)
-}
-
-fn rustc_release() -> Result<String> {
-    output(Command::new("rustc").arg("-vV"))?
-        .lines()
-        .find_map(|line| line.strip_prefix("release: "))
-        .map(str::to_owned)
-        .context("Could not determine the Rust version")
 }
 
 fn sha256(path: &Path) -> Result<String> {
