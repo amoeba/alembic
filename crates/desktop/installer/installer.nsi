@@ -9,14 +9,24 @@
 !define COPYRIGHT "Alembic contributors"
 !define DESCRIPTION "Provides automatic updates for the voxel RPG Veloren."
 !define INSTALLER_NAME "alembic-installer.exe"
-!define MAIN_APP_EXE "alembic.exe"
+# Not alembic.exe: that's the CLI's name, and it must be able to share $INSTDIR
+!define MAIN_APP_EXE "alembic-desktop.exe"
+# What the desktop app was installed as before the CLI took the name
+!define OLD_APP_EXE "alembic.exe"
 !define ICON "../assets/alembic.ico"
 !define BANNER "banner.bmp"
+
+# The desktop app is 64-bit. cork and the DLL have to be 32-bit, like the game
+# client they're injected into.
+!define NATIVE_BUILD_DIR "..\..\..\target\release"
+!define WIN32_BUILD_DIR "..\..\..\target\i686-pc-windows-msvc\release"
 
 !define INSTALL_DIR "$PROGRAMFILES64\${APP_NAME}"
 !define INSTALL_TYPE "SetShellVarContext all"
 !define REG_ROOT "HKLM"
-!define REG_APP_PATH "Software\Microsoft\Windows\CurrentVersion\App Paths\${MAIN_APP_EXE}"
+!define REG_APP_PATHS "Software\Microsoft\Windows\CurrentVersion\App Paths"
+!define REG_APP_PATH "${REG_APP_PATHS}\${MAIN_APP_EXE}"
+!define REG_OLD_APP_PATH "${REG_APP_PATHS}\${OLD_APP_EXE}"
 !define UNINSTALL_PATH "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define REG_START_MENU "Alembic"
 
@@ -35,7 +45,9 @@ Name "${APP_NAME}"
 Caption "${APP_NAME}"
 OutFile "${INSTALLER_NAME}"
 BrandingText "${APP_NAME}"
-InstallDirRegKey "${REG_ROOT}" "${REG_APP_PATH}" ""
+# Find an existing install by its uninstaller, whose name is the same in every
+# version. NSIS strips the file name.
+InstallDirRegKey "${REG_ROOT}" "${UNINSTALL_PATH}" "UninstallString"
 InstallDir "${INSTALL_DIR}"
 
 !define MUI_ICON "${ICON}"
@@ -47,7 +59,7 @@ Click Next to continue."
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "${BANNER}"
 !define MUI_ABORTWARNING
 !define MUI_UNABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Alembic.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${MAIN_APP_EXE}"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -79,6 +91,43 @@ Function UninstallMSI
         DetailPrint "User declined MSI uninstallation"
 FunctionEnd
 
+# Remove a desktop app installed as alembic.exe, so that it isn't mistaken for
+# the CLI. Only that app registered an App Paths key for alembic.exe, so without
+# the key any alembic.exe is the CLI and is left alone.
+Function RemoveOldApp
+    ReadRegStr $R0 ${REG_ROOT} "${REG_OLD_APP_PATH}" ""
+    ${If} $R0 == ""
+        Return
+    ${EndIf}
+
+    ${Do}
+        ClearErrors
+        Delete "$R0"
+        ${IfNot} ${Errors}
+            ${ExitDo}
+        ${EndIf}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not remove the old version of ${APP_NAME}:$\n$R0$\n$\nClose ${APP_NAME} and try again." /SD IDCANCEL IDRETRY +2
+        Abort "Could not remove $R0"
+    ${Loop}
+
+    # Upgrading with an older installer left the app under its build name too
+    Delete "$INSTDIR\desktop.exe"
+
+    # This install may use another Start Menu folder or create no shortcuts, which
+    # would leave the old ones pointing to the removed file
+    Delete "$DESKTOP\${APP_NAME}.lnk"
+    !ifdef REG_START_MENU
+        ReadRegStr $R1 ${REG_ROOT} "${UNINSTALL_PATH}" "${REG_START_MENU}"
+        ${If} $R1 != ""
+            Delete "$SMPROGRAMS\$R1\${APP_NAME}.lnk"
+            Delete "$SMPROGRAMS\$R1\Uninstall ${APP_NAME}.lnk"
+            RmDir "$SMPROGRAMS\$R1"
+        ${EndIf}
+    !endif
+
+    DeleteRegKey ${REG_ROOT} "${REG_OLD_APP_PATH}"
+FunctionEnd
+
 Section -MainProgram
     ${INSTALL_TYPE}
 
@@ -92,13 +141,16 @@ Section -MainProgram
         pop $R0
     ${EndIf}
 
+    Call RemoveOldApp
+
     SetOverwrite ifnewer
     SetOutPath "$INSTDIR"
 
-    File /r "..\..\..\target\i686-pc-windows-msvc\release\desktop.exe"
-    File /r "..\..\..\target\i686-pc-windows-msvc\release\alembic.dll"
-    File /r "..\..\..\target\i686-pc-windows-msvc\release\logo.png"
-    Rename "$INSTDIR\desktop.exe" "$INSTDIR\Alembic.exe"
+    File "/oname=${MAIN_APP_EXE}" "${NATIVE_BUILD_DIR}\desktop.exe"
+    # The app looks for cork.exe next to itself
+    File "${WIN32_BUILD_DIR}\cork.exe"
+    File "${WIN32_BUILD_DIR}\alembic.dll"
+    File "..\assets\logo.png"
     Rename "$INSTDIR\alembic.dll" "$INSTDIR\Alembic.dll"
 SectionEnd
 
