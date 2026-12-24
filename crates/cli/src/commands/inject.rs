@@ -33,8 +33,8 @@ pub fn inject() -> anyhow::Result<()> {
         None => None,
     };
 
-    let dll_path = match dll_config {
-        Some(config) => config.dll_path.display().to_string(),
+    let dll_config = match dll_config {
+        Some(config) => config,
         None => {
             bail!(
                 "No DLL selected. Use 'alembic client dll --client <index> select <dll_index>' to select a DLL for injection."
@@ -48,7 +48,10 @@ pub fn inject() -> anyhow::Result<()> {
     if let Some(prefix) = wine_config.launch_command.env.get("WINEPREFIX") {
         println!("Wine prefix: {}", prefix);
     }
-    println!("DLL: {}", dll_path);
+    println!("DLL: {}", dll_config.dll_path.display());
+    if let Some(func) = &dll_config.startup_function {
+        println!("Function: {}", func);
+    }
     println!("Cork path: {}", cork_path.display());
     println!();
 
@@ -66,25 +69,27 @@ pub fn inject() -> anyhow::Result<()> {
         cmd.env(key, value);
     }
 
-    cmd.arg(cork_path.to_str().context("Invalid cork path")?);
-    cmd.arg("--dll").arg(&dll_path);
+    // Suppress Wine fixme debug spam unless the user explicitly set WINEDEBUG
+    if !launch_cmd.env.contains_key("WINEDEBUG") {
+        cmd.env("WINEDEBUG", "fixme-all");
+    }
 
-    let output = cmd
-        .output()
+    cmd.arg(cork_path.to_str().context("Invalid cork path")?)
+        .arg("inject")
+        .arg("--dll")
+        .arg(&dll_config.dll_path);
+    if let Some(func) = &dll_config.startup_function {
+        cmd.arg("--function").arg(func);
+    }
+
+    // Let cork write straight to the terminal. Capturing its output would delay
+    // it until Wine's background processes, which share the pipes, exit too.
+    let status = cmd
+        .status()
         .context("Failed to execute cork.exe under wine")?;
 
-    println!("Cork output:");
-    println!("{}", String::from_utf8_lossy(&output.stdout));
-
-    if !output.stderr.is_empty() {
-        println!("Cork stderr:");
-        println!("{}", String::from_utf8_lossy(&output.stderr));
+    if !status.success() {
+        bail!("Cork failed to inject the DLL ({status})");
     }
-
-    if output.status.success() {
-        println!("Cork completed successfully");
-        Ok(())
-    } else {
-        bail!("Cork exited with status: {}", output.status);
-    }
+    Ok(())
 }

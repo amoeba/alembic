@@ -9,13 +9,18 @@ use std::ffi::CString;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
+    Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessA, CreateRemoteThread, GetExitCodeThread, INFINITE,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOA, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessA, CreateRemoteThread, GetExitCodeThread, INFINITE, OpenProcess,
+    PROCESS_CREATE_THREAD, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread, STARTUPINFOA, WaitForSingleObject,
 };
 use windows::core::{PCSTR, PSTR};
 
@@ -174,6 +179,87 @@ pub fn launch_without_injection(executable_path: &str, executable_args: &str) ->
     }
 
     Ok(())
+}
+
+/// Find the IDs of all running processes with the given executable name, ignoring case
+pub fn find_processes(executable_name: &str) -> Result<Vec<u32>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .context("Failed to list processes")?;
+    let _guard = HandleGuard(snapshot);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut pids = vec![];
+    let mut next = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while next.is_ok() {
+        if wide_to_string(&entry.szExeFile).eq_ignore_ascii_case(executable_name) {
+            pids.push(entry.th32ProcessID);
+        }
+        next = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+
+    Ok(pids)
+}
+
+/// Check whether a process has already loaded the DLL at the given absolute path
+fn is_dll_loaded(pid: u32, dll_path: &str) -> Result<bool> {
+    let snapshot =
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) }
+            .with_context(|| format!("Failed to list the DLLs loaded in process {pid}"))?;
+    let _guard = HandleGuard(snapshot);
+
+    let mut entry = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut next = unsafe { Module32FirstW(snapshot, &mut entry) };
+    while next.is_ok() {
+        if wide_to_string(&entry.szExePath).eq_ignore_ascii_case(dll_path) {
+            return Ok(true);
+        }
+        next = unsafe { Module32NextW(snapshot, &mut entry) };
+    }
+
+    Ok(false)
+}
+
+/// Convert a null-terminated UTF-16 buffer to a string
+fn wide_to_string(buffer: &[u16]) -> String {
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+/// Inject a DLL into a running process, given its ID
+///
+/// Fails if the process already loaded the DLL: Windows wouldn't load it again,
+/// and calling its startup function twice may not be safe.
+///
+/// # Arguments
+/// * `pid` - ID of the target process
+/// * `dll_path` - Absolute path to the DLL to inject
+/// * `dll_function` - Optional name of a function to execute in the DLL after injection
+pub fn inject_into_pid(pid: u32, dll_path: &str, dll_function: Option<&str>) -> Result<()> {
+    if is_dll_loaded(pid, dll_path)? {
+        anyhow::bail!("Process {pid} has already loaded {dll_path}");
+    }
+
+    let process_handle = unsafe {
+        OpenProcess(
+            PROCESS_CREATE_THREAD
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_READ
+                | PROCESS_VM_WRITE,
+            false,
+            pid,
+        )
+    }
+    .with_context(|| format!("Failed to open process {pid}"))?;
+    let _guard = HandleGuard(process_handle);
+
+    inject_into_process(process_handle, dll_path, dll_function)
 }
 
 /// Inject a DLL into an existing process
