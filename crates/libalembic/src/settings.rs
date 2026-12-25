@@ -446,7 +446,11 @@ impl AlembicSettings {
         };
 
         write_private(config_path, &serde_json::to_string_pretty(&config)?)?;
-        write_private(state_path, &serde_json::to_string_pretty(&state)?)?;
+
+        // State is disposable, so failing to save it isn't fatal
+        if let Err(error) = write_private(state_path, &serde_json::to_string_pretty(&state)?) {
+            eprintln!("Failed to save state to {}: {error}", state_path.display());
+        }
 
         Ok(())
     }
@@ -501,17 +505,11 @@ fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
 /// The contents go to a temporary file that then replaces the original, so a
 /// failed or interrupted write leaves the original intact.
 fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let path = resolve_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    // Write through symlinks instead of replacing them, since config files are
-    // often linked into a dotfiles repo
-    let path = match fs::canonicalize(path) {
-        Ok(resolved) => resolved,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
-        Err(error) => return Err(error.into()),
-    };
     let temp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
 
     let result =
@@ -521,6 +519,27 @@ fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     }
 
     Ok(result?)
+}
+
+/// Find the file to write to, so that saving goes through symlinks instead of
+/// replacing them. Config files are often linked into a dotfiles repo.
+fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+
+    // The file doesn't exist yet, but there may still be links pointing to where
+    // it should be. This ends because canonicalize fails differently for cycles.
+    let mut path = path.to_path_buf();
+    while let Ok(target) = fs::read_link(&path) {
+        path = match path.parent() {
+            Some(parent) => parent.join(target),
+            None => target,
+        };
+    }
+
+    Ok(path)
 }
 
 fn write_new_private(path: &Path, contents: &str) -> io::Result<()> {
@@ -781,6 +800,23 @@ mod tests {
 
         assert!(fs::symlink_metadata(dir.config()).unwrap().is_symlink());
         assert!(fs::read_to_string(&target).unwrap().contains("acclient"));
+
+        // Also when the link's target doesn't exist yet
+        fs::remove_file(&target).unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert!(fs::symlink_metadata(dir.config()).unwrap().is_symlink());
+        assert!(fs::read_to_string(&target).unwrap().contains("acclient"));
+    }
+
+    #[test]
+    fn unwritable_state_does_not_fail_save() {
+        let dir = TestDir::new("unwritable-state");
+        // A file where the state directory should be
+        fs::write(dir.0.join("state"), "").unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert_eq!(dir.load().servers.len(), 1);
     }
 
     #[test]
