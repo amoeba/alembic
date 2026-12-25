@@ -373,7 +373,31 @@ struct StateFile {
     selected_account: Option<usize>,
     /// Selected DLL of each client, in the same order as the config's clients
     #[serde(default)]
-    selected_dlls: Vec<Option<usize>>,
+    selected_dlls: Vec<DllSelection>,
+}
+
+/// Includes which client it's for, so a selection is never applied to a
+/// different client after the config was edited by hand. That could launch the
+/// client with the wrong DLL.
+#[derive(Serialize, Deserialize, Debug)]
+struct DllSelection {
+    client_name: String,
+    client_path: PathBuf,
+    selected_dll: Option<usize>,
+}
+
+impl DllSelection {
+    fn new(client: &ClientConfigType) -> Self {
+        Self {
+            client_name: client.name().to_string(),
+            client_path: client.client_path().to_path_buf(),
+            selected_dll: client.selected_dll(),
+        }
+    }
+
+    fn is_for(&self, client: &ClientConfigType) -> bool {
+        self.client_name == client.name() && self.client_path == client.client_path()
+    }
 }
 
 impl AlembicSettings {
@@ -392,6 +416,12 @@ impl AlembicSettings {
 
         if !fs::exists(config_path)? {
             settings.save_to(config_path, state_path)?;
+        } else if let Err(error) = restrict_to_owner(config_path) {
+            // Not fatal, since the config may be on a read-only file system
+            eprintln!(
+                "Failed to restrict access to {}: {error}",
+                config_path.display()
+            );
         }
 
         Ok(settings)
@@ -442,7 +472,7 @@ impl AlembicSettings {
             selected_client: self.selected_client,
             selected_server: self.selected_server,
             selected_account: self.selected_account,
-            selected_dlls: self.clients.iter().map(|c| c.selected_dll()).collect(),
+            selected_dlls: self.clients.iter().map(DllSelection::new).collect(),
         };
 
         write_private(config_path, &serde_json::to_string_pretty(&config)?)?;
@@ -470,11 +500,9 @@ impl AlembicSettings {
         let valid = |index: Option<usize>, len: usize| index.filter(|i| *i < len);
 
         let mut clients = config.clients;
-        // A different number of clients means the DLL selections no longer line up,
-        // and applying them could launch a client with the wrong DLL.
-        if clients.len() == state.selected_dlls.len() {
-            for (client, selected) in clients.iter_mut().zip(state.selected_dlls) {
-                *client.selected_dll_mut() = valid(selected, client.dlls().len());
+        for (client, selection) in clients.iter_mut().zip(state.selected_dlls) {
+            if selection.is_for(client) {
+                *client.selected_dll_mut() = valid(selection.selected_dll, client.dlls().len());
             }
         }
 
@@ -519,6 +547,23 @@ fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     }
 
     Ok(result?)
+}
+
+/// Tighten a config that was created by hand or by an older version
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Find the file to write to, so that saving goes through symlinks instead of
@@ -739,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_dll_round_trips_unless_clients_changed() {
+    fn selected_dll_round_trips_unless_client_changed() {
         let dir = TestDir::new("dll");
         let mut settings = sample();
         settings.add_dll_to_client(
@@ -755,10 +800,10 @@ mod tests {
 
         assert_eq!(dir.load().clients[0].selected_dll(), Some(0));
 
-        // Adding a client to the config alone makes the selections ambiguous
+        // Replacing the client in the config alone must not transfer its selection
         let mut config: ConfigFile =
             serde_json::from_str(&fs::read_to_string(dir.config()).unwrap()).unwrap();
-        config.clients.push(config.clients[0].clone());
+        *config.clients[0].name_mut() = "Other".to_string();
         fs::write(dir.config(), serde_json::to_string(&config).unwrap()).unwrap();
 
         assert_eq!(dir.load().clients[0].selected_dll(), None);
@@ -766,17 +811,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn save_restricts_existing_config_to_owner() {
+    fn existing_config_is_restricted_to_owner() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TestDir::new("mode");
-        fs::create_dir_all(dir.config().parent().unwrap()).unwrap();
-        fs::write(dir.config(), "{}").unwrap();
-        fs::set_permissions(dir.config(), PermissionsExt::from_mode(0o644)).unwrap();
-        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        let set_mode = || fs::set_permissions(dir.config(), PermissionsExt::from_mode(0o644));
+        let mode = || fs::metadata(dir.config()).unwrap().permissions().mode() & 0o777;
 
-        let mode = fs::metadata(dir.config()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        set_mode().unwrap();
+        AlembicSettings::load_or_create(&dir.config(), &dir.state()).unwrap();
+        assert_eq!(mode(), 0o600);
+
+        set_mode().unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]
