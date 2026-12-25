@@ -15,8 +15,9 @@ pub struct WineClientConfig {
     /// DLL configurations for this client
     #[serde(default)]
     pub dlls: Vec<InjectConfig>,
-    /// Index of the currently selected DLL for this client
-    #[serde(default)]
+    /// Index of the currently selected DLL for this client. This is state, not
+    /// config, so it's persisted separately. See `settings::StateFile`.
+    #[serde(skip)]
     pub selected_dll: Option<usize>,
 }
 
