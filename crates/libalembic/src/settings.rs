@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use std::ffi::OsString;
 use std::{
     fs,
     io::{self, Write},
@@ -377,16 +379,22 @@ struct StateFile {
 impl AlembicSettings {
     /// Load from disk, creating the files with defaults if there's no config yet
     pub fn load(&mut self) -> anyhow::Result<()> {
-        let config_path = get_settings_dir()?.join(SETTINGS_FILE_NAME);
-        let state_path = get_state_dir()?.join(STATE_FILE_NAME);
-
-        *self = Self::load_from(&config_path, &state_path)?;
-
-        if !fs::exists(&config_path)? {
-            self.save_to(&config_path, &state_path)?;
-        }
+        *self = Self::load_or_create(
+            &get_settings_dir()?.join(SETTINGS_FILE_NAME),
+            &get_state_dir()?.join(STATE_FILE_NAME),
+        )?;
 
         Ok(())
+    }
+
+    fn load_or_create(config_path: &Path, state_path: &Path) -> anyhow::Result<Self> {
+        let settings = Self::load_from(config_path, state_path)?;
+
+        if !fs::exists(config_path)? {
+            settings.save_to(config_path, state_path)?;
+        }
+
+        Ok(settings)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -458,8 +466,12 @@ impl AlembicSettings {
         let valid = |index: Option<usize>, len: usize| index.filter(|i| *i < len);
 
         let mut clients = config.clients;
-        for (client, selected) in clients.iter_mut().zip(state.selected_dlls) {
-            *client.selected_dll_mut() = valid(selected, client.dlls().len());
+        // A different number of clients means the DLL selections no longer line up,
+        // and applying them could launch a client with the wrong DLL.
+        if clients.len() == state.selected_dlls.len() {
+            for (client, selected) in clients.iter_mut().zip(state.selected_dlls) {
+                *client.selected_dll_mut() = valid(selected, client.dlls().len());
+            }
         }
 
         AlembicSettings {
@@ -483,27 +495,43 @@ fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
-/// Write a file only its owner can access on Unix, creating parent directories
-/// as needed. The config holds plaintext account passwords.
+/// Atomically write a file only its owner can access on Unix, creating parent
+/// directories as needed. The config holds plaintext account passwords.
+///
+/// The contents go to a temporary file that then replaces the original, so a
+/// failed or interrupted write leaves the original intact.
 fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
+    // Write through symlinks instead of replacing them, since config files are
+    // often linked into a dotfiles repo
+    let path = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error.into()),
+    };
+    let temp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
+
+    let result =
+        write_new_private(&temp_path, contents).and_then(|_| fs::rename(&temp_path, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    Ok(result?)
+}
+
+fn write_new_private(path: &Path, contents: &str) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 
     let mut file = options.open(path)?;
-
-    // The mode above only applies to new files, so tighten existing ones too
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-
     file.write_all(contents.as_bytes())?;
-
-    Ok(())
+    file.sync_all()
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -534,7 +562,7 @@ pub fn get_settings_dir() -> anyhow::Result<PathBuf> {
     let base_dirs = get_base_dirs()?;
 
     #[cfg(target_os = "macos")]
-    let dir = xdg_dir("XDG_CONFIG_HOME", &base_dirs, ".config");
+    let dir = xdg_config_dir(|var| std::env::var_os(var), base_dirs.home_dir());
     #[cfg(not(target_os = "macos"))]
     let dir = base_dirs.config_dir();
 
@@ -545,7 +573,7 @@ pub fn get_state_dir() -> anyhow::Result<PathBuf> {
     let base_dirs = get_base_dirs()?;
 
     #[cfg(target_os = "macos")]
-    let dir = xdg_dir("XDG_STATE_HOME", &base_dirs, ".local/state");
+    let dir = xdg_state_dir(|var| std::env::var_os(var), base_dirs.home_dir());
     // Windows has no state directory, so use %LOCALAPPDATA%
     #[cfg(not(target_os = "macos"))]
     let dir = base_dirs
@@ -556,13 +584,18 @@ pub fn get_state_dir() -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn xdg_dir(var: &str, base_dirs: &BaseDirs, default: &str) -> PathBuf {
-    resolve_xdg_dir(std::env::var_os(var), base_dirs.home_dir(), default)
+fn xdg_config_dir(env: impl Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    resolve_xdg_dir(env("XDG_CONFIG_HOME"), home, ".config")
+}
+
+#[cfg(target_os = "macos")]
+fn xdg_state_dir(env: impl Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    resolve_xdg_dir(env("XDG_STATE_HOME"), home, ".local/state")
 }
 
 /// Per the spec, an unset, empty, or relative value falls back to the default.
 #[cfg(target_os = "macos")]
-fn resolve_xdg_dir(value: Option<std::ffi::OsString>, home: &Path, default: &str) -> PathBuf {
+fn resolve_xdg_dir(value: Option<OsString>, home: &Path, default: &str) -> PathBuf {
     value
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -687,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_dll_round_trips() {
+    fn selected_dll_round_trips_unless_clients_changed() {
         let dir = TestDir::new("dll");
         let mut settings = sample();
         settings.add_dll_to_client(
@@ -702,6 +735,14 @@ mod tests {
         settings.save_to(&dir.config(), &dir.state()).unwrap();
 
         assert_eq!(dir.load().clients[0].selected_dll(), Some(0));
+
+        // Adding a client to the config alone makes the selections ambiguous
+        let mut config: ConfigFile =
+            serde_json::from_str(&fs::read_to_string(dir.config()).unwrap()).unwrap();
+        config.clients.push(config.clients[0].clone());
+        fs::write(dir.config(), serde_json::to_string(&config).unwrap()).unwrap();
+
+        assert_eq!(dir.load().clients[0].selected_dll(), None);
     }
 
     #[cfg(unix)]
@@ -717,6 +758,67 @@ mod tests {
 
         let mode = fs::metadata(dir.config()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn first_load_creates_both_files() {
+        let dir = TestDir::new("first-load");
+        AlembicSettings::load_or_create(&dir.config(), &dir.state()).unwrap();
+
+        assert!(dir.config().exists());
+        assert!(dir.state().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_symlinks() {
+        let dir = TestDir::new("symlink");
+        let target = dir.0.join("dotfiles.json");
+        fs::write(&target, "{}").unwrap();
+        fs::create_dir_all(dir.config().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, dir.config()).unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert!(fs::symlink_metadata(dir.config()).unwrap().is_symlink());
+        assert!(fs::read_to_string(&target).unwrap().contains("acclient"));
+    }
+
+    #[test]
+    fn failed_save_keeps_existing_config() {
+        let dir = TestDir::new("failed-save");
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        let before = fs::read_to_string(dir.config()).unwrap();
+
+        // Block the temporary file by putting a directory in its place
+        let temp_path = fs::canonicalize(dir.config())
+            .unwrap()
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::create_dir(&temp_path).unwrap();
+
+        assert!(
+            AlembicSettings::new()
+                .save_to(&dir.config(), &dir.state())
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(dir.config()).unwrap(), before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn xdg_dirs_use_their_own_variables() {
+        let home = Path::new("/Users/me");
+        let env = |var: &str| Some(OsString::from(format!("/env/{var}")));
+
+        assert_eq!(xdg_config_dir(env, home), Path::new("/env/XDG_CONFIG_HOME"));
+        assert_eq!(xdg_state_dir(env, home), Path::new("/env/XDG_STATE_HOME"));
+        assert_eq!(
+            xdg_config_dir(|_| None, home),
+            Path::new("/Users/me/.config")
+        );
+        assert_eq!(
+            xdg_state_dir(|_| None, home),
+            Path::new("/Users/me/.local/state")
+        );
     }
 
     #[cfg(target_os = "macos")]
