@@ -83,6 +83,15 @@ See the [Alembic Walkthrough](https://www.youtube.com/watch?v=Q9_YcRT3qpg) to se
   - [x] Networking
 - [x] NSIS-based installer
 
+## Settings
+
+Your clients, servers, and accounts are stored in `config.json`. Account passwords are stored in plain text, so be careful about sharing this file. What Alembic remembers between runs, such as your current selections, is stored in `state.json`, which is safe to delete.
+
+| Platform        | `config.json`                                     | `state.json`                                          |
+| --------------- | ------------------------------------------------- | ----------------------------------------------------- |
+| Linux and macOS | `$XDG_CONFIG_HOME/Alembic` or `~/.config/Alembic` | `$XDG_STATE_HOME/Alembic` or `~/.local/state/Alembic` |
+| Windows         | `%APPDATA%\Alembic`                               | `%LOCALAPPDATA%\Alembic`                              |
+
 ## Source Code
 
 The project is managed as a single Cargo Workspace with four subcrates:

@@ -1,6 +1,9 @@
+#[cfg(target_os = "macos")]
+use std::ffi::OsString;
 use std::{
     fs,
-    path::PathBuf,
+    io::{self, Write},
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -125,6 +128,8 @@ impl std::fmt::Display for ClientConfigType {
 const SETTINGS_VERSION: u32 = 1;
 const SETTINGS_DIR_NAME: &str = "Alembic";
 const SETTINGS_FILE_NAME: &str = "config.json";
+const STATE_VERSION: u32 = 1;
+const STATE_FILE_NAME: &str = "state.json";
 #[allow(dead_code)]
 const ENV_PREFIX: &str = "ALEMBIC";
 
@@ -138,7 +143,8 @@ static SETTINGS: Lazy<SettingsManager> =
 
 impl SettingsManager {
     pub fn new() -> anyhow::Result<Self> {
-        let loaded_settings = ensure_settings()?;
+        let mut loaded_settings = AlembicSettings::new();
+        loaded_settings.load()?;
 
         Ok(Self {
             settings: Arc::new(RwLock::new(loaded_settings)),
@@ -146,13 +152,7 @@ impl SettingsManager {
     }
 
     pub fn save() -> anyhow::Result<()> {
-        let settings_path = ensure_settings_file()?;
-
-        let settings = SETTINGS.settings.read().unwrap();
-        let serialized = serde_json::to_string_pretty(&*settings)?;
-        fs::write(settings_path, serialized)?;
-
-        Ok(())
+        SETTINGS.settings.read().unwrap().save()
     }
 
     pub fn get<T, F>(f: F) -> T
@@ -168,16 +168,9 @@ impl SettingsManager {
     where
         F: FnOnce(&mut AlembicSettings),
     {
-        let settings_path = ensure_settings_file()?;
-
-        let serialized = {
-            let mut settings = SETTINGS.settings.write().unwrap();
-            f(&mut settings);
-            serde_json::to_string_pretty(&*settings)?
-        }; // Write lock is released here
-
-        fs::write(settings_path, serialized)?;
-        Ok(())
+        let mut settings = SETTINGS.settings.write().unwrap();
+        f(&mut settings);
+        settings.save()
     }
 
     pub fn to_string() -> Result<std::string::String, serde_json::Error> {
@@ -186,6 +179,8 @@ impl SettingsManager {
     }
 }
 
+/// All settings, as used in memory. On disk these are split into [`ConfigFile`]
+/// and [`StateFile`].
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AlembicSettings {
     pub version: u32,
@@ -352,19 +347,255 @@ impl AlembicSettings {
     }
 }
 
+/// What the user set up. Stored in the config directory.
+#[derive(Serialize, Deserialize, Debug)]
+struct ConfigFile {
+    version: u32,
+    #[serde(default)]
+    clients: Vec<ClientConfigType>,
+    #[serde(default)]
+    servers: Vec<ServerInfo>,
+    #[serde(default)]
+    accounts: Vec<Account>,
+}
+
+/// What the app remembers between runs. Stored in the state directory and safe
+/// to delete.
+#[derive(Serialize, Deserialize, Debug)]
+struct StateFile {
+    version: u32,
+    is_configured: bool,
+    #[serde(default)]
+    selected_client: Option<usize>,
+    #[serde(default)]
+    selected_server: Option<usize>,
+    #[serde(default)]
+    selected_account: Option<usize>,
+    /// Selected DLL of each client, in the same order as the config's clients
+    #[serde(default)]
+    selected_dlls: Vec<DllSelection>,
+}
+
+/// Includes which client it's for, so a selection is never applied to a
+/// different client after the config was edited by hand. That could launch the
+/// client with the wrong DLL.
+#[derive(Serialize, Deserialize, Debug)]
+struct DllSelection {
+    client_name: String,
+    client_path: PathBuf,
+    selected_dll: Option<usize>,
+}
+
+impl DllSelection {
+    fn new(client: &ClientConfigType) -> Self {
+        Self {
+            client_name: client.name().to_string(),
+            client_path: client.client_path().to_path_buf(),
+            selected_dll: client.selected_dll(),
+        }
+    }
+
+    fn is_for(&self, client: &ClientConfigType) -> bool {
+        self.client_name == client.name() && self.client_path == client.client_path()
+    }
+}
+
 impl AlembicSettings {
+    /// Load from disk, creating the files with defaults if there's no config yet
     pub fn load(&mut self) -> anyhow::Result<()> {
-        let path = ensure_settings_file()?;
-        let file_contents = fs::read_to_string(path)?;
-        *self = serde_json::from_str(&file_contents)?;
+        *self = Self::load_or_create(
+            &get_settings_dir()?.join(SETTINGS_FILE_NAME),
+            &get_state_dir()?.join(STATE_FILE_NAME),
+        )?;
+
         Ok(())
     }
 
-    pub fn save(&self) -> anyhow::Result<()> {
-        let settings_file_path = ensure_settings_file()?;
-        let serialized = serde_json::to_string_pretty(&self)?;
-        Ok(fs::write(&settings_file_path, serialized)?)
+    fn load_or_create(config_path: &Path, state_path: &Path) -> anyhow::Result<Self> {
+        let settings = Self::load_from(config_path, state_path)?;
+
+        if !fs::exists(config_path)? {
+            settings.save_to(config_path, state_path)?;
+        } else if let Err(error) = restrict_to_owner(config_path) {
+            // Not fatal, since the config may be on a read-only file system
+            eprintln!(
+                "Failed to restrict access to {}: {error}",
+                config_path.display()
+            );
+        }
+
+        Ok(settings)
     }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(
+            &get_settings_dir()?.join(SETTINGS_FILE_NAME),
+            &get_state_dir()?.join(STATE_FILE_NAME),
+        )
+    }
+
+    fn load_from(config_path: &Path, state_path: &Path) -> anyhow::Result<Self> {
+        let config = match read_if_exists(config_path)? {
+            Some(contents) => serde_json::from_str(&contents)?,
+            None => ConfigFile {
+                version: SETTINGS_VERSION,
+                clients: vec![],
+                servers: vec![],
+                accounts: vec![],
+            },
+        };
+
+        // State is disposable, so an unreadable file shouldn't stop us starting
+        let state = read_if_exists(state_path)
+            .and_then(|contents| Ok(contents.map(|c| serde_json::from_str(&c)).transpose()?))
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "Ignoring invalid state file {}: {error}",
+                    state_path.display()
+                );
+                None
+            });
+
+        Ok(Self::from_files(config, state))
+    }
+
+    fn save_to(&self, config_path: &Path, state_path: &Path) -> anyhow::Result<()> {
+        let config = ConfigFile {
+            version: self.version,
+            clients: self.clients.clone(),
+            servers: self.servers.clone(),
+            accounts: self.accounts.clone(),
+        };
+        let state = StateFile {
+            version: STATE_VERSION,
+            is_configured: self.is_configured,
+            selected_client: self.selected_client,
+            selected_server: self.selected_server,
+            selected_account: self.selected_account,
+            selected_dlls: self.clients.iter().map(DllSelection::new).collect(),
+        };
+
+        write_private(config_path, &serde_json::to_string_pretty(&config)?)?;
+
+        // State is disposable, so failing to save it isn't fatal
+        if let Err(error) = write_private(state_path, &serde_json::to_string_pretty(&state)?) {
+            eprintln!("Failed to save state to {}: {error}", state_path.display());
+        }
+
+        Ok(())
+    }
+
+    fn from_files(config: ConfigFile, state: Option<StateFile>) -> Self {
+        let state = state.unwrap_or_else(|| StateFile {
+            version: STATE_VERSION,
+            is_configured: !config.clients.is_empty(),
+            selected_client: None,
+            selected_server: None,
+            selected_account: None,
+            selected_dlls: vec![],
+        });
+
+        // The files can change independently, so drop selections that no longer
+        // point at anything.
+        let valid = |index: Option<usize>, len: usize| index.filter(|i| *i < len);
+
+        let mut clients = config.clients;
+        for (client, selection) in clients.iter_mut().zip(state.selected_dlls) {
+            if selection.is_for(client) {
+                *client.selected_dll_mut() = valid(selection.selected_dll, client.dlls().len());
+            }
+        }
+
+        AlembicSettings {
+            version: config.version,
+            is_configured: state.is_configured,
+            selected_client: valid(state.selected_client, clients.len()),
+            selected_server: valid(state.selected_server, config.servers.len()),
+            selected_account: valid(state.selected_account, config.accounts.len()),
+            clients,
+            servers: config.servers,
+            accounts: config.accounts,
+        }
+    }
+}
+
+fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Atomically write a file only its owner can access on Unix, creating parent
+/// directories as needed. The config holds plaintext account passwords.
+///
+/// The contents go to a temporary file that then replaces the original, so a
+/// failed or interrupted write leaves the original intact.
+fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let path = resolve_symlinks(path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let temp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
+
+    let result =
+        write_new_private(&temp_path, contents).and_then(|_| fs::rename(&temp_path, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    Ok(result?)
+}
+
+/// Tighten a config that was created by hand or by an older version
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Find the file to write to, so that saving goes through symlinks instead of
+/// replacing them. Config files are often linked into a dotfiles repo.
+fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
+    }
+
+    // The file doesn't exist yet, but there may still be links pointing to where
+    // it should be. This ends because canonicalize fails differently for cycles.
+    let mut path = path.to_path_buf();
+    while let Ok(target) = fs::read_link(&path) {
+        path = match path.parent() {
+            Some(parent) => parent.join(target),
+            None => target,
+        };
+    }
+
+    Ok(path)
+}
+
+fn write_new_private(path: &Path, contents: &str) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -381,42 +612,314 @@ pub struct Account {
     pub password: String,
 }
 
+fn get_base_dirs() -> anyhow::Result<BaseDirs> {
+    match BaseDirs::new() {
+        Some(dirs) => Ok(dirs),
+        None => bail!("Failed to get BaseDirs. Can't locate settings."),
+    }
+}
+
+// `directories` maps everything to ~/Library/Application Support on macOS. We
+// follow the XDG Base Directory spec there instead, same as on Linux.
+
 pub fn get_settings_dir() -> anyhow::Result<PathBuf> {
-    let base_dir = match BaseDirs::new() {
-        Some(dir) => dir,
-        None => {
-            bail!("Failed to get BaseDirs. Not loading existing settings.");
+    let base_dirs = get_base_dirs()?;
+
+    #[cfg(target_os = "macos")]
+    let dir = xdg_config_dir(|var| std::env::var_os(var), base_dirs.home_dir());
+    #[cfg(not(target_os = "macos"))]
+    let dir = base_dirs.config_dir();
+
+    Ok(dir.join(SETTINGS_DIR_NAME))
+}
+
+pub fn get_state_dir() -> anyhow::Result<PathBuf> {
+    let base_dirs = get_base_dirs()?;
+
+    #[cfg(target_os = "macos")]
+    let dir = xdg_state_dir(|var| std::env::var_os(var), base_dirs.home_dir());
+    // Windows has no state directory, so use %LOCALAPPDATA%
+    #[cfg(not(target_os = "macos"))]
+    let dir = base_dirs
+        .state_dir()
+        .unwrap_or_else(|| base_dirs.data_local_dir());
+
+    Ok(dir.join(SETTINGS_DIR_NAME))
+}
+
+#[cfg(target_os = "macos")]
+fn xdg_config_dir(env: impl Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    resolve_xdg_dir(env("XDG_CONFIG_HOME"), home, ".config")
+}
+
+#[cfg(target_os = "macos")]
+fn xdg_state_dir(env: impl Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    resolve_xdg_dir(env("XDG_STATE_HOME"), home, ".local/state")
+}
+
+/// Per the spec, an unset, empty, or relative value falls back to the default.
+#[cfg(target_os = "macos")]
+fn resolve_xdg_dir(value: Option<OsString>, home: &Path, default: &str) -> PathBuf {
+    value
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Temp directory that's removed on drop
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("alembic-settings-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
         }
-    };
 
-    Ok(base_dir.config_dir().join(SETTINGS_DIR_NAME))
-}
+        fn config(&self) -> PathBuf {
+            self.0.join("config/config.json")
+        }
 
-fn ensure_settings_dir() -> anyhow::Result<PathBuf> {
-    let settings_dir = get_settings_dir()?;
-    fs::create_dir_all(&settings_dir)?;
+        fn state(&self) -> PathBuf {
+            self.0.join("state/state.json")
+        }
 
-    Ok(settings_dir)
-}
-
-fn ensure_settings_file() -> anyhow::Result<PathBuf> {
-    let dir = ensure_settings_dir()?;
-    let settings_file_path = dir.join(SETTINGS_FILE_NAME);
-
-    if fs::exists(&settings_file_path)? {
-        return Ok(settings_file_path);
+        fn load(&self) -> AlembicSettings {
+            AlembicSettings::load_from(&self.config(), &self.state()).unwrap()
+        }
     }
 
-    let serialized = serde_json::to_string_pretty(&AlembicSettings::new())?;
-    fs::write(&settings_file_path, serialized)?;
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
-    Ok(settings_file_path)
-}
+    fn sample() -> AlembicSettings {
+        let config: ConfigFile = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "clients": [{
+                "type": "windows",
+                "name": "AC",
+                "client_path": "C:\\AC\\acclient.exe",
+            }],
+            "servers": [{ "name": "s", "hostname": "h", "port": "9000" }],
+            "accounts": [{ "server_index": 0, "username": "u", "password": "p" }],
+        }))
+        .unwrap();
 
-fn ensure_settings() -> anyhow::Result<AlembicSettings> {
-    let path = ensure_settings_file()?;
-    let contents = fs::read_to_string(path)?;
-    let settings = serde_json::from_str(&contents)?;
+        let mut settings = AlembicSettings::from_files(config, None);
+        settings.selected_client = Some(0);
+        settings.selected_server = Some(0);
+        settings.selected_account = Some(0);
+        settings
+    }
 
-    Ok(settings)
+    #[test]
+    fn round_trip_keeps_state_out_of_config() {
+        let dir = TestDir::new("round-trip");
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        let config = fs::read_to_string(dir.config()).unwrap();
+        assert!(!config.contains("selected") && !config.contains("is_configured"));
+        assert!(
+            !fs::read_to_string(dir.state())
+                .unwrap()
+                .contains("password")
+        );
+
+        let loaded = dir.load();
+        assert!(loaded.is_configured);
+        assert_eq!(loaded.selected_client, Some(0));
+        assert_eq!(loaded.selected_server, Some(0));
+        assert_eq!(loaded.selected_account, Some(0));
+        assert_eq!(loaded.accounts[0].password, "p");
+    }
+
+    #[test]
+    fn missing_or_invalid_state_resets_selections() {
+        let dir = TestDir::new("bad-state");
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        fs::write(dir.state(), "not json").unwrap();
+        let invalid = dir.load();
+        fs::remove_file(dir.state()).unwrap();
+        let missing = dir.load();
+
+        for loaded in [invalid, missing] {
+            assert!(loaded.is_configured);
+            assert_eq!(loaded.selected_client, None);
+            assert_eq!(loaded.servers.len(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_files_load_as_unconfigured() {
+        let loaded = TestDir::new("missing").load();
+        assert!(!loaded.is_configured);
+        assert!(loaded.clients.is_empty());
+    }
+
+    #[test]
+    fn out_of_range_selections_are_dropped() {
+        let dir = TestDir::new("stale");
+        let mut settings = sample();
+        settings.selected_client = Some(1);
+        settings.selected_server = Some(1);
+        settings.selected_account = Some(1);
+        // The sample client has no DLLs
+        *settings.clients[0].selected_dll_mut() = Some(0);
+        settings.save_to(&dir.config(), &dir.state()).unwrap();
+
+        let loaded = dir.load();
+        assert_eq!(loaded.selected_client, None);
+        assert_eq!(loaded.selected_server, None);
+        assert_eq!(loaded.selected_account, None);
+        assert_eq!(loaded.clients[0].selected_dll(), None);
+    }
+
+    #[test]
+    fn selected_dll_round_trips_unless_client_changed() {
+        let dir = TestDir::new("dll");
+        let mut settings = sample();
+        settings.add_dll_to_client(
+            0,
+            InjectConfig {
+                dll_path: "Alembic.dll".into(),
+                dll_type: crate::inject_config::DllType::Alembic,
+                startup_function: None,
+            },
+        );
+        settings.select_dll_for_client(0, Some(0));
+        settings.save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert_eq!(dir.load().clients[0].selected_dll(), Some(0));
+
+        // Replacing the client in the config alone must not transfer its selection
+        let mut config: ConfigFile =
+            serde_json::from_str(&fs::read_to_string(dir.config()).unwrap()).unwrap();
+        *config.clients[0].name_mut() = "Other".to_string();
+        fs::write(dir.config(), serde_json::to_string(&config).unwrap()).unwrap();
+
+        assert_eq!(dir.load().clients[0].selected_dll(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_config_is_restricted_to_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("mode");
+        let set_mode = || fs::set_permissions(dir.config(), PermissionsExt::from_mode(0o644));
+        let mode = || fs::metadata(dir.config()).unwrap().permissions().mode() & 0o777;
+
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        set_mode().unwrap();
+        AlembicSettings::load_or_create(&dir.config(), &dir.state()).unwrap();
+        assert_eq!(mode(), 0o600);
+
+        set_mode().unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        assert_eq!(mode(), 0o600);
+    }
+
+    #[test]
+    fn first_load_creates_both_files() {
+        let dir = TestDir::new("first-load");
+        AlembicSettings::load_or_create(&dir.config(), &dir.state()).unwrap();
+
+        assert!(dir.config().exists());
+        assert!(dir.state().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_symlinks() {
+        let dir = TestDir::new("symlink");
+        let target = dir.0.join("dotfiles.json");
+        fs::write(&target, "{}").unwrap();
+        fs::create_dir_all(dir.config().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, dir.config()).unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert!(fs::symlink_metadata(dir.config()).unwrap().is_symlink());
+        assert!(fs::read_to_string(&target).unwrap().contains("acclient"));
+
+        // Also when the link's target doesn't exist yet
+        fs::remove_file(&target).unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert!(fs::symlink_metadata(dir.config()).unwrap().is_symlink());
+        assert!(fs::read_to_string(&target).unwrap().contains("acclient"));
+    }
+
+    #[test]
+    fn unwritable_state_does_not_fail_save() {
+        let dir = TestDir::new("unwritable-state");
+        // A file where the state directory should be
+        fs::write(dir.0.join("state"), "").unwrap();
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+
+        assert_eq!(dir.load().servers.len(), 1);
+    }
+
+    #[test]
+    fn failed_save_keeps_existing_config() {
+        let dir = TestDir::new("failed-save");
+        sample().save_to(&dir.config(), &dir.state()).unwrap();
+        let before = fs::read_to_string(dir.config()).unwrap();
+
+        // Block the temporary file by putting a directory in its place
+        let temp_path = fs::canonicalize(dir.config())
+            .unwrap()
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::create_dir(&temp_path).unwrap();
+
+        assert!(
+            AlembicSettings::new()
+                .save_to(&dir.config(), &dir.state())
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(dir.config()).unwrap(), before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn xdg_dirs_use_their_own_variables() {
+        let home = Path::new("/Users/me");
+        let env = |var: &str| Some(OsString::from(format!("/env/{var}")));
+
+        assert_eq!(xdg_config_dir(env, home), Path::new("/env/XDG_CONFIG_HOME"));
+        assert_eq!(xdg_state_dir(env, home), Path::new("/env/XDG_STATE_HOME"));
+        assert_eq!(
+            xdg_config_dir(|_| None, home),
+            Path::new("/Users/me/.config")
+        );
+        assert_eq!(
+            xdg_state_dir(|_| None, home),
+            Path::new("/Users/me/.local/state")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn xdg_dir_requires_absolute_path() {
+        let home = Path::new("/Users/me");
+
+        assert_eq!(
+            resolve_xdg_dir(Some("/tmp/xdg".into()), home, ".config"),
+            Path::new("/tmp/xdg")
+        );
+        for value in [None, Some("".into()), Some("relative/dir".into())] {
+            assert_eq!(
+                resolve_xdg_dir(value, home, ".local/state"),
+                Path::new("/Users/me/.local/state")
+            );
+        }
+    }
 }
