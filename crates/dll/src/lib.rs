@@ -15,7 +15,9 @@ compile_error!(
 
 mod channel;
 mod client;
+mod game;
 mod hooks;
+mod link;
 mod logging;
 mod runtime;
 
@@ -37,6 +39,11 @@ pub(crate) use windows::Win32::{
 };
 
 fn on_attach() -> Result<(), anyhow::Error> {
+    // A launcher that wants reports gets them instead of the desktop app.
+    if link::attach() {
+        return Ok(());
+    }
+
     ensure_channel();
     ensure_client()?;
 
@@ -52,6 +59,11 @@ fn on_attach() -> Result<(), anyhow::Error> {
 }
 
 fn on_detach() -> anyhow::Result<()> {
+    // The game is exiting, and has already stopped the thread that sends reports.
+    if link::attached() {
+        return Ok(());
+    }
+
     unsafe { crate::hooks::net::Hook_Network_RecvFrom.disable().unwrap() }
     unsafe { crate::hooks::net::Hook_Network_SendTo.disable().unwrap() }
     unsafe {

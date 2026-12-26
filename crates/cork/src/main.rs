@@ -10,7 +10,7 @@ mod memory;
 #[cfg(target_os = "windows")]
 mod relay;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::Path;
 
@@ -66,6 +66,10 @@ enum Commands {
         #[arg(long)]
         multi: bool,
 
+        /// Also inject Alembic's own DLL, alembic.dll, from the folder cork is in
+        #[arg(long)]
+        alembic_dll: bool,
+
         /// Don't bring the client to the front when it opens
         #[arg(long)]
         background: bool,
@@ -87,9 +91,10 @@ fn launch_client_with_injection(
     dll_function: Option<&str>,
     rodat: bool,
     multi: bool,
+    alembic_dll: bool,
     background: bool,
 ) -> Result<()> {
-    if dll_path.is_some() {
+    if dll_path.is_some() || alembic_dll {
         println!("Cork: Launching AC client with DLL injection");
     } else {
         println!("Cork: Launching AC client (no DLL injection)");
@@ -137,6 +142,15 @@ fn launch_client_with_injection(
         }
     }
 
+    let alembic_dll = if alembic_dll {
+        let path = std::env::current_exe()?.with_file_name("alembic.dll");
+        anyhow::ensure!(path.exists(), "DLL not found at path: {}", path.display());
+        println!("  Alembic's DLL: {}", path.display());
+        Some(path)
+    } else {
+        None
+    };
+
     // Build the command line arguments
     let mut arguments =
         libalembic::command_line::login_arguments(hostname, port, account, password)?;
@@ -155,6 +169,10 @@ fn launch_client_with_injection(
         // Coming to the front is a nuisance, but no reason not to start.
         if background && let Err(error) = libalembic::injector::open_in_background(process) {
             println!("Warning: {error:#}");
+        }
+        if let Some(dll) = &alembic_dll {
+            let dll = dll.to_str().context("Path to alembic.dll isn't Unicode")?;
+            libalembic::injector::inject_into_process(process, dll, None)?;
         }
         if let Some(dll) = dll_path {
             libalembic::injector::inject_into_process(process, dll, dll_function)?;
@@ -179,6 +197,7 @@ fn launch_client_with_injection(
     _dll_function: Option<&str>,
     _rodat: bool,
     _multi: bool,
+    _alembic_dll: bool,
     _background: bool,
 ) -> Result<()> {
     anyhow::bail!("Cork client launching is only supported on Windows");
@@ -198,6 +217,7 @@ fn main() -> Result<()> {
             function,
             rodat,
             multi,
+            alembic_dll,
             background,
         } => launch_client_with_injection(
             &client,
@@ -209,6 +229,7 @@ fn main() -> Result<()> {
             function.as_deref(),
             rodat,
             multi,
+            alembic_dll,
             background,
         ),
         #[cfg(target_os = "windows")]

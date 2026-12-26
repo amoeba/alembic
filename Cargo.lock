@@ -1500,6 +1500,7 @@ dependencies = [
  "libalembic",
  "once_cell",
  "retour",
+ "serde_json",
  "tarpc",
  "tokio",
  "windows 0.101.0",

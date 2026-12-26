@@ -7,6 +7,7 @@ pub mod community;
 pub mod inject_config;
 pub mod injector;
 pub mod launcher;
+pub mod link;
 pub mod msg;
 pub mod rpc;
 pub mod scanner;
