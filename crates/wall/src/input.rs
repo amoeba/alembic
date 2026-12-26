@@ -51,7 +51,10 @@ impl Viewport {
 
     fn clamp(&self, x: f64, y: f64) -> (f64, f64) {
         let along = |v: f64, start: f64, length: f64, client: f64| {
-            ((v - start) / length * client).clamp(0.0, (client - 1.0).max(0.0))
+            if length <= 0.0 || client < 1.0 {
+                return 0.0;
+            }
+            ((v - start) / length * client).clamp(0.0, client - 1.0)
         };
         (
             along(x, self.x, self.width, self.client.0),
@@ -588,8 +591,7 @@ mod tests {
         assert_eq!(viewport.locate(99.0, 818.0), None);
         assert_eq!(viewport.clamp(0.0, 9999.0), (0.0, 767.0));
         // Before anything has been drawn.
-        let (x, y) = Viewport::default().clamp(5.0, 5.0);
-        assert_eq!((x as i32, y as i32), (0, 0));
+        assert_eq!(Viewport::default().clamp(5.0, 5.0), (0.0, 0.0));
     }
 
     /// The kinds of message sent, with their WPARAMs.

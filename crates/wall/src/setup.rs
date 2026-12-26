@@ -60,6 +60,8 @@ enum Loading<T> {
     Done(T),
 }
 
+const LOOKING: &str = "Still looking for the game. Give it a moment.";
+
 pub struct Panes {
     config: Entity<Config>,
     pane: Pane,
@@ -162,7 +164,7 @@ impl Panes {
             Pane::Client => {
                 let looking = matches!(self.discovery, Loading::Started);
                 if looking && self.suggest && self.config.read(cx).client().is_none() {
-                    self.problem = Some("Still looking for the game. Give it a moment.".into());
+                    self.problem = Some(LOOKING.into());
                     cx.notify();
                     return false;
                 }
@@ -189,6 +191,13 @@ impl Panes {
             let discovery = discovery.await;
             let _ = this.update(cx, |panes, cx| {
                 panes.discovery = Loading::Done(discovery);
+                if panes
+                    .problem
+                    .as_ref()
+                    .is_some_and(|problem| problem == LOOKING)
+                {
+                    panes.problem = None;
+                }
                 cx.notify();
             });
         })

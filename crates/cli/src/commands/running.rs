@@ -630,7 +630,8 @@ struct Listed {
 pub fn list(json: bool) -> Result<()> {
     let registry = Registry::open()?;
     let me = Owner::current()?;
-    // In this order, so that one that starts in between doesn't look closed.
+    // Otherwise, one that starts in between could look closed.
+    let _guard = registry.lock()?;
     let clients = registry.all()?;
     let mut processes = processes()?;
     let mut all = Vec::new();
