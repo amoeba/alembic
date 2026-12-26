@@ -31,6 +31,13 @@ enum Commands {
         command: ConfigCommands,
     },
 
+    #[cfg(not(target_os = "windows"))]
+    /// Start, list and stop game clients on this computer, each in its own Wine prefix
+    Client {
+        #[command(subcommand)]
+        command: RunningCommands,
+    },
+
     /// Execute launch with all parameters specified via command line
     Exec {
         /// Launch mode (windows or wine)
@@ -82,6 +89,44 @@ enum Commands {
         /// Account username to use (overrides selected account in settings)
         #[arg(long, allow_hyphen_values = true)]
         account: Option<String>,
+    },
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Subcommand)]
+enum RunningCommands {
+    /// Start clients in the background, each in a new copy of a Wine prefix
+    Start(commands::running::StartArgs),
+
+    /// List running clients, whoever started them
+    List {
+        /// Print JSON, for scripts
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stop clients, and delete their copies of the Wine prefix
+    Stop {
+        /// Names of the clients to stop
+        #[arg(required_unless_present = "mine", conflicts_with = "mine")]
+        names: Vec<String>,
+
+        /// Stop all of your own clients
+        #[arg(long)]
+        mine: bool,
+
+        /// Stop clients that belong to somebody else
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Print a free port to start a server on, and keep it for you for 10 minutes
+    Port,
+
+    /// Take turns with the mouse, keyboard and screen
+    Screen {
+        #[command(subcommand)]
+        command: commands::running::ScreenCommands,
     },
 }
 
@@ -495,6 +540,16 @@ fn main() -> anyhow::Result<()> {
                     port,
                 } => commands::server::server_edit(index, name, hostname, port),
             },
+        },
+        #[cfg(not(target_os = "windows"))]
+        Commands::Client { command } => match command {
+            RunningCommands::Start(args) => commands::running::start(args),
+            RunningCommands::List { json } => commands::running::list(json),
+            RunningCommands::Stop { names, mine, force } => {
+                commands::running::stop(names, mine, force)
+            }
+            RunningCommands::Port => commands::running::port(),
+            RunningCommands::Screen { command } => commands::running::screen(command),
         },
         Commands::Exec {
             mode,
