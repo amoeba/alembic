@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0};
-use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
@@ -147,6 +147,47 @@ pub fn launch_suspended(
     }
 
     result.map(|()| process_info.dwProcessId)
+}
+
+/// Where `Client::IsAlreadyRunning` compares the last error with
+/// ERROR_ALREADY_EXISTS, in the final (2016) acclient.exe.
+const INSTANCE_CHECK_ADDRESS: usize = 0x004122c0;
+/// `cmp eax, 0xb7` and `jne`, which skips the "already running" error.
+const INSTANCE_CHECK: [u8; 7] = [0x3d, 0xb7, 0x00, 0x00, 0x00, 0x75, 0x3a];
+
+/// Let a suspended client start while others are running, by always skipping its
+/// "There is a client already running" error. Fails without changing anything if
+/// the client isn't the build we know.
+pub fn allow_multiple_clients(process_handle: HANDLE) -> Result<()> {
+    let mut found = [0u8; INSTANCE_CHECK.len()];
+    unsafe {
+        ReadProcessMemory(
+            process_handle,
+            INSTANCE_CHECK_ADDRESS as *const _,
+            found.as_mut_ptr() as *mut _,
+            found.len(),
+            None,
+        )
+    }
+    .context("Failed to read the client's instance check")?;
+    anyhow::ensure!(
+        found == INSTANCE_CHECK,
+        "Unknown acclient.exe build: can't allow multiple clients"
+    );
+
+    // jne -> jmp. WriteProcessMemory makes the page writable and flushes the
+    // instruction cache itself.
+    let jmp = [0xebu8];
+    unsafe {
+        WriteProcessMemory(
+            process_handle,
+            (INSTANCE_CHECK_ADDRESS + 5) as *const _,
+            jmp.as_ptr() as *const _,
+            jmp.len(),
+            None,
+        )
+    }
+    .context("Failed to patch the client's instance check")
 }
 
 /// Inject a DLL into an existing process

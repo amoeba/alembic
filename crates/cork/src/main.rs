@@ -52,6 +52,14 @@ enum Commands {
         /// Optional function name to execute in the DLL after injection (e.g., "DecalStartup")
         #[arg(long)]
         function: Option<String>,
+
+        /// Open the DAT files read-only, so several clients can share one install
+        #[arg(long)]
+        rodat: bool,
+
+        /// Allow this client to start while others are running. Implies --rodat.
+        #[arg(long)]
+        multi: bool,
     },
 }
 
@@ -64,6 +72,8 @@ fn launch_client_with_injection(
     password: &str,
     dll_path: Option<&str>,
     dll_function: Option<&str>,
+    rodat: bool,
+    multi: bool,
 ) -> Result<()> {
     if dll_path.is_some() {
         println!("Cork: Launching AC client with DLL injection");
@@ -114,22 +124,27 @@ fn launch_client_with_injection(
     }
 
     // Build the command line arguments
-    let arguments = libalembic::command_line::login_arguments(hostname, port, account, password)?;
+    let mut arguments =
+        libalembic::command_line::login_arguments(hostname, port, account, password)?;
+    if rodat || multi {
+        // A bare flag: the client only opens the files read-only if it has no value,
+        // so "-rodat on" would turn it off.
+        arguments.push_str(" -rodat");
+    }
 
     println!("\nStarting process...");
 
-    if let Some(dll) = dll_path {
-        libalembic::injector::launch_suspended_inject_and_resume(
-            client_path,
-            &arguments,
-            dll,
-            dll_function,
-        )?;
-        println!("Client launched and DLL injected successfully!");
-    } else {
-        libalembic::injector::launch_without_injection(client_path, &arguments)?;
-        println!("Client launched successfully!");
-    }
+    let pid = libalembic::injector::launch_suspended(client_path, &arguments, |process| {
+        if multi {
+            libalembic::injector::allow_multiple_clients(process)?;
+        }
+        if let Some(dll) = dll_path {
+            libalembic::injector::inject_into_process(process, dll, dll_function)?;
+        }
+        Ok(())
+    })?;
+    println!("Client launched successfully!");
+    println!("PID {pid}");
 
     Ok(())
 }
@@ -143,6 +158,8 @@ fn launch_client_with_injection(
     _password: &str,
     _dll_path: Option<&str>,
     _dll_function: Option<&str>,
+    _rodat: bool,
+    _multi: bool,
 ) -> Result<()> {
     anyhow::bail!("Cork client launching is only supported on Windows");
 }
@@ -159,6 +176,8 @@ fn main() -> Result<()> {
             password,
             dll,
             function,
+            rodat,
+            multi,
         } => launch_client_with_injection(
             &client,
             &hostname,
@@ -167,6 +186,8 @@ fn main() -> Result<()> {
             &password,
             dll.as_deref(),
             function.as_deref(),
+            rodat,
+            multi,
         ),
     }
 }
