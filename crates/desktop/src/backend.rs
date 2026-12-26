@@ -1,5 +1,6 @@
 use std::{fmt::Display, num::NonZero};
 
+use libalembic::community::CommunityServer;
 use ringbuffer::AllocRingBuffer;
 use serde::Deserialize;
 use serde_with::serde_as;
@@ -65,28 +66,6 @@ pub struct News {
     pub entries: Vec<NewsEntry>,
 }
 
-// Community Servers list structures
-#[derive(Debug, Deserialize)]
-pub struct CommunityServersServerItem {
-    #[allow(dead_code)]
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub emu: String,
-    pub server_host: String,
-    pub server_port: String,
-    pub r#type: String,
-    pub status: String,
-    pub website_url: Option<String>,
-    pub discord_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CommunityServers {
-    #[serde(rename = "ServerItem")]
-    pub servers: Vec<CommunityServersServerItem>,
-}
-
 #[derive(Clone)]
 pub struct Client {
     #[allow(dead_code)]
@@ -124,7 +103,7 @@ pub struct Backend {
     pub current_modal: Option<AppModal>,
     pub status_message: Option<String>,
     pub news: FetchWrapper<News>,
-    pub community_servers: FetchWrapper<CommunityServers>,
+    pub community_servers: FetchWrapper<Vec<CommunityServer>>,
     pub client: Option<Client>,
     pub is_injected: bool,
     pub logs: AllocRingBuffer<LogEntry>,
