@@ -462,6 +462,9 @@ pub fn start(args: StartArgs) -> Result<()> {
             let pid = launch(&mut cork, &registry.prefix(name), &log)?;
             client.started = now();
             client.starter = None;
+            // Somebody who's starting one too may have looked for processes just before
+            // this one was there. Until they're done, it has to count as starting.
+            let _guard = registry.lock()?;
             registry.save(name, client)?;
             Ok(pid)
         });
@@ -627,9 +630,11 @@ struct Listed {
 pub fn list(json: bool) -> Result<()> {
     let registry = Registry::open()?;
     let me = Owner::current()?;
+    // In this order, so that one that starts in between doesn't look closed.
+    let clients = registry.all()?;
     let mut processes = processes()?;
     let mut all = Vec::new();
-    for (name, client) in registry.all()? {
+    for (name, client) in clients {
         let prefix = registry.prefix(&name);
         let process = processes
             .iter()
