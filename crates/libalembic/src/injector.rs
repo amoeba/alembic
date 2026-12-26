@@ -15,7 +15,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessA, CreateRemoteThread, GetExitCodeThread, INFINITE,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOA, WaitForSingleObject,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOA, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{PCSTR, PSTR};
 
@@ -69,14 +69,32 @@ impl Drop for LibraryGuard {
 /// * `dll_function` - Optional name of a function to execute in the DLL after injection
 ///
 /// # Returns
-/// * `Ok(())` if successful
+/// * `Ok(pid)` with the new process's ID if successful
 /// * `Err` with details if any step fails
 pub fn launch_suspended_inject_and_resume(
     executable_path: &str,
     executable_args: &str,
     dll_path: &str,
     dll_function: Option<&str>,
-) -> Result<()> {
+) -> Result<u32> {
+    launch_suspended(executable_path, executable_args, |process| {
+        inject_into_process(process, dll_path, dll_function)
+    })
+}
+
+/// Launch a process without DLL injection
+pub fn launch_without_injection(executable_path: &str, executable_args: &str) -> Result<u32> {
+    launch_suspended(executable_path, executable_args, |_| Ok(()))
+}
+
+/// Launch a process in suspended state, run `before_resume` on it, and resume it.
+/// If `before_resume` fails, the process is ended without having run. Returns the
+/// process ID.
+pub fn launch_suspended(
+    executable_path: &str,
+    executable_args: &str,
+    before_resume: impl FnOnce(HANDLE) -> Result<()>,
+) -> Result<u32> {
     // Combine filename and executable_args into command line
     let command_line = format!("{} {}", quote(executable_path), executable_args);
     let command_line_cstring =
@@ -116,66 +134,19 @@ pub fn launch_suspended_inject_and_resume(
         return Err(anyhow::anyhow!("CreateProcessA failed"));
     }
 
-    // Inject the DLL (and optionally execute function)
-    let result = inject_into_process(process_info.hProcess, dll_path, dll_function);
+    let result = before_resume(process_info.hProcess);
 
-    // Always resume the thread and close handles
     unsafe {
-        ResumeThread(process_info.hThread);
+        if result.is_ok() {
+            ResumeThread(process_info.hThread);
+        } else {
+            TerminateProcess(process_info.hProcess, 1).ok();
+        }
         CloseHandle(process_info.hThread).ok();
         CloseHandle(process_info.hProcess).ok();
     }
 
-    result
-}
-
-/// Launch a process without DLL injection (just create and resume)
-pub fn launch_without_injection(executable_path: &str, executable_args: &str) -> Result<()> {
-    // Combine filename and executable_args into command line
-    let command_line = format!("{} {}", quote(executable_path), executable_args);
-    let command_line_cstring =
-        CString::new(command_line).context("Failed to create command line CString")?;
-
-    // Get working directory from the executable path
-    let working_dir = Path::new(executable_path)
-        .parent()
-        .and_then(|p| p.to_str())
-        .context("Failed to get working directory from file path")?;
-    let working_dir_cstring =
-        CString::new(working_dir).context("Failed to create working directory CString")?;
-
-    let mut startup_info: STARTUPINFOA = unsafe { std::mem::zeroed() };
-    startup_info.cb = std::mem::size_of::<STARTUPINFOA>() as u32;
-
-    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-
-    // Create the process normally (not suspended)
-    let success = unsafe {
-        CreateProcessA(
-            PCSTR::null(),
-            Some(PSTR(command_line_cstring.as_ptr() as *mut u8)),
-            None,
-            None,
-            false,
-            Default::default(), // No special flags - just launch normally
-            None,
-            PCSTR(working_dir_cstring.as_ptr() as *const u8),
-            &startup_info,
-            &mut process_info,
-        )
-    };
-
-    if success.is_err() {
-        return Err(anyhow::anyhow!("CreateProcessA failed"));
-    }
-
-    // Close handles (no need to resume since we didn't suspend)
-    unsafe {
-        CloseHandle(process_info.hThread).ok();
-        CloseHandle(process_info.hProcess).ok();
-    }
-
-    Ok(())
+    result.map(|()| process_info.dwProcessId)
 }
 
 /// Inject a DLL into an existing process
@@ -427,10 +398,10 @@ fn execute_at_address(process_handle: HANDLE, address_to_execute: *const ()) -> 
         exit_code, exit_code
     );
 
-    // The C# code checks if exit_code != 0, treating non-zero as success
-    // This is a bit unusual, but we match that behavior for DecalStartup
+    // Mag-ACClientLauncher takes 0 as failure. We don't know that every DLL does, and
+    // an error here would stop the client from starting, so only warn.
     if exit_code == 0 {
-        return Err(anyhow::anyhow!("Function execution returned 0 (failure)"));
+        println!("Warning: the function returned 0, which may mean that it failed");
     }
 
     Ok(())
