@@ -7,6 +7,7 @@ use std::{
 
 use crate::{
     client_config::WindowsClientConfig,
+    command_line::login_arguments,
     inject_config::InjectConfig,
     launcher::traits::ClientLauncher,
     settings::{Account, ClientConfigType, ServerInfo},
@@ -95,6 +96,15 @@ impl ClientLauncher for WindowsLauncherImpl {
     }
 
     fn launch(&mut self) -> Result<NonZero<u32>, std::io::Error> {
+        // Cork checks this too, but only we can tell the user.
+        login_arguments(
+            &self.server_info.hostname,
+            &self.server_info.port,
+            &self.account_info.username,
+            &self.account_info.password,
+        )
+        .map_err(std::io::Error::other)?;
+
         let cork_path = find_cork()?;
 
         println!("Using cork: {}", cork_path.display());

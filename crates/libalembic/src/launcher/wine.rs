@@ -7,6 +7,7 @@ use std::{
 
 use crate::{
     client_config::{ClientConfig, WineClientConfig},
+    command_line::login_arguments,
     inject_config::InjectConfig,
     launcher::traits::ClientLauncher,
     scanner::windows_to_unix_path,
@@ -45,6 +46,15 @@ impl ClientLauncher for WineLauncherImpl {
     }
 
     fn launch(&mut self) -> Result<NonZero<u32>, std::io::Error> {
+        // Cork checks this too, but only we can tell the user.
+        login_arguments(
+            &self.server_info.hostname,
+            &self.server_info.port,
+            &self.account_info.username,
+            &self.account_info.password,
+        )
+        .map_err(std::io::Error::other)?;
+
         println!("Launching new client via Wine...");
 
         // Find cork.exe - try multiple locations for dev vs release

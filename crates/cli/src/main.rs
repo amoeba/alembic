@@ -50,11 +50,11 @@ enum Commands {
         port: String,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         username: String,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: String,
 
         /// Launcher path (DLL for Windows, wine64 executable for Wine)
@@ -80,7 +80,7 @@ enum Commands {
         server: Option<String>,
 
         /// Account username to use (overrides selected account in settings)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         account: Option<String>,
     },
 }
@@ -115,11 +115,11 @@ enum AccountCommands {
         server: usize,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         username: String,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: String,
     },
 
@@ -155,11 +155,11 @@ enum AccountCommands {
         server: Option<usize>,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         username: Option<String>,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: Option<String>,
     },
 }
@@ -519,5 +519,17 @@ fn main() -> anyhow::Result<()> {
         ),
         Commands::Launch { server, account } => commands::launch::preset_launch(server, account),
         Commands::Inject => commands::inject::inject(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_details_can_start_with_a_dash() {
+        let add = "alembic config account add --server 0 --username -me --password -secret";
+        assert!(Cli::try_parse_from(add.split(' ')).is_ok());
+        assert!(Cli::try_parse_from(["alembic", "launch", "--account", "-me"]).is_ok());
     }
 }

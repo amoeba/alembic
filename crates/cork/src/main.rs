@@ -38,11 +38,11 @@ enum Commands {
         port: String,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         account: String,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: String,
 
         /// Path to DLL to inject (e.g., C:\\Program Files (x86)\\Decal 3.0\\Inject.dll)
@@ -114,7 +114,7 @@ fn launch_client_with_injection(
     }
 
     // Build the command line arguments
-    let arguments = format!("-h {} -p {} -a {} -v {}", hostname, port, account, password);
+    let arguments = libalembic::command_line::login_arguments(hostname, port, account, password)?;
 
     println!("\nStarting process...");
 
