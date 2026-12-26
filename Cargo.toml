@@ -8,6 +8,9 @@ members = [
   "crates/libalembic",
   "crates/tui",
 ]
+# gpui and egui pin incompatible versions of unicode-properties, so wall has its
+# own workspace and lockfile.
+exclude = ["crates/wall"]
 default-members = [
   "crates/cli",
   "crates/desktop",

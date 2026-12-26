@@ -1,0 +1,123 @@
+//! What the window needs from the outside world, so that it can be faked.
+
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
+use futures::channel::mpsc::UnboundedSender;
+use libalembic::client_config::WineClientConfig;
+use libalembic::settings::{Account, ClientConfigType, ServerInfo};
+
+use crate::Event;
+use crate::capture::{self, Frames};
+use crate::link;
+use crate::message::Message;
+use crate::wine::{self, Relay};
+
+pub type Send = Box<dyn Fn(Message)>;
+pub type Watch = Box<dyn Fn(Option<u32>)>;
+pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>)>;
+pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
+pub type Reconnect = Box<dyn Fn()>;
+
+/// Besides these, a backend fills in `Frames` and reports `Event`s.
+pub struct Backend {
+    /// Send a window message to a client.
+    pub send: Send,
+    /// Show this client at full size and speed, and the rest as tiles. Capturing starts
+    /// when this is first called, since that's when macOS asks for permission.
+    pub watch: Watch,
+    pub launch: Launch,
+    /// Use this game client from now on. Called again whenever the config changes.
+    pub configure: Configure,
+    /// Get back in touch with the clients after `Event::Disconnected`.
+    pub reconnect: Reconnect,
+}
+
+/// The game client in use, and the relay in its Wine prefix.
+#[derive(Default)]
+struct Current {
+    client: Option<WineClientConfig>,
+    relay: Option<Relay>,
+}
+
+impl Current {
+    /// Replace the relay, if there is one.
+    fn connect(&mut self, events: &UnboundedSender<Event>) {
+        self.relay = None;
+        let Some(client) = &self.client else {
+            return;
+        };
+        match Relay::start(client, events.clone()) {
+            Ok(relay) => self.relay = Some(relay),
+            Err(error) => {
+                let _ = events.unbounded_send(Event::Failed(format!("{error:#}")));
+            }
+        }
+    }
+}
+
+impl Backend {
+    /// Real clients, run by cork and captured by ScreenCaptureKit.
+    pub fn real(
+        title_bar: f64,
+        frames: Frames,
+        events: UnboundedSender<Event>,
+    ) -> anyhow::Result<Self> {
+        let address = link::listen(events.clone())?;
+        let current = Rc::new(RefCell::new(Current::default()));
+        let capture = OnceCell::new();
+        Ok(Self {
+            send: Box::new({
+                let current = current.clone();
+                move |message| {
+                    if let Some(relay) = &current.borrow().relay {
+                        relay.send(message);
+                    }
+                }
+            }),
+            watch: Box::new({
+                let events = events.clone();
+                move |pid| {
+                    let capture = capture
+                        .get_or_init(|| capture::start(title_bar, frames.clone(), events.clone()));
+                    let _ = capture.send(pid);
+                }
+            }),
+            launch: Box::new({
+                let (current, events) = (current.clone(), events.clone());
+                move |accounts| {
+                    let mut current = current.borrow_mut();
+                    let Some(client) = current.client.clone() else {
+                        let error = "Choose a game client in Settings first".into();
+                        let _ = events.unbounded_send(Event::Failed(error));
+                        return;
+                    };
+                    // We may have given up on it, but we wouldn't see the clients.
+                    if !current.relay.as_ref().is_some_and(Relay::is_running) {
+                        current.connect(&events);
+                    }
+                    wine::launch(client, address, accounts, events.clone());
+                }
+            }),
+            reconnect: Box::new({
+                let (current, events) = (current.clone(), events.clone());
+                move || current.borrow_mut().connect(&events)
+            }),
+            configure: Box::new(move |client| {
+                let client = match client {
+                    Some(ClientConfigType::Wine(client)) => Some(client),
+                    _ => None,
+                };
+                let mut current = current.borrow_mut();
+                let command = |client: &WineClientConfig| client.launch_command.clone();
+                let changed = current.client.as_ref().map(command) != client.map(command);
+                current.client = client.cloned();
+                if changed {
+                    // The old relay's clients are out of reach now.
+                    let _ = events.unbounded_send(Event::Disconnected { retrying: false });
+                    current.connect(&events);
+                }
+            }),
+        })
+    }
+}
