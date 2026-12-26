@@ -23,12 +23,6 @@ pub enum AppPage {
     Settings,
 }
 
-#[derive(Clone)]
-pub enum WizardPage {
-    Start,
-    Client,
-    Done,
-}
 pub struct Application {
     tab_container: TabContainer,
     wizard: Wizard,
@@ -60,6 +54,7 @@ impl Application {
             Err(error) => eprintln!("Error loading settings: {error}"),
         }
 
+        let is_configured = alembic_settings.lock().unwrap().is_configured;
         cc.egui_ctx
             .data_mut(|data| data.insert_persisted(egui::Id::unique("settings"), alembic_settings));
 
@@ -71,37 +66,14 @@ impl Application {
             );
         });
 
-        // Set up view state
-        //
-        // Determine if we should show the Wizard page or just jump straight into
-        // TODO: Do I really have to pull from the data context? Anything else
-        // ends up giving me borrow-checker errors
-        let is_configured = cc.egui_ctx.data_mut(|data| {
-            if let Some(val) =
-                data.get_persisted::<Arc<Mutex<AlembicSettings>>>(egui::Id::unique("settings"))
-            {
-                val.lock().unwrap().is_configured
-            } else {
-                false
-            }
-        });
-
-        match is_configured {
-            true => {
-                cc.egui_ctx.memory_mut(|mem| {
-                    mem.data
-                        .insert_persisted(egui::Id::unique("app_page"), AppPage::Main);
-                });
-            }
-            false => {
-                cc.egui_ctx.memory_mut(|mem| {
-                    mem.data
-                        .insert_persisted(egui::Id::unique("app_page"), AppPage::Wizard);
-                    mem.data
-                        .insert_persisted(egui::Id::unique("wizard_page"), WizardPage::Start);
-                });
-            }
-        }
+        // Show the wizard until it's been finished or skipped
+        let page = if is_configured {
+            AppPage::Main
+        } else {
+            AppPage::Wizard
+        };
+        cc.egui_ctx
+            .data_mut(|data| data.insert_persisted(egui::Id::unique("app_page"), page));
 
         // Fonts
         let mut fonts = egui::FontDefinitions::default();
@@ -120,7 +92,7 @@ impl Application {
 
         Self {
             tab_container: TabContainer::new(),
-            wizard: Wizard::new(),
+            wizard: Wizard::default(),
             about: About::new(),
             settings: Settings::new(),
             client_server_rx,

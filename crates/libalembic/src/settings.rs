@@ -66,6 +66,19 @@ impl ClientConfigType {
         }
     }
 
+    /// None for a client that doesn't use Wine.
+    pub fn wine_prefix(&self) -> Option<PathBuf> {
+        match self {
+            ClientConfigType::Windows(_) => None,
+            ClientConfigType::Wine(client) => Some(client.prefix()),
+        }
+    }
+
+    /// Whether this is the same installation as another, however each is set up.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.client_path() == other.client_path() && self.wine_prefix() == other.wine_prefix()
+    }
+
     pub fn install_path(&self) -> std::path::PathBuf {
         crate::client_config::windows_path_parent(self.client_path())
     }
@@ -239,6 +252,19 @@ impl AlembicSettings {
         }
     }
 
+    /// The index of a client that's the same installation as this one
+    pub fn find_client(&self, client: &ClientConfigType) -> Option<usize> {
+        self.clients.iter().position(|known| known.is_same(client))
+    }
+
+    /// Select a client, adding it first if it's new
+    pub fn use_client(&mut self, client: ClientConfigType) {
+        match self.find_client(&client) {
+            Some(index) => self.selected_client = Some(index),
+            None => self.add_client(client, true),
+        }
+    }
+
     /// Remove a client config by index
     pub fn remove_client(&mut self, index: usize) -> Option<ClientConfigType> {
         if index < self.clients.len() {
@@ -337,6 +363,24 @@ impl AlembicSettings {
         } else {
             false
         }
+    }
+
+    /// Look for DLLs that are installed alongside a client, and add any that are new.
+    /// Selects the first if the client had none. Returns how many there were.
+    pub fn find_dlls_for_client(&mut self, client_idx: usize) -> usize {
+        let Some(client) = self.clients.get(client_idx) else {
+            return 0;
+        };
+        let had_none = client.dlls().is_empty();
+        let dlls = crate::scanner::find_dlls(client);
+        let found = dlls.len();
+        for dll in dlls {
+            self.add_dll_to_client(client_idx, dll);
+        }
+        if had_none && found > 0 {
+            self.select_dll_for_client(client_idx, Some(0));
+        }
+        found
     }
 
     /// Remove a DLL from a specific client by index
@@ -551,7 +595,7 @@ fn index_after_removal(index: Option<usize>, removed: usize) -> Option<usize> {
     }
 }
 
-fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -564,7 +608,7 @@ fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
 ///
 /// The contents go to a temporary file that then replaces the original, so a
 /// failed or interrupted write leaves the original intact.
-fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     let path = resolve_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -988,5 +1032,51 @@ mod tests {
         settings.remove_server(0);
         assert!(settings.accounts.is_empty());
         assert_eq!(settings.selected_server, None);
+    }
+
+    #[test]
+    fn using_a_client_adds_it_once_per_prefix() {
+        let client = |prefix: &str, name: &str| {
+            ClientConfigType::Wine(WineClientConfig {
+                name: name.into(),
+                client_path: r"C:\AC\acclient.exe".into(),
+                launch_command: LaunchCommand::new("wine").env("WINEPREFIX", prefix),
+                dlls: vec![],
+                selected_dll: None,
+            })
+        };
+        let mut settings = AlembicSettings::new();
+        settings.use_client(client("/a", "A"));
+        settings.use_client(client("/b", "B"));
+        assert_eq!(settings.selected_client, Some(1));
+        settings.use_client(client("/a", "Found again"));
+        assert_eq!(settings.clients.len(), 2);
+        assert_eq!(settings.get_selected_client().unwrap().name(), "A");
+    }
+
+    #[test]
+    fn a_client_without_a_prefix_is_in_the_default_one() {
+        let wine = |command: LaunchCommand| {
+            ClientConfigType::Wine(WineClientConfig {
+                name: "A".into(),
+                client_path: r"C:\AC\acclient.exe".into(),
+                launch_command: command,
+                dlls: vec![],
+                selected_dll: None,
+            })
+        };
+        let default = std::env::home_dir().unwrap().join(".wine");
+        let by_hand = wine(LaunchCommand::new("wine"));
+        let default = LaunchCommand::new("wine").env("WINEPREFIX", default.display().to_string());
+        assert!(by_hand.is_same(&wine(default)));
+        assert!(!by_hand.is_same(&wine(LaunchCommand::new("wine").env("WINEPREFIX", "/a"))));
+
+        let windows = ClientConfigType::Windows(WindowsClientConfig {
+            name: "A".into(),
+            client_path: r"C:\AC\acclient.exe".into(),
+            dlls: vec![],
+            selected_dll: None,
+        });
+        assert!(!by_hand.is_same(&windows));
     }
 }

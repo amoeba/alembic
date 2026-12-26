@@ -308,25 +308,19 @@ pub fn client_dll_scan(client_idx: usize) -> anyhow::Result<()> {
     use std::io::{self, Write};
 
     // Validate client exists
-    let _client =
-        SettingsManager::get(|s| s.clients.get(client_idx).cloned()).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Invalid client index: {}. Use 'alembic client list' to see available clients.",
-                client_idx
-            )
-        })?;
+    let client = SettingsManager::get(|s| s.clients.get(client_idx).cloned()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+            client_idx
+        )
+    })?;
 
     println!(
         "Scanning for DLL installations for client {}...",
         client_idx
     );
 
-    let clients = SettingsManager::get(|s| s.clients.clone());
-
-    #[cfg(not(target_os = "windows"))]
-    let scanned_prefixes = scanner::get_dll_scannable_prefixes(&clients);
-
-    let discovered_dlls = scanner::scan_for_decal_dlls(&clients)?;
+    let discovered_dlls = scanner::find_dlls(&client);
 
     let mut added_dlls: Vec<String> = vec![];
     let mut skipped_dlls: Vec<(String, &str)> = vec![];
@@ -386,22 +380,9 @@ pub fn client_dll_scan(client_idx: usize) -> anyhow::Result<()> {
     println!();
     println!("=== Scan Report ===");
 
-    #[cfg(not(target_os = "windows"))]
-    {
+    if let Some(prefix) = client.wine_prefix() {
         println!();
-        if scanned_prefixes.is_empty() {
-            println!(
-                "No clients configured. Configure a client first with: alembic config client scan"
-            );
-        } else {
-            println!(
-                "Scanned {} prefix(es) from configured clients:",
-                scanned_prefixes.len()
-            );
-            for prefix in &scanned_prefixes {
-                println!("  - {}", prefix.display());
-            }
-        }
+        println!("Scanned {}", prefix.display());
     }
 
     println!();

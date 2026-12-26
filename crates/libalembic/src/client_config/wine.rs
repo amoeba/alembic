@@ -73,6 +73,14 @@ impl ClientConfig for WineClientConfig {
 }
 
 impl WineClientConfig {
+    /// The Wine prefix that this runs in, which is Wine's default if it isn't set.
+    pub fn prefix(&self) -> PathBuf {
+        match self.launch_command.env.get("WINEPREFIX") {
+            Some(prefix) => prefix.into(),
+            None => std::env::home_dir().unwrap_or_default().join(".wine"),
+        }
+    }
+
     /// Get the wine executable path for validation purposes.
     /// Handles both direct wine paths and flatpak --command=wine patterns.
     fn get_wine_executable(&self) -> PathBuf {
