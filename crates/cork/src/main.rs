@@ -60,6 +60,10 @@ enum Commands {
         /// Allow this client to start while others are running. Implies --rodat.
         #[arg(long)]
         multi: bool,
+
+        /// Don't bring the client to the front when it opens
+        #[arg(long)]
+        background: bool,
     },
 }
 
@@ -74,6 +78,7 @@ fn launch_client_with_injection(
     dll_function: Option<&str>,
     rodat: bool,
     multi: bool,
+    background: bool,
 ) -> Result<()> {
     if dll_path.is_some() {
         println!("Cork: Launching AC client with DLL injection");
@@ -138,6 +143,10 @@ fn launch_client_with_injection(
         if multi {
             libalembic::injector::allow_multiple_clients(process)?;
         }
+        // Coming to the front is a nuisance, but no reason not to start.
+        if background && let Err(error) = libalembic::injector::open_in_background(process) {
+            println!("Warning: {error:#}");
+        }
         if let Some(dll) = dll_path {
             libalembic::injector::inject_into_process(process, dll, dll_function)?;
         }
@@ -160,6 +169,7 @@ fn launch_client_with_injection(
     _dll_function: Option<&str>,
     _rodat: bool,
     _multi: bool,
+    _background: bool,
 ) -> Result<()> {
     anyhow::bail!("Cork client launching is only supported on Windows");
 }
@@ -178,6 +188,7 @@ fn main() -> Result<()> {
             function,
             rodat,
             multi,
+            background,
         } => launch_client_with_injection(
             &client,
             &hostname,
@@ -188,6 +199,7 @@ fn main() -> Result<()> {
             function.as_deref(),
             rodat,
             multi,
+            background,
         ),
     }
 }

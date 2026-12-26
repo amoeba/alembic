@@ -190,6 +190,76 @@ pub fn allow_multiple_clients(process_handle: HANDLE) -> Result<()> {
     .context("Failed to patch the client's instance check")
 }
 
+/// Where the client makes its window, in the final (2016) acclient.exe.
+const CREATE_WINDOW_ADDRESS: usize = 0x0043_bd2e;
+/// `push 0`, which is the extended style, and `call [CreateWindowExA]`.
+const CREATE_WINDOW: [u8; 8] = [0x6a, 0x00, 0xff, 0x15, 0xe0, 0x34, 0x79, 0x00];
+/// `call`s what `SHOW_IN_BACKGROUND` has at 28, and `nop`s.
+const CREATE_IN_BACKGROUND: [u8; 8] = [0xe8, 0x9f, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
+
+/// Where it shows the window, soon after.
+const SHOW_WINDOW_ADDRESS: usize = 0x0043_bdb6;
+/// `ShowWindow(window, SW_SHOWNORMAL)`, `UpdateWindow(window)`,
+/// `SetForegroundWindow(window)` and `SetActiveWindow(window)`.
+const SHOW_WINDOW: [u8; 47] = [
+    0x6a, 0x01, 0x52, 0xff, 0x15, 0xdc, 0x34, 0x79, 0x00, 0xa1, 0xa4, 0x81, 0x83, 0x00, 0x50, 0xff,
+    0x15, 0xd8, 0x34, 0x79, 0x00, 0x8b, 0x0d, 0xa4, 0x81, 0x83, 0x00, 0x51, 0xff, 0x15, 0xc8, 0x34,
+    0x79, 0x00, 0x8b, 0x15, 0xa4, 0x81, 0x83, 0x00, 0x52, 0xff, 0x15, 0xc4, 0x34, 0x79, 0x00,
+];
+/// `ShowWindow(window, SW_SHOWNOACTIVATE)`. Then it calls the client's own window procedure
+/// with WM_SETFOCUS, as the client ignores typed text until it has had that.
+///
+/// The rest is jumped over. It's for `CREATE_IN_BACKGROUND`, to call `CreateWindowExA`
+/// with WS_EX_NOACTIVATE: `pop eax`, `push 0x08000000`, `push eax`, `jmp [CreateWindowExA]`.
+const SHOW_IN_BACKGROUND: [u8; 47] = [
+    0x6a, 0x04, 0x52, 0xff, 0x15, 0xdc, 0x34, 0x79, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x07, 0xff,
+    0x35, 0xa4, 0x81, 0x83, 0x00, 0xe8, 0x90, 0xda, 0xff, 0xff, 0xeb, 0x13, 0x58, 0x68, 0x00, 0x00,
+    0x00, 0x08, 0x50, 0xff, 0x25, 0xe0, 0x34, 0x79, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+];
+
+/// Make a suspended client open its window without bringing it to the front. Fails
+/// without changing anything if the client isn't the build we know.
+///
+/// Not activating the window isn't enough under Wine on macOS, which still brings the
+/// client to the front. The style stops that. Clicks on the window don't activate it
+/// then, either.
+pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
+    let patches: [(usize, &[u8], &[u8]); 2] = [
+        (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
+        (CREATE_WINDOW_ADDRESS, &CREATE_WINDOW, &CREATE_IN_BACKGROUND),
+    ];
+    for (address, original, _) in patches {
+        let mut found = vec![0u8; original.len()];
+        unsafe {
+            ReadProcessMemory(
+                process_handle,
+                address as *const _,
+                found.as_mut_ptr() as *mut _,
+                found.len(),
+                None,
+            )
+        }
+        .context("Failed to read how the client opens its window")?;
+        anyhow::ensure!(
+            found == original,
+            "Unknown acclient.exe build: can't open it in the background"
+        );
+    }
+    for (address, _, patched) in patches {
+        unsafe {
+            WriteProcessMemory(
+                process_handle,
+                address as *const _,
+                patched.as_ptr() as *const _,
+                patched.len(),
+                None,
+            )
+        }
+        .context("Failed to patch how the client opens its window")?;
+    }
+    Ok(())
+}
+
 /// Inject a DLL into an existing process
 ///
 /// # Arguments
