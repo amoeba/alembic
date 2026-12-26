@@ -94,7 +94,10 @@ impl Widget for &mut AccountsServersTab {
                                     });
 
                                     table_row.col(|ui| {
-                                        if ui.button("Delete").clicked() {
+                                        let delete = ui
+                                            .button("Delete")
+                                            .on_hover_text("Also deletes this server's accounts");
+                                        if delete.clicked() {
                                             delete_index = Some(i);
                                         }
                                     });
@@ -102,7 +105,7 @@ impl Widget for &mut AccountsServersTab {
                             }
 
                             if let Some(i) = delete_index {
-                                settings.servers.remove(i);
+                                settings.remove_server(i);
                                 did_update = true;
                             }
                         });

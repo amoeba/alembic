@@ -148,18 +148,7 @@ pub fn account_remove(index: usize) -> anyhow::Result<()> {
 
     println!("Removing account '{}'...", username);
 
-    SettingsManager::modify(|settings| {
-        settings.accounts.remove(index);
-
-        // Update selected_account if it was this one or needs adjustment
-        if let Some(selected) = settings.selected_account {
-            if selected == index {
-                settings.selected_account = None;
-            } else if selected > index {
-                settings.selected_account = Some(selected - 1);
-            }
-        }
-    })?;
+    SettingsManager::modify(|settings| settings.remove_account(index))?;
 
     println!("✓ Account removed!");
 

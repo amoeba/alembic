@@ -101,28 +101,7 @@ pub fn server_remove(index: usize) -> anyhow::Result<()> {
 
     println!("Removing server '{}'...", server_name);
 
-    SettingsManager::modify(|settings| {
-        settings.servers.remove(index);
-
-        // Update selected_server if it was this one or needs adjustment
-        if let Some(selected) = settings.selected_server {
-            if selected == index {
-                settings.selected_server = None;
-            } else if selected > index {
-                settings.selected_server = Some(selected - 1);
-            }
-        }
-
-        // Remove accounts that were associated with the deleted server
-        settings.accounts.retain(|a| a.server_index != index);
-
-        // Update account server indices (after removing deleted accounts)
-        for account in &mut settings.accounts {
-            if account.server_index > index {
-                account.server_index -= 1;
-            }
-        }
-    })?;
+    SettingsManager::modify(|settings| settings.remove_server(index))?;
 
     println!("✓ Server removed!");
 

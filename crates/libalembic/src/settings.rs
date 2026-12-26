@@ -265,6 +265,30 @@ impl AlembicSettings {
         }
     }
 
+    /// Remove a server, and its accounts, by index
+    pub fn remove_server(&mut self, index: usize) {
+        if index >= self.servers.len() {
+            return;
+        }
+        self.servers.remove(index);
+        self.selected_server = index_after_removal(self.selected_server, index);
+        for i in (0..self.accounts.len()).rev() {
+            if self.accounts[i].server_index == index {
+                self.remove_account(i);
+            } else if self.accounts[i].server_index > index {
+                self.accounts[i].server_index -= 1;
+            }
+        }
+    }
+
+    /// Remove an account by index
+    pub fn remove_account(&mut self, index: usize) {
+        if index < self.accounts.len() {
+            self.accounts.remove(index);
+            self.selected_account = index_after_removal(self.selected_account, index);
+        }
+    }
+
     /// Get the selected server
     pub fn get_selected_server(&self) -> Option<&ServerInfo> {
         self.selected_server.and_then(|idx| self.servers.get(idx))
@@ -519,6 +543,14 @@ impl AlembicSettings {
     }
 }
 
+fn index_after_removal(index: Option<usize>, removed: usize) -> Option<usize> {
+    match index? {
+        i if i == removed => None,
+        i if i > removed => Some(i - 1),
+        i => Some(i),
+    }
+}
+
 fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
@@ -598,14 +630,14 @@ fn write_new_private(path: &Path, contents: &str) -> io::Result<()> {
     file.sync_all()
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct ServerInfo {
     pub name: String,
     pub hostname: String,
     pub port: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct Account {
     pub server_index: usize,
     pub username: String,
@@ -921,5 +953,40 @@ mod tests {
                 Path::new("/Users/me/.local/state")
             );
         }
+    }
+
+    #[test]
+    fn removing_a_server_takes_its_accounts() {
+        let server = |name: &str| ServerInfo {
+            name: name.into(),
+            hostname: "h".into(),
+            port: "9000".into(),
+        };
+        let account = |server_index, username: &str| Account {
+            server_index,
+            username: username.into(),
+            password: "p".into(),
+        };
+        let mut settings = AlembicSettings::new();
+        settings.servers = vec![server("a"), server("b"), server("c")];
+        settings.accounts = vec![account(2, "x"), account(1, "y"), account(0, "z")];
+        settings.selected_server = Some(2);
+        settings.selected_account = Some(2);
+
+        settings.remove_server(1);
+        assert_eq!(settings.servers, [server("a"), server("c")]);
+        assert_eq!(settings.accounts, [account(1, "x"), account(0, "z")]);
+        assert_eq!(settings.selected_server, Some(1));
+        assert_eq!(settings.selected_account, Some(1));
+
+        // The selected account is on the first server, and the second is selected.
+        settings.remove_server(0);
+        assert_eq!(settings.accounts, [account(0, "x")]);
+        assert_eq!(settings.selected_server, Some(0));
+        assert_eq!(settings.selected_account, None);
+
+        settings.remove_server(0);
+        assert!(settings.accounts.is_empty());
+        assert_eq!(settings.selected_server, None);
     }
 }
