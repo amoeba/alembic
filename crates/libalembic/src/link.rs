@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 
 pub const ADDRESS_VARIABLE: &str = "ALEMBIC_LINK";
 
+/// A window message to the DLL, for mouse look: how far the mouse has moved, in the
+/// client's pixels. LPARAM has x in its low half and y in its high half, both signed.
+/// The game doesn't use this number, which is from the range for applications.
+pub const MOUSE_MOVED: u32 = 0xa1eb;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Report {
@@ -17,6 +22,9 @@ pub enum Report {
     /// None when no character is in the world, and until the first of these is sent.
     /// Sent when it changes.
     Status(Option<Status>),
+    /// Whether moving the mouse turns the camera instead of moving the pointer. Sent
+    /// when it changes, and false at first. Meanwhile, the client needs `MOUSE_MOVED`.
+    MouseLook(bool),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

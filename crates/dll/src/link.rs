@@ -12,7 +12,7 @@ use libalembic::injector::is_known_client;
 use libalembic::link::{ADDRESS_VARIABLE, Report};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-use crate::hooks::{chat, frame};
+use crate::hooks::{chat, frame, input};
 use crate::logging::log_message;
 
 static REPORTS: OnceLock<Sender<Report>> = OnceLock::new();
@@ -45,6 +45,8 @@ pub fn attach() -> bool {
         chat::Hook_AddTextToScroll_ushort_ptr_ptr
             .enable()
             .and_then(|()| frame::Hook_UseTime.enable())
+            .and_then(|()| input::Hook_UseTime.enable())
+            .and_then(|()| input::Hook_WindowProc.enable())
     };
     if let Err(error) = hooked {
         unsafe { log_message(&format!("Failed to hook the client: {error}")) };
