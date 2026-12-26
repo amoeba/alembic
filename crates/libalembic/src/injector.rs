@@ -155,6 +155,23 @@ const INSTANCE_CHECK_ADDRESS: usize = 0x004122c0;
 /// `cmp eax, 0xb7` and `jne`, which skips the "already running" error.
 const INSTANCE_CHECK: [u8; 7] = [0x3d, 0xb7, 0x00, 0x00, 0x00, 0x75, 0x3a];
 
+/// Whether a process is the client build that our addresses are for. True whether or
+/// not `allow_multiple_clients` has patched it.
+pub fn is_known_client(process_handle: HANDLE) -> bool {
+    // The comparison before the instruction that gets patched.
+    let mut found = [0u8; 5];
+    let read = unsafe {
+        ReadProcessMemory(
+            process_handle,
+            INSTANCE_CHECK_ADDRESS as *const _,
+            found.as_mut_ptr() as *mut _,
+            found.len(),
+            None,
+        )
+    };
+    read.is_ok() && found == INSTANCE_CHECK[..5]
+}
+
 /// Let a suspended client start while others are running, by always skipping its
 /// "There is a client already running" error. Fails without changing anything if
 /// the client isn't the build we know.

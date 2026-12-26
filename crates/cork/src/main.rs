@@ -5,6 +5,11 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("cork can only be built for Windows targets");
 
+#[cfg(target_os = "windows")]
+mod memory;
+#[cfg(target_os = "windows")]
+mod relay;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::Path;
@@ -65,6 +70,10 @@ enum Commands {
         #[arg(long)]
         background: bool,
     },
+
+    /// Pass input to running clients, whether or not they're focused. See relay.rs.
+    #[cfg(target_os = "windows")]
+    Relay,
 }
 
 #[cfg(target_os = "windows")]
@@ -153,6 +162,7 @@ fn launch_client_with_injection(
         Ok(())
     })?;
     println!("Client launched successfully!");
+    // Read by the wall launcher, to match clients with accounts.
     println!("PID {pid}");
 
     Ok(())
@@ -201,5 +211,7 @@ fn main() -> Result<()> {
             multi,
             background,
         ),
+        #[cfg(target_os = "windows")]
+        Commands::Relay => relay::run(),
     }
 }

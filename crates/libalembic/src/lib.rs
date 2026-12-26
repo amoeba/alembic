@@ -1,5 +1,6 @@
 pub mod acclient;
 pub mod async_runtime;
+pub mod characters;
 pub mod client_config;
 pub mod command_line;
 pub mod community;
