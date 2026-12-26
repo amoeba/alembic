@@ -3,6 +3,8 @@
 //! It splits at spaces, except between double quotes, and drops every quote. It has no
 //! escapes: a backslash is just a backslash. So an argument can have spaces in it, but
 //! never a quote. An empty argument is skipped, and the next one gets used instead.
+//!
+//! It reads the command line as bytes, and takes them for Windows-1252.
 
 use anyhow::{Result, ensure};
 
@@ -29,9 +31,32 @@ pub fn login_arguments(
                 "The game can't take a {name} with {unreadable} in it"
             );
         }
+        ensure!(
+            to_windows_1252(value).is_some(),
+            "The game can't take a {name} with characters that aren't in Windows-1252, \
+             which has those of Western European languages"
+        );
         arguments.push(format!("{flag} {}", quote(value)));
     }
     Ok(arguments.join(" "))
+}
+
+/// None if there's a character that it doesn't have.
+pub fn to_windows_1252(text: &str) -> Option<Vec<u8>> {
+    /// What it has from 0x80, where Latin-1 has control characters. Some are unused.
+    const EXTRA: [char; 32] = [
+        '€', '\0', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\0', 'Ž', '\0', '\0',
+        '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\0', 'ž', 'Ÿ',
+    ];
+    text.chars()
+        .map(|c| match c {
+            '\0'..='\x7f' | '\u{a0}'..='\u{ff}' => u8::try_from(c).ok(),
+            _ => {
+                let i = EXTRA.iter().position(|extra| *extra == c)?;
+                Some(0x80 + i as u8)
+            }
+        })
+        .collect()
 }
 
 /// Keep an argument that has no quotes in it together.
@@ -95,5 +120,18 @@ mod tests {
         assert!(!error("se\"cret").contains("cret"));
         assert!(error("a\0b").contains("null"));
         assert_eq!(error(""), "The password is empty");
+        for password in ["zażółć", "пароль", "\u{81}"] {
+            assert!(error(password).contains("Windows-1252"));
+            assert!(!error(password).contains(password));
+        }
+        assert!(login_arguments("localhost", "9000", "żółw", "p").is_err());
+        assert!(login_arguments("localhost", "9000", "pâté", "pâté").is_ok());
+    }
+
+    #[test]
+    fn encodes_windows_1252() {
+        let bytes = to_windows_1252("pâté €œŸ").unwrap();
+        assert_eq!(bytes, b"p\xe2t\xe9 \x80\x9c\x9f");
+        assert_eq!(to_windows_1252("ł"), None);
     }
 }

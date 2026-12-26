@@ -8,18 +8,19 @@ use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0};
+use windows::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessA, CreateRemoteThread, GetExitCodeThread, INFINITE,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOA, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, INFINITE,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
-use windows::core::{PCSTR, PSTR};
+use windows::core::{HSTRING, PCSTR, PCWSTR, PWSTR};
 
-use crate::command_line::quote;
+use crate::command_line::{quote, to_windows_1252};
 
 /// MemoryGuard automatically calls VirtualFreeEx on Drop
 struct MemoryGuard {
@@ -87,6 +88,26 @@ pub fn launch_without_injection(executable_path: &str, executable_args: &str) ->
     launch_suspended(executable_path, executable_args, |_| Ok(()))
 }
 
+/// The client asks Windows for its command line in the system's own encoding, whichever
+/// that is, and takes it for Windows-1252. So this finds the text that Windows turns into
+/// the right bytes. Where the system uses Windows-1252 too, that's the same text.
+fn client_arguments(arguments: &str) -> Result<Vec<u16>> {
+    let bytes = to_windows_1252(arguments).context("The client can't read its arguments")?;
+    if bytes.is_empty() {
+        return Ok(vec![]);
+    }
+    // It never takes more characters than bytes.
+    let mut text = vec![0; bytes.len()];
+    let length =
+        unsafe { MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, &bytes, Some(&mut text)) };
+    anyhow::ensure!(
+        length > 0,
+        "Windows can't pass these login details to the game in this system's language"
+    );
+    text.truncate(length as usize);
+    Ok(text)
+}
+
 /// Launch a process in suspended state, run `before_resume` on it, and resume it.
 /// If `before_resume` fails, the process is ended without having run. Returns the
 /// process ID.
@@ -96,42 +117,42 @@ pub fn launch_suspended(
     before_resume: impl FnOnce(HANDLE) -> Result<()>,
 ) -> Result<u32> {
     // Combine filename and executable_args into command line
-    let command_line = format!("{} {}", quote(executable_path), executable_args);
-    let command_line_cstring =
-        CString::new(command_line).context("Failed to create command line CString")?;
+    let mut command_line: Vec<u16> = format!("{} ", quote(executable_path))
+        .encode_utf16()
+        .collect();
+    command_line.extend(client_arguments(executable_args)?);
+    command_line.push(0);
 
     // Get working directory from the executable path
     let working_dir = Path::new(executable_path)
         .parent()
         .and_then(|p| p.to_str())
         .context("Failed to get working directory from file path")?;
-    let working_dir_cstring =
-        CString::new(working_dir).context("Failed to create working directory CString")?;
+    let working_dir = HSTRING::from(working_dir);
 
-    let mut startup_info: STARTUPINFOA = unsafe { std::mem::zeroed() };
-    startup_info.cb = std::mem::size_of::<STARTUPINFOA>() as u32;
+    let mut startup_info: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup_info.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
 
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
     // Create the process in suspended state
-    // CreateProcessA requires a mutable command line buffer, so we need to use PSTR
     let success = unsafe {
-        CreateProcessA(
-            PCSTR::null(),
-            Some(PSTR(command_line_cstring.as_ptr() as *mut u8)),
+        CreateProcessW(
+            PCWSTR::null(),
+            Some(PWSTR(command_line.as_mut_ptr())),
             None,
             None,
             false,
             CREATE_SUSPENDED,
             None,
-            PCSTR(working_dir_cstring.as_ptr() as *const u8),
+            &working_dir,
             &startup_info,
             &mut process_info,
         )
     };
 
     if success.is_err() {
-        return Err(anyhow::anyhow!("CreateProcessA failed"));
+        return Err(anyhow::anyhow!("CreateProcessW failed"));
     }
 
     let result = before_resume(process_info.hProcess);
