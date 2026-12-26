@@ -439,7 +439,8 @@ impl Wall {
             }
             Event::Launched(pid, key) => {
                 if let Some(character) = self.known.login(&key) {
-                    self.logins.insert(pid, Login::new(character.clone()));
+                    self.logins
+                        .insert(pid, Login::new(character.clone(), Instant::now()));
                 }
                 // It can have been picked again while it was starting.
                 let (servers, accounts) = (&self.servers, &self.accounts);
@@ -499,10 +500,10 @@ impl Wall {
     fn step_logins(&mut self) {
         let now = Instant::now();
         let mut failed = None;
+        // Until we hear from a client, it's like one that's starting.
+        let starting = ClientState::default();
         self.logins.retain(|pid, login| {
-            let Some(state) = self.states.get(pid) else {
-                return true;
-            };
+            let state = self.states.get(pid).unwrap_or(&starting);
             match login.step(state, now) {
                 Step::Send(id, wparam, lparam) => self.input.send(*pid, id, wparam, lparam),
                 Step::Wait => {}
@@ -575,6 +576,7 @@ impl Wall {
             .and_then(|p| pids.iter().position(|pid| *pid == p))
         {
             Some(i) => (i as isize + by).rem_euclid(pids.len() as isize) as usize,
+            None if by < 0 => pids.len() - 1,
             None => 0,
         };
         self.play(Some(pids[next]));

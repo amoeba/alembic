@@ -160,6 +160,12 @@ impl Panes {
         };
         match self.pane {
             Pane::Client => {
+                let looking = matches!(self.discovery, Loading::Started);
+                if looking && self.suggest && self.config.read(cx).client().is_none() {
+                    self.problem = Some("Still looking for the game. Give it a moment.".into());
+                    cx.notify();
+                    return false;
+                }
                 if let Some(found) = self.suggested(cx) {
                     self.use_client(found, cx);
                 }

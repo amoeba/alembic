@@ -920,8 +920,8 @@ mod tests {
     fn logs_in_the_chosen_character() {
         let mut client = Client::new(1, "Test".into());
         let mule = client.characters[2].clone();
-        let mut login = login::Login::new(mule.clone());
         let mut now = Instant::now();
+        let mut login = login::Login::new(mule.clone(), now);
         for _ in 0..40 {
             now += login::STEP;
             client.step(now);

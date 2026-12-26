@@ -27,6 +27,8 @@ const MAX_ROWS: u32 = 20;
 const SELECT_WAIT: Duration = Duration::from_secs(2);
 const ENTER_WAIT: Duration = Duration::from_secs(20);
 const ATTEMPTS: u32 = 4;
+/// Time for the client to start and connect.
+const GIVE_UP: Duration = Duration::from_secs(180);
 
 /// The characters from top to bottom: by name, then those being deleted.
 pub fn rows(state: &ClientState) -> Vec<&Character> {
@@ -58,6 +60,7 @@ pub enum Step {
 
 pub struct Login {
     character: Character,
+    give_up: Instant,
     clicks: VecDeque<Step>,
     wait_until: Option<Instant>,
     selects: u32,
@@ -65,9 +68,10 @@ pub struct Login {
 }
 
 impl Login {
-    pub fn new(character: Character) -> Self {
+    pub fn new(character: Character, now: Instant) -> Self {
         Self {
             character,
+            give_up: now + GIVE_UP,
             clicks: VecDeque::new(),
             wait_until: None,
             selects: 0,
@@ -79,6 +83,9 @@ impl Login {
         let name = &self.character.name;
         match state.screen {
             Screen::World => return Step::Done,
+            Screen::Other if now >= self.give_up => {
+                return Step::Failed(format!("Couldn't log in {name}: the client isn't ready"));
+            }
             Screen::Other => return Step::Wait,
             Screen::Login => {}
         }
@@ -172,8 +179,8 @@ mod tests {
     #[test]
     fn only_enters_once_the_right_character_is_selected() {
         let mut state = state();
-        let mut login = Login::new(character(1, "Zed", false));
         let now = Instant::now();
+        let mut login = Login::new(character(1, "Zed", false), now);
 
         let enter = (ENTER.0 as u32, ENTER.1 as u32);
         let (x, y) = row_center(&state, 1);
@@ -192,7 +199,7 @@ mod tests {
     fn gives_up() {
         let state = state();
         let mut now = Instant::now();
-        let mut login = Login::new(character(1, "Zed", false));
+        let mut login = Login::new(character(1, "Zed", false), now);
         for _ in 0..ATTEMPTS {
             click(&mut login, &state, now);
             now += SELECT_WAIT;
@@ -200,8 +207,15 @@ mod tests {
         assert!(matches!(login.step(&state, now), Step::Failed(_)));
 
         for (id, name) in [(2, "Abe"), (9, "Gone")] {
-            let mut login = Login::new(character(id, name, false));
+            let mut login = Login::new(character(id, name, false), now);
             assert!(matches!(login.step(&state, now), Step::Failed(_)));
         }
+
+        // A client that never gets anywhere.
+        let mut login = Login::new(character(1, "Zed", false), now);
+        let starting = ClientState::default();
+        assert_eq!(login.step(&starting, now), Step::Wait);
+        let step = login.step(&starting, now + GIVE_UP);
+        assert!(matches!(step, Step::Failed(_)));
     }
 }
