@@ -37,7 +37,7 @@ pub fn server_list() -> anyhow::Result<()> {
     let selected_server = SettingsManager::get(|s| s.selected_server);
 
     if servers.is_empty() {
-        println!("No servers configured. Use 'server add' to add a server.");
+        println!("No servers configured. Use 'alembic config server add' to add a server.");
         return Ok(());
     }
 
@@ -55,7 +55,7 @@ pub fn server_select(index: usize) -> anyhow::Result<()> {
 
     if index >= servers.len() {
         bail!(
-            "Invalid server index: {}. Use 'alembic server list' to see available servers.",
+            "Invalid server index: {}. Use 'alembic config server list' to see available servers.",
             index
         );
     }
@@ -92,7 +92,7 @@ pub fn server_remove(index: usize) -> anyhow::Result<()> {
 
     if index >= servers.len() {
         bail!(
-            "Invalid index {}. No server exists at that index. Run 'alembic server list' to see available servers.",
+            "Invalid index {}. No server exists at that index. Run 'alembic config server list' to see available servers.",
             index
         );
     }
@@ -118,7 +118,7 @@ pub fn server_edit(
 
     if index >= servers.len() {
         bail!(
-            "Invalid index {}. No server exists at that index. Run 'alembic server list' to see available servers.",
+            "Invalid index {}. No server exists at that index. Run 'alembic config server list' to see available servers.",
             index
         );
     }

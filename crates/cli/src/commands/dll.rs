@@ -34,7 +34,7 @@ pub fn client_dll_list(client_idx: usize) -> anyhow::Result<()> {
         }
         None => {
             bail!(
-                "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+                "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
                 client_idx
             )
         }
@@ -54,7 +54,7 @@ pub fn client_dll_add(
     let _client =
         SettingsManager::get(|s| s.clients.get(client_idx).cloned()).ok_or_else(|| {
             anyhow::anyhow!(
-                "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+                "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
                 client_idx
             )
         })?;
@@ -105,7 +105,7 @@ pub fn client_dll_select(client_idx: usize, dll_idx: usize) -> anyhow::Result<()
         Some(dlls) => dlls.len(),
         None => {
             bail!(
-                "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+                "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
                 client_idx
             )
         }
@@ -310,7 +310,7 @@ pub fn client_dll_scan(client_idx: usize) -> anyhow::Result<()> {
     // Validate client exists
     let client = SettingsManager::get(|s| s.clients.get(client_idx).cloned()).ok_or_else(|| {
         anyhow::anyhow!(
-            "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+            "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
             client_idx
         )
     })?;
