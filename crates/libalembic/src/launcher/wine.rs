@@ -2,7 +2,7 @@
 
 use std::{
     num::NonZero,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
 };
 
 use crate::{
@@ -19,8 +19,6 @@ pub struct WineLauncherImpl {
     inject_config: Option<InjectConfig>,
     server_info: ServerInfo,
     account_info: Account,
-    child_pid: Option<u32>,
-    child: Option<Child>,
 }
 
 impl ClientLauncher for WineLauncherImpl {
@@ -40,8 +38,6 @@ impl ClientLauncher for WineLauncherImpl {
             inject_config,
             server_info,
             account_info,
-            child_pid: None,
-            child: None,
         }
     }
 
@@ -257,11 +253,10 @@ impl ClientLauncher for WineLauncherImpl {
         println!("===========================");
         println!();
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         let unix_pid = child.id();
-
-        self.child_pid = Some(unix_pid);
-        self.child = Some(child);
+        // It stays around as a zombie until somebody waits for it.
+        std::thread::spawn(move || child.wait());
 
         Ok(NonZero::new(unix_pid).unwrap())
     }
