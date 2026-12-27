@@ -230,6 +230,9 @@ struct Client {
     /// Whose it is, if we launched it.
     account: Option<AccountKey>,
     state: Option<ClientState>,
+    /// The character the relay last saw in the world, if there was one. Unlike `state`, we
+    /// keep this without a relay, to notice if it's another once there is.
+    playing: Option<Option<u32>>,
     /// What Alembic's DLL last told us, if a character is in the world.
     status: Option<Status>,
     /// Whether it's in mouse look.
@@ -549,14 +552,13 @@ impl Wall {
             }
             Event::State(pid, state) => {
                 // Alembic's DLL says so too, but can miss it while it's not connected.
-                let playing = |state: &ClientState| {
-                    (state.screen == Screen::World).then_some(state.selected)
-                };
-                let before = self.client(pid).state.as_ref().and_then(playing);
-                if before.is_some() && before != playing(&state) {
+                let playing = (state.screen == Screen::World).then_some(state.selected);
+                let client = self.client(pid);
+                client.state = Some(state);
+                let before = std::mem::replace(&mut client.playing, playing);
+                if before.is_some() && before != playing {
                     self.forget_teller(pid);
                 }
-                self.client(pid).state = Some(state);
             }
             Event::Report(pid, Report::Status(status)) => {
                 if status.is_none() {
@@ -1895,8 +1897,18 @@ mod tests {
         handle(cx, vec![Event::ReportsStarted(1, 2), told, in_world(), playing(Some(8))]);
         assert_eq!(text(cx), "@loc");
         assert!(cx.debug_bounds("reply-1").is_some());
-        // We can miss the login screen if the relay was down.
-        handle(cx, vec![playing(Some(9))]);
+        // We miss the login screen if the relay is down too.
+        let restart = |cx: &mut VisualTestContext, link, selected| {
+            let down = Event::Disconnected { retrying: true };
+            handle(cx, vec![Event::ReportsEnded(1, link), down]);
+            let up = vec![Event::Appeared(1), playing(selected), Event::Scanned];
+            handle(cx, up);
+            handle(cx, vec![Event::ReportsStarted(1, link + 1), in_world()]);
+        };
+        restart(cx, 2, Some(8));
+        assert_eq!(text(cx), "@loc");
+        assert!(cx.debug_bounds("reply-1").is_some());
+        restart(cx, 3, Some(9));
         assert_eq!(text(cx), "");
         assert!(cx.debug_bounds("reply-1").is_none());
     }
