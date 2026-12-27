@@ -323,6 +323,7 @@ fn capture_loop(
     // ConfigureNotify we already consumed isn't lost (we'd otherwise freeze on
     // the stale pixmap until the next event).
     let mut pending_rebind = true;
+    let mut pace = Pace::new(Instant::now());
 
     while !stop.load(Ordering::Relaxed) {
         let mut reconfigured = false;
@@ -406,8 +407,37 @@ fn capture_loop(
         }
         // Pace to the display; also throttles us when the tile is hidden.
         b.target.surface().wait_composited(Duration::from_millis(100));
+        // Which can be faster than we want.
+        std::thread::sleep(pace.wait(Instant::now()));
     }
     Ok(())
+}
+
+/// Keeps captures to `MAX_FPS`.
+struct Pace {
+    /// When the next frame is due.
+    due: Instant,
+}
+
+impl Pace {
+    const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / super::MAX_FPS as u64);
+
+    fn new(now: Instant) -> Self {
+        Self { due: now }
+    }
+
+    /// How long to wait after a frame, before the next.
+    ///
+    /// Frames are due at even times, however late the last one was. If we counted from
+    /// the last one instead, we'd keep just missing the refreshes of a 60 Hz display.
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.due += Self::INTERVAL;
+        // Don't rush to make up for a long pause.
+        if self.due + Self::INTERVAL < now {
+            self.due = now;
+        }
+        self.due.saturating_duration_since(now)
+    }
 }
 
 /// A bound capture: the imported window texture and the interop target it copies
@@ -1109,5 +1139,46 @@ mod tests {
         assert!(resized(&enclosing, 1, (800, 600)));
         assert!(!resized(&enclosing, 1, (1024, 768)));
         assert!(!resized(&enclosing, 9, (800, 600)));
+    }
+
+    /// How many frames we'd show in 10 seconds on a display with this refresh rate.
+    fn frames_in_ten_seconds(hertz: f64) -> i32 {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let (mut now, mut frames) = (0.0, 0);
+        while now < 10.0 {
+            // Every frame waits for the next refresh, and notices it up to 1 ms late.
+            let late = f64::from(frames % 3) * 0.0005;
+            now = ((now * hertz).floor() + 1.0) / hertz + late;
+            now += pace.wait(start + Duration::from_secs_f64(now)).as_secs_f64();
+            frames += 1;
+        }
+        frames
+    }
+
+    #[test]
+    fn fast_displays_get_60_frames_a_second() {
+        for hertz in [75.0, 144.0, 165.0, 240.0] {
+            let frames = frames_in_ten_seconds(hertz);
+            assert!((570..=602).contains(&frames), "{hertz} Hz: {frames}");
+        }
+    }
+
+    #[test]
+    fn slower_displays_get_every_refresh() {
+        for hertz in [30.0, 59.94, 60.0] {
+            let frames = frames_in_ten_seconds(hertz);
+            let refreshes = (hertz * 10.0) as i32;
+            assert!((refreshes - 3..=refreshes + 2).contains(&frames), "{hertz} Hz: {frames}");
+        }
+    }
+
+    #[test]
+    fn pauses_are_not_made_up_for() {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let later = start + Duration::from_secs(5);
+        assert_eq!(pace.wait(later), Duration::ZERO);
+        assert_eq!(pace.wait(later), Pace::INTERVAL);
     }
 }

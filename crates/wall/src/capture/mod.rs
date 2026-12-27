@@ -21,6 +21,9 @@
 /// is exactly half. If tiles get larger, raise this to twice their logical width.
 const TILE_WIDTH: f64 = 640.0;
 
+/// The most frames a second to capture from a client, even on faster displays.
+const MAX_FPS: i32 = 60;
+
 /// The size of the frames to show a client with, in pixels. Shared by both
 /// backends so the wall looks the same everywhere.
 ///
