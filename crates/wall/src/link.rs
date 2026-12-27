@@ -23,7 +23,8 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<SocketAddr> {
     Ok(address)
 }
 
-/// Pass on a client's reports until it disconnects, or sends something that isn't one.
+/// Pass on a client's reports until it disconnects, or sends something that isn't one, and
+/// then say that there won't be more.
 fn pass_on(client: TcpStream, events: &UnboundedSender<Event>) {
     let mut reports = BufReader::new(client)
         .lines()
@@ -36,6 +37,7 @@ fn pass_on(client: TcpStream, events: &UnboundedSender<Event>) {
             return;
         }
     }
+    let _ = events.unbounded_send(Event::ReportsEnded(pid));
 }
 
 #[cfg(test)]
@@ -56,10 +58,11 @@ mod tests {
         let hello = r#"{"hello":{"pid":32}}"#;
         writeln!(client, "{hello}\n{chat}\nnonsense\n{chat}").unwrap();
 
-        let mut events = futures::executor::block_on_stream(events.take(1));
+        let mut events = futures::executor::block_on_stream(events.take(2));
         let Some(Event::Report(32, Report::Chat { kind: 5, text })) = events.next() else {
             panic!("not the chat");
         };
         assert_eq!(text, "Hi");
+        assert!(matches!(events.next(), Some(Event::ReportsEnded(32))));
     }
 }

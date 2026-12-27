@@ -12,6 +12,7 @@ mod login;
 #[cfg(target_os = "macos")]
 mod menu;
 mod message;
+mod pages;
 mod platform;
 mod settings;
 mod setup;
@@ -30,11 +31,10 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, Render, SharedString, Window,
-    WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, relative, rgb,
-    rgba, size,
+    WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use libalembic::characters::{AccountKey, ClientState, KnownCharacters, Screen};
-use libalembic::link::{Report, Status, Vital};
+use libalembic::link::{Report, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
@@ -43,6 +43,7 @@ use capture::Frames;
 use config::{Config, Sources};
 use input::{Input, Viewport};
 use login::{Login, Step};
+use pages::{ChatLog, Page};
 use sidebar::View;
 use titlebar::Frame;
 use wine::RelayStatus;
@@ -56,10 +57,6 @@ const ZOOM: Duration = Duration::from_millis(200);
 /// The widest a tile gets, however much room there is. Clients only get big when played.
 /// Three fit side by side in a window of the default size.
 const TILE_WIDTH: f32 = 312.0;
-/// The narrowest tile that has room for coordinates as well as a name.
-const PLACE_WIDTH: f32 = 300.0;
-/// How long a tile shows a client's latest line of chat.
-const CHAT: Duration = Duration::from_secs(15);
 /// How long the relay can take to start before we offer to start another. Wine takes a
 /// while to set up a prefix.
 const RELAY_START: Duration = Duration::from_secs(45);
@@ -99,6 +96,9 @@ pub enum Event {
     State(u32, ClientState),
     /// Something from inside a client.
     Report(u32, Report),
+    /// There won't be more from inside a client, most likely because it closed. Unlike
+    /// `Gone`, this comes after all of its reports, and doesn't need the relay.
+    ReportsEnded(u32),
     Failed(String),
     /// Something that had failed with this error works again.
     Recovered(String),
@@ -240,7 +240,9 @@ struct Wall {
     states: HashMap<u32, ClientState>,
     /// What clients with Alembic's DLL last told us.
     statuses: HashMap<u32, Status>,
-    chat: HashMap<u32, (SharedString, Instant)>,
+    chat: ChatLog,
+    /// What's shown while no client is being played.
+    page: Page,
     /// Clients in mouse look.
     looking: HashSet<u32>,
     /// Whether our window is the one in use.
@@ -386,7 +388,8 @@ impl Wall {
             keys: HashMap::new(),
             states: HashMap::new(),
             statuses: HashMap::new(),
-            chat: HashMap::new(),
+            chat: ChatLog::default(),
+            page: Page::default(),
             looking: HashSet::new(),
             active: window.is_window_active(),
             grabbed: false,
@@ -482,7 +485,7 @@ impl Wall {
                 self.states.remove(&pid);
                 self.logins.remove(&pid);
                 self.statuses.remove(&pid);
-                self.chat.remove(&pid);
+                self.chat.remove(pid);
                 self.looking.remove(&pid);
                 if self.playing == Some(pid) || self.zoom.is_some_and(|(p, ..)| p == pid) {
                     self.play(None);
@@ -534,7 +537,7 @@ impl Wall {
                 self.statuses.remove(&pid);
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
-                self.chat.insert(pid, (text.into(), Instant::now()));
+                self.chat.add(pid, &text);
             }
             Event::Report(pid, Report::MouseLook(on)) => {
                 if on {
@@ -545,6 +548,12 @@ impl Wall {
                 self.look();
             }
             Event::Report(_, Report::Hello { .. }) => {}
+            Event::ReportsEnded(pid) => {
+                self.statuses.remove(&pid);
+                self.chat.remove(pid);
+                self.looking.remove(&pid);
+                self.look();
+            }
             Event::Failed(error) => {
                 eprintln!("{error}");
                 self.error = Some(error.into());
@@ -599,10 +608,16 @@ impl Wall {
         self.zoom = match (pid, self.playing) {
             // Switching between clients is a cut, not a zoom.
             (Some(_), Some(_)) => None,
+            // Other pages have no tile to zoom in from.
+            (Some(_), None) if self.page != Page::Clients => None,
             (Some(pid), None) | (None, Some(pid)) => Some((pid, Instant::now(), zoomed)),
             (None, None) => None,
         };
         self.playing = pid;
+        if pid.is_some() {
+            // Which is what there is to go back to.
+            self.page = Page::Clients;
+        }
         self.view_open = false;
         self.stats = Stats::default();
         self.input.play(pid);
@@ -713,61 +728,6 @@ impl Wall {
             .h(px(at.h))
             .bg(rgb(0x000000))
             .children(crate::capture::tile_child(&self.frames, pid))
-    }
-
-    /// The latest line of chat, over the bottom of a tile.
-    fn chat_line(&self, pid: u32) -> Option<impl IntoElement> {
-        let (text, at) = self.chat.get(&pid)?;
-        (at.elapsed() < CHAT).then(|| {
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w_full()
-                .px_2()
-                .py_1()
-                .bg(rgba(0x000000b0))
-                .text_xs()
-                .truncate()
-                .child(text.clone())
-        })
-    }
-
-    /// Bars for the character's health, stamina and mana, and where it is if there's room.
-    fn status(&self, pid: u32, width: f32) -> Option<impl IntoElement> {
-        let status = self.statuses.get(&pid)?;
-        let bar = |vital: Vital, color| {
-            div()
-                .w_full()
-                .h(px(4.0))
-                .bg(rgb(0x2a2d35))
-                .child(div().h_full().w(relative(vital.fraction())).bg(rgb(color)))
-        };
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(rgb(0x8b919c))
-                .children(
-                    status
-                        .place
-                        .filter(|_| width >= PLACE_WIDTH)
-                        .map(|place| place.to_string()),
-                )
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(bar(status.health, 0xd9534f))
-                        .child(bar(status.stamina, 0xd9a441))
-                        .child(bar(status.mana, 0x4a86e8)),
-                ),
-        )
     }
 
     fn size(&self, pid: u32) -> (f64, f64) {
@@ -914,10 +874,8 @@ impl Wall {
                     .items_center()
                     .gap_3()
                     .text_color(rgb(0x8b919c))
-                    // It belongs in the title bar, but that isn't always ours.
-                    .when(!frame.is_drawn() && self.playing.is_some(), |right| {
-                        right.child(self.expose_button(cx))
-                    })
+                    // They belong in the title bar, but that isn't always ours.
+                    .when(!frame.is_drawn(), |right| right.child(self.page_tabs(cx)))
                     .child(hint),
             )
     }
@@ -993,8 +951,8 @@ impl Render for Wall {
             .track_focus(&self.focus)
             .key_context("Wall")
             .on_action(cx.listener(|wall, _: &ShowWall, _, cx| {
-                if wall.playing.is_some() {
-                    wall.play(None);
+                if wall.playing.is_some() || wall.page != Page::Clients {
+                    wall.show(Page::Clients);
                 } else {
                     wall.step(0);
                 }
@@ -1033,8 +991,26 @@ impl Render for Wall {
             .text_color(rgb(0xe6e8ec))
             // Nothing else is visible once a client fills the window.
             .when(zoomed < 1.0, |root| {
-                root.child(self.sidebar(cx))
-                    .children(pids.iter().zip(&tiles).enumerate().map(|(i, (pid, at))| {
+                let root = root.child(self.sidebar(cx));
+                let page = match self.page {
+                    Page::Clients => None,
+                    Page::Vitals => Some(self.vitals_page(cx)),
+                    Page::Chat => Some(self.chat_page(cx)),
+                };
+                if let Some(page) = page {
+                    return root
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(area.x))
+                                .top(px(area.y))
+                                .w(px(area.w))
+                                .h(px(area.h))
+                                .child(page),
+                        )
+                        .when(self.view_open, |root| root.child(self.view_panel(cx)));
+                }
+                root.children(pids.iter().zip(&tiles).enumerate().map(|(i, (pid, at))| {
                         let pid = *pid;
                         self.picture(pid, *at)
                             .id(("tile", pid as usize))
@@ -1044,7 +1020,6 @@ impl Render for Wall {
                                 wall.play(Some(pid));
                                 cx.notify();
                             }))
-                            .children(self.chat_line(pid))
                             .child(
                                 div()
                                     .absolute()
@@ -1054,15 +1029,12 @@ impl Render for Wall {
                                     .h(px(LABEL))
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .gap_2()
                                     .text_sm()
                                     .child(div().truncate().child(format!(
                                         "{}  {}",
                                         i + 1,
                                         self.name(pid)
-                                    )))
-                                    .children(self.status(pid, at.w)),
+                                    ))),
                             )
                     }))
                     .when(pids.is_empty(), |root| {
@@ -1568,7 +1540,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn native_title_bars_leave_the_button_to_the_status_bar(cx: &mut TestAppContext) {
+    fn native_title_bars_leave_the_tabs_to_the_status_bar(cx: &mut TestAppContext) {
         let (wall, _, cx) = walking(cx);
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -1576,9 +1548,94 @@ mod tests {
         assert!(cx.debug_bounds("close").is_none());
         click(cx, "expose");
         wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        // Other pages have to be in reach from there too.
+        click(cx, "chat-tab");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Chat));
+    }
+
+    #[gpui::test]
+    fn pages_open_from_the_title_bar(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        let watched = Watched::default();
+        let sent = watched.clone();
+        wall.update(cx, |wall, _| {
+            wall.watch = Box::new(move |pid| sent.borrow_mut().push(pid));
+            let text = "Hi".into();
+            wall.handle(Event::Report(1, Report::Chat { kind: 0, text }));
+        });
+
+        // From a client, without zooming out to a tile that isn't there.
+        click(cx, "vitals-tab");
+        wall.read_with(cx, |wall, _| {
+            assert_eq!((wall.playing, wall.page), (None, Page::Vitals));
+            assert!(wall.zoom.is_none());
+        });
+        assert_eq!(*watched.borrow(), [None]);
+        click(cx, "vitals-1");
+        wall.read_with(cx, |wall, _| {
+            assert_eq!(wall.playing, Some(1));
+            assert!(wall.zoom.is_none());
+        });
+
+        click(cx, "chat-tab");
+        assert!(cx.debug_bounds("chat-of-1").is_some());
+        click(cx, "chat-of-1");
+        let tell = |cx: &mut VisualTestContext, event| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(event);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        // Losing the relay doesn't lose the chat.
+        tell(cx, Event::Disconnected { retrying: false });
+        assert!(cx.debug_bounds("chat-of-1").is_some());
+        // Nor the way to see that a silent client is the one picked.
+        wall.update(cx, |wall, _| wall.handle(Event::Appeared(3)));
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("expose").is_none());
+        click(cx, "chat-of-3");
+        tell(cx, Event::Disconnected { retrying: false });
+        assert!(cx.debug_bounds("chat-of-3").is_some());
+        click(cx, "chat-of-1");
+        // But a client closing does, even with no relay to say so.
+        tell(cx, Event::ReportsEnded(1));
+        assert!(cx.debug_bounds("chat-of-1").is_none());
+        wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Chat));
+
+        // Back to the wall first, and not straight into a client.
+        wall.update(cx, |wall, _| wall.handle(Event::Appeared(2)));
+        cx.dispatch_action(ShowWall);
+        wall.read_with(cx, |wall, _| {
+            assert_eq!((wall.playing, wall.page), (None, Page::Clients))
+        });
+    }
+
+    #[gpui::test]
+    fn vitals_fit_in_narrow_windows(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        wall.update(cx, |wall, _| {
+            let vital = libalembic::link::Vital { now: 100, max: 100 };
+            let status = Status {
+                health: vital,
+                stamina: vital,
+                mana: vital,
+                place: None,
+            };
+            wall.handle(Event::Report(1, Report::Status(Some(status))));
+        });
+        click(cx, "vitals-tab");
+        for (width, wrapped) in [(1200.0, false), (700.0, true)] {
+            cx.simulate_resize(size(px(width), px(600.0)));
+            cx.run_until_parked();
+            let row = cx.debug_bounds("vitals-1").unwrap();
+            let bars = cx.debug_bounds("vital-bars-1").unwrap();
+            assert!(row.right() <= px(width));
+            assert!(bars.right() <= row.right() && bars.bottom() <= row.bottom());
+            assert_eq!(bars.left() < row.left() + px(100.0), wrapped, "{width}");
+        }
     }
 
     #[gpui::test]

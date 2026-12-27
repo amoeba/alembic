@@ -103,6 +103,12 @@ fn announce(
         }),
     };
     let _ = events.unbounded_send(Event::Report(pid, Report::Status(Some(status))));
+    for text in [
+        "Welcome to Asheron's Call!\n".to_string(),
+        format!(r#"<Tell:IIDString:{pid}:{username} Mage>{username} Mage<\Tell> says, "Hello""#),
+    ] {
+        let _ = events.unbounded_send(Event::Report(pid, Report::Chat { kind: 0, text }));
+    }
 }
 
 /// Drain commands so the UI's sends never error, and add clients when accounts
