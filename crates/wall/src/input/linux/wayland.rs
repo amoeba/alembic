@@ -24,10 +24,14 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 
+/// The mouse buttons that gpui passes on.
+const BUTTONS: std::ops::RangeInclusive<u32> = 0x110..=0x116;
+
 const CONTROL: u32 = 1 << 2;
 const ALT: u32 = 1 << 3;
 const SUPER: u32 = 1 << 6;
 
+#[derive(Debug, PartialEq)]
 pub enum Raw {
     Key {
         /// From Linux's input-event-codes.h.
@@ -36,6 +40,8 @@ pub enum Raw {
         /// Whether the modifiers held make it the launcher's.
         shortcut: bool,
     },
+    /// A mouse button. gpui says which, so this is just for keeping in step with it.
+    Button,
     /// How far the mouse has moved, in points, even while it's held in place.
     Moved(f64, f64),
 }
@@ -43,7 +49,6 @@ pub enum Raw {
 pub struct Wayland {
     queue: EventQueue<Heard>,
     heard: Heard,
-    lock: Option<ZwpLockedPointerV1>,
 }
 
 struct Heard {
@@ -53,6 +58,8 @@ struct Heard {
     shapes: Option<WpCursorShapeManagerV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<Pointer>,
+    /// Whether the pointer should be held in place, including any that comes later.
+    holding: bool,
     /// Whether the keyboard is on our window.
     focused: bool,
     modifiers: u32,
@@ -63,6 +70,7 @@ struct Pointer {
     pointer: wl_pointer::WlPointer,
     movement: Option<ZwpRelativePointerV1>,
     shape: Option<WpCursorShapeDeviceV1>,
+    lock: Option<ZwpLockedPointerV1>,
     /// From when it came into our window, to show that we may change how it looks.
     entered: u32,
 }
@@ -102,16 +110,13 @@ impl Wayland {
             shapes: optional(&globals, &handle),
             keyboard: None,
             pointer: None,
+            holding: false,
             focused: false,
             modifiers: 0,
             events: Vec::new(),
         };
         queue.roundtrip(&mut heard).ok()?;
-        Some(Self {
-            queue,
-            heard,
-            lock: None,
-        })
+        Some(Self { queue, heard })
     }
 
     /// Whether there's a keyboard. One can be plugged in later.
@@ -137,32 +142,38 @@ impl Wayland {
 
     /// Hide the pointer and keep it where it is, or let it go.
     pub fn hold_pointer(&mut self, hold: bool) {
-        if let Some(lock) = self.lock.take() {
-            lock.destroy();
-        }
-        if let Some(pointer) = &self.heard.pointer {
-            if hold {
-                pointer.pointer.set_cursor(pointer.entered, None, 0, 0);
-                self.lock = self.heard.constraints.as_ref().map(|constraints| {
-                    let lifetime = Lifetime::Persistent;
-                    let handle = self.queue.handle();
-                    let surface = &self.heard.surface;
-                    constraints.lock_pointer(surface, &pointer.pointer, None, lifetime, &handle, ())
-                });
-            } else if let Some(shape) = &pointer.shape {
+        self.heard.holding = hold;
+        if hold {
+            self.heard.lock(&self.queue.handle());
+            self.hide_pointer();
+        } else if let Some(pointer) = &mut self.heard.pointer {
+            if let Some(lock) = pointer.lock.take() {
+                lock.destroy();
+            }
+            if let Some(shape) = &pointer.shape {
                 // gpui doesn't know that it was hidden. This is what it has over a client.
                 shape.set_shape(pointer.entered, Shape::Default);
             }
         }
         let _ = self.queue.flush();
     }
+
+    /// Hide the pointer if it's held. gpui shows it again whenever it comes into the
+    /// window, so this has to be repeated.
+    pub fn hide_pointer(&self) {
+        if let Some(pointer) = &self.heard.pointer
+            && self.heard.holding
+            // Without this, nothing would show it again afterwards.
+            && pointer.shape.is_some()
+        {
+            pointer.pointer.set_cursor(pointer.entered, None, 0, 0);
+            let _ = self.queue.flush();
+        }
+    }
 }
 
 impl Drop for Wayland {
     fn drop(&mut self) {
-        if let Some(lock) = self.lock.take() {
-            lock.destroy();
-        }
         self.heard.drop_pointer();
         self.heard.drop_keyboard();
         let _ = self.queue.flush();
@@ -179,8 +190,30 @@ where
 }
 
 impl Heard {
+    /// Keep the pointer where it is.
+    fn lock(&mut self, handle: &QueueHandle<Self>) {
+        if let Some(pointer) = &mut self.pointer
+            && let Some(constraints) = &self.constraints
+            && pointer.lock.is_none()
+        {
+            let lifetime = Lifetime::Persistent;
+            let lock = constraints.lock_pointer(
+                &self.surface,
+                &pointer.pointer,
+                None,
+                lifetime,
+                handle,
+                (),
+            );
+            pointer.lock = Some(lock);
+        }
+    }
+
     fn drop_pointer(&mut self) {
         if let Some(pointer) = self.pointer.take() {
+            if let Some(lock) = pointer.lock {
+                lock.destroy();
+            }
             if let Some(movement) = pointer.movement {
                 movement.destroy();
             }
@@ -232,8 +265,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for Heard {
                 movement: movement.map(|all| all.get_relative_pointer(&pointer, handle, ())),
                 shape: shapes.map(|all| all.get_pointer(&pointer, handle, ())),
                 pointer,
+                lock: None,
                 entered: 0,
             });
+            if heard.holding {
+                heard.lock(handle);
+            }
         }
     }
 }
@@ -279,10 +316,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Heard {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Enter { serial, .. } = event
-            && let Some(pointer) = &mut heard.pointer
-        {
-            pointer.entered = serial;
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                if let Some(pointer) = &mut heard.pointer {
+                    pointer.entered = serial;
+                }
+            }
+            wl_pointer::Event::Button { button, .. } if BUTTONS.contains(&button) => {
+                heard.events.push(Raw::Button);
+            }
+            _ => {}
         }
     }
 }

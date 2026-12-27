@@ -220,6 +220,9 @@ struct Wall {
     launch: Launch,
     configure: Configure,
     reconnect: Reconnect,
+    /// Keeps held keys from repeating shortcuts while the window is open.
+    #[cfg(target_os = "linux")]
+    _shortcuts: Option<gpui::Subscription>,
     /// Keeps the macOS raw-input event monitor alive while the window is open.
     #[cfg(target_os = "macos")]
     _monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
@@ -323,6 +326,8 @@ impl Wall {
             wall.active = window.is_window_active();
             if !wall.active {
                 wall.input.release();
+                #[cfg(target_os = "linux")]
+                wall.input.forget_keys();
             }
             wall.look();
         })
@@ -357,6 +362,8 @@ impl Wall {
             frames,
             #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
+            #[cfg(target_os = "linux")]
+            _shortcuts: None,
             input,
             watch: backend.watch,
             launch: backend.launch,
@@ -380,7 +387,10 @@ impl Wall {
             log: std::env::var_os("WALL_LOG").is_some(),
         };
         #[cfg(target_os = "linux")]
-        wall.input.watch(window, cx);
+        {
+            wall._shortcuts = Some(wall.input.guard_shortcuts(cx));
+            wall.input.watch(window, cx);
+        }
         wall.refresh(cx);
         if !wall.config.read(cx).settings.is_configured {
             wall.open_setup(window, cx);
@@ -1459,6 +1469,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn let_go(cx: &mut VisualTestContext, key: &str) {
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke {
+                key: key.into(),
+                ..Default::default()
+            },
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn keys_go_to_the_client_and_shortcuts_do_not(cx: &mut TestAppContext) {
         let (wall, log, cx) = walking(cx);
@@ -1474,6 +1494,33 @@ mod tests {
         assert!(!log.borrow().contains(&format!("{WM_CHAR:#x}")));
         cx.simulate_keystrokes("ctrl-alt-1");
         wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn holding_a_shortcut_runs_it_once(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        let playing = |cx: &mut VisualTestContext| wall.read_with(cx, |wall, _| wall.playing);
+        cx.simulate_keystrokes("ctrl-alt-e ctrl-alt-e ctrl-alt-e ctrl-alt-e");
+        assert_eq!(playing(cx), None);
+        let_go(cx, "e");
+        cx.simulate_keystrokes("ctrl-alt-e");
+        assert_eq!(playing(cx), Some(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn walking_into_a_shortcut_does_not_close_the_client(cx: &mut TestAppContext) {
+        let (_wall, log, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        let close = format!("{WM_CLOSE:#x}");
+        // On X11, repeats have the modifiers held now, and nothing says they're repeats.
+        cx.simulate_keystrokes("w w ctrl-alt-w ctrl-alt-w");
+        assert!(!log.borrow().contains(&close));
+        let_go(cx, "w");
+        cx.simulate_keystrokes("ctrl-alt-w");
+        assert!(log.borrow().contains(&close));
     }
 
     #[gpui::test]
