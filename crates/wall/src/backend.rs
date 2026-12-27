@@ -74,7 +74,8 @@ impl Backend {
         frames: Frames,
         events: UnboundedSender<Event>,
     ) -> anyhow::Result<Self> {
-        let address = link::listen(events.clone())?;
+        let links = link::listen(events.clone())?;
+        let address = links.address;
         let current = Rc::new(RefCell::new(Current::default()));
         let capture = OnceCell::new();
         Ok(Self {
@@ -140,6 +141,9 @@ impl Backend {
                 if changed {
                     // The old relay's clients are out of reach now.
                     let _ = events.unbounded_send(Event::Disconnected { retrying: false });
+                    // PIDs are only unique within a prefix.
+                    links.close();
+                    let _ = events.unbounded_send(Event::ClientChanged);
                     current.connect(address, &events);
                 }
             }),

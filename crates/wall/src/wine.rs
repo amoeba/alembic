@@ -174,6 +174,7 @@ impl Relay {
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
                     Some(("state", state)) => parse_state(state),
+                    Some(("done", pid)) => pid.parse().ok().map(Event::InjectDone),
                     Some(("failed", failure)) => parse_failure(failure),
                     _ => None,
                 };

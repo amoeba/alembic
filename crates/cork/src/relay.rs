@@ -18,7 +18,10 @@
 //!     client <pid>
 //!     gone <pid>
 //!     state <pid> <json>
+//!     done <pid>
 //!     failed <pid> <why it couldn't be injected or ejected>
+//!
+//! Each `inject` and `eject` gets a `done` or `failed`.
 //!
 //! `scanned` comes once, after every client that was running already.
 //!
@@ -124,15 +127,16 @@ fn window(pid: u32) -> Option<HWND> {
     window.map(|window| HWND(window as *mut _))
 }
 
-/// Do something to a client on a thread of its own, and say so if it fails.
+/// Do something to a client on a thread of its own, and say how that went.
 fn change(pid: u32, change: impl FnOnce(HWND) -> Result<()> + Send + 'static) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let result = window(pid).context("It has closed").and_then(change);
-        if let Err(error) = result {
-            let error = format!("{error:#}").replace('\n', " ");
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "failed {pid} {error}").and_then(|()| out.flush());
-        }
+        let line = match result {
+            Ok(()) => format!("done {pid}"),
+            Err(error) => format!("failed {pid} {error:#}").replace('\n', " "),
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
     })
 }
 

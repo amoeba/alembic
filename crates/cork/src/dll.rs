@@ -1,16 +1,20 @@
 //! Puts Alembic's DLL into running clients, and takes it out again.
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use libalembic::injector::{inject_into_process, is_known_client};
 use libalembic::link::{LINK, LINKED, UNLOAD, injecting_event};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HMODULE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_NORMAL, SendMessageTimeoutW, SendNotifyMessageW,
@@ -25,8 +29,8 @@ const UNLOAD_TIME: Duration = Duration::from_secs(10);
 /// How long the DLL gets to answer.
 const LINK_TIME: Duration = Duration::from_secs(5);
 
-/// One at a time, so that nothing is injected while it's still leaving.
-static BUSY: Mutex<()> = Mutex::new(());
+/// Held while a client, by PID, is being changed.
+static TURNS: LazyLock<Mutex<HashMap<u32, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
 
 struct Handle(HANDLE);
 
@@ -41,20 +45,33 @@ pub fn link(window: HWND, port: u16) {
     let _ = unsafe { SendNotifyMessageW(window, LINK, WPARAM(port.into()), LPARAM(0)) };
 }
 
+/// Wait for our turn to change a client, so that nothing is injected while it's still
+/// leaving. Others don't have to wait for one that's stuck.
+fn turn(pid: u32) -> Arc<Mutex<()>> {
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.entry(pid).or_default().clone()
+}
+
 /// Put the DLL into a client, and have it report to this port.
 pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
-    let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    let turn = turn(pid);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
     let process = open(pid)?;
-    if !is_loaded(&process)? {
+    let load = !is_loaded(&process)?;
+    if load {
         let path = std::env::current_exe()?.with_file_name(NAME);
         ensure!(path.exists(), "{} doesn't exist", path.display());
         let path = path.to_str().context("Path to alembic.dll isn't Unicode")?;
-        // Tells the DLL why it's there. It looks before this returns.
+        // Tells the DLL why it's there.
         let name = HSTRING::from(injecting_event(pid));
-        let _injecting = Handle(unsafe { CreateEventW(None, true, false, &name) }?);
-        inject_into_process(process.0, path, None)?;
+        let injecting = Handle(unsafe { CreateEventW(None, true, false, &name) }?);
+        let result = inject_into_process(process.0, path, None);
+        if result.is_err() {
+            // It could still load later.
+            std::mem::forget(injecting);
+        }
+        result?;
     }
-    // The DLL can be here for something else, like the desktop app.
     let mut answer = 0;
     unsafe {
         SendMessageTimeoutW(
@@ -67,27 +84,43 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
             Some(&mut answer),
         )
     };
-    ensure!(
-        answer as isize == LINKED,
-        "alembic.dll is in it, but isn't working. It may be too old, there for the desktop app, \
-         or kept out by another DLL"
-    );
-    Ok(())
+    if answer as isize == LINKED {
+        return Ok(());
+    }
+    if load {
+        // It leaves by itself if it can't hook the client. Either way, the next try needs
+        // it gone.
+        remove(&process, window)?;
+        bail!("alembic.dll couldn't hook the client. Another DLL may be in its way");
+    }
+    // The DLL can be here for something else, like the desktop app.
+    bail!(
+        "alembic.dll is in it, but isn't answering. It may be too old, or there for the desktop app"
+    )
 }
 
 /// Take the DLL out of a client.
 pub fn eject(pid: u32, window: HWND) -> Result<()> {
-    let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
-    let process = open(pid)?;
+    let turn = turn(pid);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    remove(&open(pid)?, window)
+}
+
+fn remove(process: &Handle, window: HWND) -> Result<()> {
     let started = Instant::now();
-    while is_loaded(&process)? {
-        // Each time, as there can be more than one, from different folders. The last to
-        // come has to leave first.
-        let _ = unsafe { SendNotifyMessageW(window, UNLOAD, WPARAM(0), LPARAM(0)) };
+    // Listing them can fail while the list changes.
+    while is_loaded(process).unwrap_or(true) {
+        if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
+            // It has closed.
+            break;
+        }
         ensure!(
             started.elapsed() < UNLOAD_TIME,
             "alembic.dll didn't unload. It may be too old to, or in use by another DLL"
         );
+        // Each time, as there can be more than one, from different folders. The last to
+        // come has to leave first.
+        let _ = unsafe { SendNotifyMessageW(window, UNLOAD, WPARAM(0), LPARAM(0)) };
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
@@ -96,6 +129,7 @@ pub fn eject(pid: u32, window: HWND) -> Result<()> {
 fn open(pid: u32) -> Result<Handle> {
     let access = PROCESS_CREATE_THREAD
         | PROCESS_QUERY_INFORMATION
+        | PROCESS_SYNCHRONIZE
         | PROCESS_VM_OPERATION
         | PROCESS_VM_READ
         | PROCESS_VM_WRITE;

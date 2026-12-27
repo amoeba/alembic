@@ -88,6 +88,8 @@ pub enum Event {
     Disconnected {
         retrying: bool,
     },
+    /// We use another game client now, so the ones we knew aren't ours any more.
+    ClientChanged,
     /// A new relay has reported every client that was running already.
     Scanned,
     /// How the relay is doing has changed.
@@ -103,6 +105,8 @@ pub enum Event {
     /// There won't be more from inside a client, most likely because it closed. Unlike
     /// `Gone`, this comes after all of its reports, and doesn't need the relay.
     ReportsEnded(u32, usize),
+    /// Alembic's DLL has been put into a running client, or taken out.
+    InjectDone(u32),
     /// Why Alembic's DLL couldn't be put into a running client, or taken out.
     InjectFailed(u32, String),
     Failed(String),
@@ -228,8 +232,9 @@ struct Client {
     status: Option<Status>,
     /// Whether it's in mouse look.
     looking: bool,
-    /// The connection from Alembic's DLL in it, if there is one.
-    link: Option<usize>,
+    /// The connections from Alembic's DLL in it. There can be another for a moment when it
+    /// connects again, and they can start and end in any order.
+    links: HashSet<usize>,
     /// Whether the DLL is on its way in or out.
     injecting: bool,
 }
@@ -498,9 +503,13 @@ impl Wall {
                     self.relay = (RelayStatus::Stopped, Instant::now());
                 }
             }
+            Event::ClientChanged => {
+                self.clients.clear();
+                self.chat = ChatLog::default();
+            }
             Event::Scanned => {
                 // Not the ones that are starting, or whose DLL is still talking to us.
-                let gone = |client: &Client| client.opened && !client.open && client.link.is_none();
+                let gone = |client: &Client| client.opened && !client.open && client.links.is_empty();
                 let gone = self.clients.iter().filter(|(_, client)| gone(client));
                 for pid in gone.map(|(pid, _)| *pid).collect::<Vec<_>>() {
                     self.clients.remove(&pid);
@@ -540,17 +549,18 @@ impl Wall {
             }
             Event::ReportsStarted(pid, link) => {
                 let client = self.client(pid);
-                (client.link, client.injecting) = (Some(link), false);
+                client.links.insert(link);
+                client.injecting = false;
             }
             Event::Report(_, Report::Hello { .. }) => {}
             Event::ReportsEnded(pid, link) => {
                 let client = self.client(pid);
-                if client.link.is_some_and(|current| current != link) {
-                    // It has connected again since.
+                client.links.remove(&link);
+                if !client.links.is_empty() {
                     return;
                 }
                 (client.status, client.looking) = (None, false);
-                (client.link, client.injecting) = (None, false);
+                client.injecting = false;
                 if !client.open {
                     self.chat.remove(pid);
                     // Without a relay, it could also have moved to another launcher. Then
@@ -560,6 +570,11 @@ impl Wall {
                     }
                 }
                 self.look();
+            }
+            Event::InjectDone(pid) => {
+                if let Some(client) = self.clients.get_mut(&pid) {
+                    client.injecting = false;
+                }
             }
             Event::InjectFailed(pid, error) => {
                 if let Some(client) = self.clients.get_mut(&pid) {
@@ -594,7 +609,7 @@ impl Wall {
             return;
         }
         client.injecting = true;
-        let inject = client.link.is_none();
+        let inject = client.links.is_empty();
         self.error = None;
         (self.inject)(pid, inject);
     }
@@ -1570,20 +1585,20 @@ mod tests {
             wall.handle(Event::ReportsStarted(1, 0));
             let text = "Hi".into();
             wall.handle(Event::Report(1, Report::Chat { kind: 0, text }));
-            assert!(wall.clients[&1].link.is_some());
+            assert!(!wall.clients[&1].links.is_empty());
             wall.toggle_dll(1);
             assert!(wall.clients[&1].injecting);
             wall.handle(Event::ReportsEnded(1, 0));
             let client = &wall.clients[&1];
-            assert!(client.link.is_none() && !client.injecting && client.status.is_none());
+            assert!(client.links.is_empty() && !client.injecting && client.status.is_none());
             assert!(wall.chat.has(1));
             // An old connection can end after the next has started.
-            wall.handle(Event::ReportsStarted(1, 1));
             wall.handle(Event::ReportsStarted(1, 2));
+            wall.handle(Event::ReportsStarted(1, 1));
             wall.handle(Event::ReportsEnded(1, 1));
-            assert_eq!(wall.clients[&1].link, Some(2));
+            assert!(!wall.clients[&1].links.is_empty());
             wall.handle(Event::ReportsEnded(1, 2));
-            assert_eq!(wall.clients[&1].link, None);
+            assert!(wall.clients[&1].links.is_empty());
             wall.toggle_dll(1);
             wall.handle(Event::InjectFailed(1, "no room".into()));
             assert!(!wall.clients[&1].injecting);
@@ -1610,6 +1625,14 @@ mod tests {
 
             wall.handle(Event::Relay(RelayStatus::Connected));
             wall.handle(Event::Appeared(1));
+            // Another prefix can have clients with the same PIDs.
+            wall.handle(Event::Launched(1, account));
+            wall.handle(Event::Disconnected { retrying: false });
+            wall.handle(Event::ClientChanged);
+            wall.handle(Event::ReportsEnded(1, 0));
+            assert!(wall.clients.is_empty());
+            wall.handle(Event::Appeared(1));
+            wall.handle(Event::Relay(RelayStatus::Connected));
             // The relay and the DLL can say that it closed in either order.
             wall.handle(Event::Gone(1));
             wall.handle(status());

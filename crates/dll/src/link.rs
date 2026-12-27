@@ -112,13 +112,13 @@ pub fn attach() -> anyhow::Result<bool> {
         unsafe { wait(window) };
         return Ok(true);
     }
-    if let Some(address) = address.and_then(|address| address.parse().ok()) {
-        connect(address);
-    }
-    if known {
-        let _ = enable();
-    } else {
+    // The client works without us, so stay even if we can't do anything.
+    if !known {
         unsafe { log_message("Unknown acclient.exe build: reporting nothing") };
+    } else if enable()
+        && let Some(address) = address.and_then(|address| address.parse().ok())
+    {
+        connect(address);
     }
     Ok(true)
 }
@@ -192,7 +192,8 @@ unsafe extern "system" fn waiting(
     match message {
         LINK => {
             if !enable() {
-                // Still waiting, to be told to leave.
+                // Another try needs a new copy of us.
+                unload();
                 return LRESULT(0);
             }
             // If someone is in front of us, we stay. It only means we can't unload.
