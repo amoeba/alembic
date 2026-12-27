@@ -16,6 +16,8 @@ cargo run --release
 
 Set `WALL_LOG=1` to log events, frame rate and delay.
 
+What each client you launch prints, and when its output ends, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.
+
 ### Setting up
 
 The wizard goes through the game client, permission to record the screen, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…**, or change the same things in **Settings**.

@@ -612,14 +612,18 @@ impl Wall {
     fn launch(&mut self) {
         let mut ticked: Vec<usize> = self.ticked.drain().collect();
         ticked.sort();
-        let accounts = ticked
-            .into_iter()
-            .map(|i| {
-                let account = self.accounts[i].clone();
-                (self.servers[account.server_index].clone(), account)
-            })
-            .collect();
         self.error = None;
+        let mut accounts = Vec::new();
+        for i in ticked {
+            let account = self.accounts[i].clone();
+            if let Some(server) = self.servers.get(account.server_index) {
+                accounts.push((server.clone(), account));
+            } else {
+                let error = format!("{}: its server doesn't exist", account.username);
+                eprintln!("{error}");
+                self.error = Some(error.into());
+            }
+        }
         (self.launch)(accounts);
     }
 
@@ -1164,6 +1168,25 @@ mod tests {
             assert!(wall.clients.contains(&1));
         });
         assert!(log.borrow().contains(&"reconnect".into()));
+    }
+
+    #[gpui::test]
+    fn launching_without_a_server_is_an_error(cx: &mut TestAppContext) {
+        let (wall, _log, cx) = walking(cx);
+        let launched = Rc::new(RefCell::new(Vec::new()));
+        let names = launched.clone();
+        wall.update(cx, |wall, _| {
+            wall.launch = Box::new(move |accounts| {
+                let accounts = accounts.into_iter().map(|(_, account)| account.username);
+                names.borrow_mut().extend(accounts);
+            });
+            wall.accounts[0].server_index = 99;
+            wall.ticked.extend([0, 1]);
+            wall.launch();
+            let error = wall.error.as_ref().unwrap();
+            assert_eq!(error.as_ref(), "Fake 1: its server doesn't exist");
+        });
+        assert_eq!(*launched.borrow(), ["Fake 2"]);
     }
 
     #[gpui::test]
