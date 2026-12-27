@@ -25,6 +25,7 @@ use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
 use x11rb::protocol::dri3::{self, ConnectionExt as _};
+use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window as XWindow};
 use x11rb::rust_connection::RustConnection;
 use xgpui_gpu_interop::wgpu;
@@ -292,6 +293,11 @@ fn capture_loop(
 ) -> Result<()> {
     let (conn, _screen) = x11rb::connect(None).context("connect to X")?;
     conn.dri3_query_version(1, 2)?.reply().context("DRI3 >= 1.2 required")?;
+    // Each extension must be version-negotiated before its requests work; without
+    // this the server rejects DamageCreate with BadRequest. XFixes underpins Damage.
+    conn.composite_query_version(0, 4)?.reply().context("Composite required")?;
+    conn.xfixes_query_version(5, 0)?.reply().context("XFixes required")?;
+    conn.damage_query_version(1, 1)?.reply().context("Damage required")?;
     conn.composite_redirect_window(window, Redirect::AUTOMATIC)?
         .check()
         .context("redirect window")?;

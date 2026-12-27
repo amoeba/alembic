@@ -1,10 +1,11 @@
 //! Runs cork under Wine: to launch clients, and to pass them input.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -198,16 +199,34 @@ fn run_launch(mut command: Command) -> Result<u32> {
         .spawn()
         .context("Failed to start Wine")?;
 
+    // The moment we launch, start logging everything cork and Wine print, and keep a
+    // handle on the process so the client's status (and eventual exit) is tracked.
+    let log_path = std::env::temp_dir().join(format!("wall-client-{}.log", child.id()));
+    let log = Arc::new(Mutex::new(File::create(&log_path).ok()));
+    log_line(&log, &format!("-- launching {command:?} --"));
+    eprintln!("client launch: logging to {}", log_path.display());
+
     let stdout = child.stdout.take().context("No cork stdout")?;
-    let error = find_error(child.stderr.take().context("No cork stderr")?);
+    let error = find_error(child.stderr.take().context("No cork stderr")?, log.clone());
     let mut lines = BufReader::new(stdout).split(b'\n').map_while(Result::ok);
     while let Some(line) = lines.next() {
+        if let Some(f) = log.lock().unwrap().as_mut() {
+            let _ = f.write_all(&line);
+            let _ = f.write_all(b"\n");
+        }
         if let Some(pid) = String::from_utf8_lossy(&line).trim().strip_prefix("PID ") {
             let pid = pid.parse().context("Bad PID from cork")?;
+            let log = log.clone();
             std::thread::spawn(move || {
                 // The client inherits this, so keep it from filling up.
-                lines.for_each(drop);
-                child.wait()
+                for line in lines {
+                    if let Some(f) = log.lock().unwrap().as_mut() {
+                        let _ = f.write_all(&line);
+                        let _ = f.write_all(b"\n");
+                    }
+                }
+                let status = child.wait();
+                log_line(&log, &format!("-- client (cork PID {pid}) exited: {status:?} --"));
             });
             return Ok(pid);
         }
@@ -217,14 +236,28 @@ fn run_launch(mut command: Command) -> Result<u32> {
     anyhow::bail!("{}", error.unwrap_or("cork failed".into()))
 }
 
+/// Append a line to a client's launch log, if the file opened.
+fn log_line(log: &Arc<Mutex<Option<File>>>, line: &str) {
+    if let Some(f) = log.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// Pick cork's error out of what it and Wine write to stderr. Reads until the end, since
 /// they'd get stuck if nobody did.
-fn find_error(stderr: impl Read + std::marker::Send + 'static) -> mpsc::Receiver<String> {
+fn find_error(
+    stderr: impl Read + std::marker::Send + 'static,
+    log: Arc<Mutex<Option<File>>>,
+) -> mpsc::Receiver<String> {
     let (sender, error) = mpsc::channel();
     std::thread::spawn(move || {
         let mut first = None;
         // Not `lines`, which gives up at anything that isn't UTF-8.
         for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+            if let Some(f) = log.lock().unwrap().as_mut() {
+                let _ = f.write_all(&line);
+                let _ = f.write_all(b"\n");
+            }
             let line = String::from_utf8_lossy(&line);
             let line = line.trim();
             if let Some(error) = line.strip_prefix("Error: ") {
