@@ -2,6 +2,9 @@
 //!
 //! The launcher listens on a local address and passes it to the client in
 //! `ADDRESS_VARIABLE`. The DLL connects to it and sends one `Report` per line, as JSON.
+//!
+//! Clients outlive launchers. So cork's relay, which every launcher starts anew, sends
+//! `LINK` to each client it finds, and the DLL in it connects to that launcher instead.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +14,20 @@ pub const ADDRESS_VARIABLE: &str = "ALEMBIC_LINK";
 /// client's pixels. LPARAM has x in its low half and y in its high half, both signed.
 /// The game doesn't use this number, which is from the range for applications.
 pub const MOUSE_MOVED: u32 = 0xa1eb;
+
+/// A window message to the DLL: report to this local port from now on, which is WPARAM.
+/// Also what a DLL that was injected into a running client waits for before it does
+/// anything, as only the client's main thread can safely change the client.
+pub const LINK: u32 = 0xa1ec;
+
+/// A window message to the DLL: undo everything, and unload.
+pub const UNLOAD: u32 = 0xa1ed;
+
+/// The name of an event that exists while the relay injects the DLL into this process,
+/// which tells it to wait for `LINK`.
+pub fn injecting_event(pid: u32) -> String {
+    format!("AlembicInjecting-{pid}")
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

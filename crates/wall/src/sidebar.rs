@@ -613,6 +613,7 @@ mod tests {
             watch: Box::new(|_| {}),
             configure: Box::new(|_| {}),
             reconnect: Box::new(|| {}),
+            inject: Box::new(|_, _| {}),
             launch: Box::new({
                 let launched = launched.clone();
                 move |accounts| {

@@ -9,11 +9,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::channel::mpsc::UnboundedSender;
 use libalembic::client_config::{LaunchCommand, WineClientConfig};
 use libalembic::community::CommunityServer;
+use libalembic::link::Report;
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
+use crate::Event;
+use crate::backend::Inject;
 use crate::config::{Config, Sources};
 
 /// The account that never launches.
@@ -30,6 +34,17 @@ pub use macos::start;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::start;
+
+/// Pretend to put Alembic's DLL into a client or take it out, which always works.
+fn inject(events: UnboundedSender<Event>) -> Inject {
+    Box::new(move |pid, inject| {
+        let _ = events.unbounded_send(if inject {
+            Event::Report(pid, Report::Hello { pid })
+        } else {
+            Event::ReportsEnded(pid)
+        });
+    })
+}
 
 /// Servers and accounts to show in the sidebar.
 pub(crate) fn settings() -> (Vec<ServerInfo>, Vec<Account>) {

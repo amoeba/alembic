@@ -11,7 +11,7 @@ use std::mem::transmute;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use libalembic::link::{MOUSE_MOVED, Report};
+use libalembic::link::{LINK, MOUSE_MOVED, Report, UNLOAD};
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use super::Running;
 use crate::link;
 use crate::logging::log_message;
 
@@ -39,6 +40,9 @@ pub struct InputManager {
     window: HWND,
 }
 
+pub const USE_TIME: usize = 0x0068_ABB0;
+pub const WINDOW_PROC: usize = 0x0043_9860;
+
 /// `void CInputManager_WIN32::UseTime()`
 type fn_UseTime = extern "thiscall" fn(This: *mut InputManager);
 /// The client's window procedure. It only passes messages it knows on to the input
@@ -46,12 +50,12 @@ type fn_UseTime = extern "thiscall" fn(This: *mut InputManager);
 type fn_WindowProc = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 pub static Hook_UseTime: Lazy<GenericDetour<fn_UseTime>> = Lazy::new(|| {
-    let ori: fn_UseTime = unsafe { transmute(0x0068_ABB0_usize) };
+    let ori: fn_UseTime = unsafe { transmute(USE_TIME) };
     unsafe { GenericDetour::new(ori, Hook_UseTime_Impl).unwrap() }
 });
 
 pub static Hook_WindowProc: Lazy<GenericDetour<fn_WindowProc>> = Lazy::new(|| {
-    let ori: fn_WindowProc = unsafe { transmute(0x0043_9860_usize) };
+    let ori: fn_WindowProc = unsafe { transmute(WINDOW_PROC) };
     unsafe { GenericDetour::new(ori, Hook_WindowProc_Impl).unwrap() }
 });
 
@@ -65,7 +69,13 @@ static REMOTE: AtomicBool = AtomicBool::new(false);
 /// launcher doesn't hear about mouse look.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
+/// Report mouse look again if it's on, as there's a new launcher to tell.
+pub fn repeat() {
+    MOUSE_LOOK.store(false, Ordering::Relaxed);
+}
+
 extern "thiscall" fn Hook_UseTime_Impl(This: *mut InputManager) {
+    let _running = Running::new();
     if MANAGER.swap(This, Ordering::Relaxed).is_null() {
         match unsafe { take_cursor() } {
             Ok(()) => TAKEN.store(true, Ordering::Relaxed),
@@ -85,6 +95,18 @@ extern "system" fn Hook_WindowProc_Impl(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let _running = Running::new();
+    match message {
+        LINK => {
+            link::connect_to_port(wparam.0 as u16);
+            return LRESULT(0);
+        }
+        UNLOAD => {
+            link::unload();
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     if matches!(message, WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST | MOUSE_MOVED) {
         // The relay sends its messages, while real input goes through the queue.
         let sent = unsafe { InSendMessageEx(None) } != ISMEX_NOSEND;
@@ -130,6 +152,26 @@ unsafe fn take_cursor() -> windows::core::Result<()> {
     }
 }
 
+/// Whether nobody else has put themselves there since. True if we never did.
+pub unsafe fn has_cursor() -> bool {
+    REAL.get().is_none()
+        || unsafe {
+            *(SET_CURSOR_POS as *const usize) == set_cursor_pos as *const () as usize
+                && *(GET_CURSOR_POS as *const usize) == get_cursor_pos as *const () as usize
+        }
+}
+
+/// Undo `take_cursor`.
+pub unsafe fn return_cursor() -> windows::core::Result<()> {
+    let Some((set, get)) = REAL.get() else {
+        return Ok(());
+    };
+    unsafe {
+        replace(SET_CURSOR_POS, *set as *const () as usize)?;
+        replace(GET_CURSOR_POS, *get as *const () as usize)
+    }
+}
+
 /// Unlike a plain write, this works on read-only memory.
 unsafe fn replace(import: usize, function: usize) -> windows::core::Result<()> {
     unsafe {
@@ -151,6 +193,7 @@ fn remote() -> Option<*mut InputManager> {
 }
 
 extern "system" fn set_cursor_pos(x: i32, y: i32) -> BOOL {
+    let _running = Running::new();
     match (remote(), REAL.get()) {
         (None, Some((set, _))) => set(x, y),
         // The client keeps track of where it has put it.
@@ -159,6 +202,7 @@ extern "system" fn set_cursor_pos(x: i32, y: i32) -> BOOL {
 }
 
 extern "system" fn get_cursor_pos(point: *mut POINT) -> BOOL {
+    let _running = Running::new();
     match (remote(), REAL.get()) {
         (Some(manager), _) if !point.is_null() => unsafe {
             (*point) = POINT {

@@ -1,0 +1,120 @@
+"""Puts Alembic's DLL into a running client and takes it out, over and over. See the README.
+
+Usage: injection.py [rounds]
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+BUILD = Path(__file__).parents[2] / "target/i686-pc-windows-gnu/debug"
+WINE = os.environ.get("WINE", "wine")
+WM_CLOSE = 0x10
+HOOK_TOO = 0x8000
+
+
+class Launcher:
+    """What a launcher does: listens for reports, and runs a relay."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.reports = Counter()
+        self.links = 0
+        self.open_links = 0
+        self.lines = []
+        threading.Thread(target=self.accept, daemon=True).start()
+        port = self.listener.getsockname()[1]
+        self.relay = subprocess.Popen(
+            [WINE, BUILD / "cork.exe", "relay"],
+            env=os.environ | {"ALEMBIC_LINK": f"127.0.0.1:{port}"},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.relay.stdout:
+            self.lines.append(line.strip())
+
+    def accept(self):
+        while True:
+            client, _ = self.listener.accept()
+            threading.Thread(target=self.listen, args=(client,), daemon=True).start()
+
+    def listen(self, client):
+        lines = client.makefile()
+        # Other programs can try the port too.
+        if not next(lines, "").startswith('{"hello"'):
+            return
+        self.links += 1
+        self.open_links += 1
+        for line in lines:
+            self.reports[next(iter(json.loads(line)))] += 1
+        self.open_links -= 1
+
+    def send(self, line):
+        self.relay.stdin.write(f"{line}\n")
+        self.relay.stdin.flush()
+
+    def said(self, start):
+        return [line for line in self.lines if line.startswith(start)]
+
+    def inject(self, pid):
+        links, chat = self.links, self.reports["chat"]
+        self.send(f"inject {pid}")
+        wait(lambda: self.links > links and self.reports["chat"] > chat + 3, "injecting")
+
+    def eject(self, pid):
+        self.send(f"eject {pid}")
+        wait(lambda: self.open_links == 0, "ejecting")
+
+
+def wait(done, what):
+    deadline = time.time() + 20
+    while not done():
+        if time.time() > deadline:
+            sys.exit(f"FAILED: {what} took too long")
+        time.sleep(0.02)
+
+
+rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+subprocess.Popen([WINE, BUILD / "examples/hooked.exe"])
+first = Launcher()
+wait(lambda: first.said("client"), "starting")
+pid = first.said("client")[0].split()[1]
+
+for _ in range(rounds):
+    first.inject(pid)
+    first.eject(pid)
+first.inject(pid)
+wait(lambda: first.reports["mouse_look"] > 0, "mouse look")
+assert not first.said("failed") and not first.said("gone"), first.lines
+print(f"Injected and ejected {rounds} times")
+
+first.send(f"{pid} {HOOK_TOO} 1 0")
+first.send(f"eject {pid}")
+wait(lambda: first.said("failed"), "refusing to eject")
+chat = first.reports["chat"]
+wait(lambda: first.reports["chat"] > chat, "chat after refusing")
+first.send(f"{pid} {HOOK_TOO} 0 0")
+print("Wasn't ejected from under another hook")
+
+second = Launcher()
+wait(lambda: second.reports["chat"] > 3 and first.open_links == 0, "a new launcher")
+print("Moved to a new launcher")
+
+second.eject(pid)
+time.sleep(1)
+assert not second.said("failed") and not second.said("gone"), second.lines
+second.send(f"{pid} {WM_CLOSE} 0 0")
+wait(lambda: second.said(f"gone {pid}"), "closing")
+print("Closed")
+first.relay.stdin.close()
+second.relay.stdin.close()

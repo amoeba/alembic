@@ -4,6 +4,7 @@ use libalembic::{acclient::PStringBase, link::Report, msg::client_server::Client
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 
+use super::Running;
 use crate::{ensure_channel, link};
 
 // char_ptr
@@ -87,6 +88,8 @@ pub static Hook_AddTextToScroll_char_ptr_ptr: Lazy<
 });
 
 // ushort_ptr_ptr
+pub const ADD_TEXT_TO_SCROLL: usize = 0x005649F0;
+
 type fn_AddTextToScroll_Impl_ushort_ptr_ptr =
     extern "thiscall" fn(This: *mut c_void, text: *mut c_void, a: u32, b: u8, c: u32) -> i32;
 
@@ -97,6 +100,7 @@ extern "thiscall" fn Hook_AddTextToScroll_Impl_ushort_ptr_ptr(
     b: u8,
     c: u32,
 ) -> i32 {
+    let _running = Running::new();
     if link::attached() {
         let line =
             unsafe { PStringBase::<*const u16>::new(text).and_then(|text| text.to_string()) };
@@ -134,7 +138,7 @@ extern "thiscall" fn Hook_AddTextToScroll_Impl_ushort_ptr_ptr(
 pub static Hook_AddTextToScroll_ushort_ptr_ptr: Lazy<
     GenericDetour<fn_AddTextToScroll_Impl_ushort_ptr_ptr>,
 > = Lazy::new(|| {
-    let address: isize = 0x005649F0 as isize;
+    let address = ADD_TEXT_TO_SCROLL;
     let ori: fn_AddTextToScroll_Impl_ushort_ptr_ptr = unsafe { std::mem::transmute(address) };
     return unsafe { GenericDetour::new(ori, Hook_AddTextToScroll_Impl_ushort_ptr_ptr).unwrap() };
 });

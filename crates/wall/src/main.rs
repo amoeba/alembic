@@ -37,7 +37,7 @@ use libalembic::link::{Report, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
-use backend::{Backend, Configure, Launch, Reconnect, Watch};
+use backend::{Backend, Configure, Inject, Launch, Reconnect, Watch};
 use capture::Frames;
 use config::{Config, Sources};
 use input::{Input, Viewport};
@@ -99,6 +99,8 @@ pub enum Event {
     /// There won't be more from inside a client, most likely because it closed. Unlike
     /// `Gone`, this comes after all of its reports, and doesn't need the relay.
     ReportsEnded(u32),
+    /// Why Alembic's DLL couldn't be put into a running client, or taken out.
+    InjectFailed(u32, String),
     Failed(String),
     /// Something that had failed with this error works again.
     Recovered(String),
@@ -220,6 +222,10 @@ struct Client {
     status: Option<Status>,
     /// Whether it's in mouse look.
     looking: bool,
+    /// Whether it has Alembic's DLL, which is connected to us.
+    linked: bool,
+    /// Whether the DLL is on its way in or out.
+    injecting: bool,
 }
 
 struct Wall {
@@ -241,6 +247,7 @@ struct Wall {
     launch: Launch,
     configure: Configure,
     reconnect: Reconnect,
+    inject: Inject,
     /// Keeps held keys from repeating shortcuts while the window is open.
     #[cfg(target_os = "linux")]
     _shortcuts: Option<gpui::Subscription>,
@@ -385,6 +392,7 @@ impl Wall {
             launch: backend.launch,
             configure: backend.configure,
             reconnect: backend.reconnect,
+            inject: backend.inject,
             clients: BTreeMap::new(),
             chat: ChatLog::default(),
             page: Page::default(),
@@ -474,6 +482,8 @@ impl Wall {
                 for client in self.clients.values_mut() {
                     client.open = false;
                     client.state = None;
+                    // Only it would have said that this failed.
+                    client.injecting = false;
                 }
                 if retrying {
                     (self.reconnect)();
@@ -512,16 +522,28 @@ impl Wall {
                 self.client(pid).looking = on;
                 self.look();
             }
-            Event::Report(_, Report::Hello { .. }) => {}
+            Event::Report(pid, Report::Hello { .. }) => {
+                let client = self.client(pid);
+                (client.linked, client.injecting) = (true, false);
+            }
             Event::ReportsEnded(pid) => {
                 let client = self.client(pid);
                 (client.status, client.looking) = (None, false);
+                (client.linked, client.injecting) = (false, false);
                 if !client.open {
                     // The relay won't say that it has gone, or already has.
                     self.clients.remove(&pid);
+                    self.chat.remove(pid);
                 }
-                self.chat.remove(pid);
                 self.look();
+            }
+            Event::InjectFailed(pid, error) => {
+                if let Some(client) = self.clients.get_mut(&pid) {
+                    client.injecting = false;
+                }
+                let error = format!("{}: {error}", self.name(pid));
+                eprintln!("{error}");
+                self.error = Some(error.into());
             }
             Event::Failed(error) => {
                 eprintln!("{error}");
@@ -539,6 +561,15 @@ impl Wall {
     /// What we know about a client, from now on if it's news to us.
     fn client(&mut self, pid: u32) -> &mut Client {
         self.clients.entry(pid).or_default()
+    }
+
+    /// Put Alembic's DLL into a client, or take it out if it's there.
+    fn toggle_dll(&mut self, pid: u32) {
+        self.error = None;
+        let client = self.client(pid);
+        client.injecting = true;
+        let inject = !client.linked;
+        (self.inject)(pid, inject);
     }
 
     /// The clients on the wall, in its order.
@@ -1225,6 +1256,7 @@ mod tests {
                 }
             }),
             reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
+            inject: Box::new(|_, _| {}),
         };
         let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {
@@ -1507,11 +1539,28 @@ mod tests {
             assert_eq!(wall.name(1), "Ann");
             assert!(wall.clients[&1].status.is_some());
 
+            // The DLL can leave a client that stays open, which keeps its chat.
+            wall.handle(Event::Report(1, Report::Hello { pid: 1 }));
+            let text = "Hi".into();
+            wall.handle(Event::Report(1, Report::Chat { kind: 0, text }));
+            assert!(wall.clients[&1].linked);
+            wall.toggle_dll(1);
+            assert!(wall.clients[&1].injecting);
+            wall.handle(Event::ReportsEnded(1));
+            let client = &wall.clients[&1];
+            assert!(!client.linked && !client.injecting && client.status.is_none());
+            assert!(wall.chat.has(1));
+            wall.toggle_dll(1);
+            wall.handle(Event::InjectFailed(1, "no room".into()));
+            assert!(!wall.clients[&1].injecting);
+            assert_eq!(wall.error.as_deref(), Some("Ann: no room"));
+
             // The relay and the DLL can say that it closed in either order.
             wall.handle(Event::Gone(1));
             wall.handle(status());
             wall.handle(Event::ReportsEnded(1));
             assert!(wall.clients.is_empty());
+            assert!(!wall.chat.has(1));
             wall.handle(Event::Appeared(1));
             wall.handle(Event::ReportsEnded(1));
             assert_eq!(wall.open_clients().count(), 1);
@@ -1594,6 +1643,18 @@ mod tests {
             wall.handle(Event::Report(1, Report::Status(Some(status))));
         });
         click(cx, "vitals-tab");
+        assert!(cx.debug_bounds("dll-of-1").is_none());
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Relay(RelayStatus::Connected));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // The button doesn't play the client, as the rest of the row does.
+        click(cx, "dll-of-1");
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.clients[&1].injecting);
+            assert_eq!(wall.playing, None);
+        });
         for (width, wrapped) in [(1200.0, false), (700.0, true)] {
             cx.simulate_resize(size(px(width), px(600.0)));
             cx.run_until_parked();

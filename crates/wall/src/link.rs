@@ -29,9 +29,10 @@ fn pass_on(client: TcpStream, events: &UnboundedSender<Event>) {
     let mut reports = BufReader::new(client)
         .lines()
         .map_while(|line| serde_json::from_str(&line.ok()?).ok());
-    let Some(Report::Hello { pid }) = reports.next() else {
+    let Some(hello @ Report::Hello { pid }) = reports.next() else {
         return;
     };
+    let _ = events.unbounded_send(Event::Report(pid, hello));
     for report in reports {
         if events.unbounded_send(Event::Report(pid, report)).is_err() {
             return;
@@ -58,7 +59,9 @@ mod tests {
         let hello = r#"{"hello":{"pid":32}}"#;
         writeln!(client, "{hello}\n{chat}\nnonsense\n{chat}").unwrap();
 
-        let mut events = futures::executor::block_on_stream(events.take(2));
+        let mut events = futures::executor::block_on_stream(events.take(3));
+        let hello = events.next();
+        assert!(matches!(hello, Some(Event::Report(32, Report::Hello { .. }))));
         let Some(Event::Report(32, Report::Chat { kind: 5, text })) = events.next() else {
             panic!("not the chat");
         };

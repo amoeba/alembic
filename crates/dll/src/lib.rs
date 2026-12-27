@@ -21,7 +21,7 @@ mod link;
 mod logging;
 mod runtime;
 
-use std::{ffi::c_void, thread, time::Duration};
+use std::{ffi::c_void, sync::atomic::Ordering, thread, time::Duration};
 
 use channel::ensure_channel;
 use client::{ensure_client, shutdown_client};
@@ -59,7 +59,8 @@ fn on_attach() -> Result<(), anyhow::Error> {
 }
 
 fn on_detach() -> anyhow::Result<()> {
-    // The game is exiting, and has already stopped the thread that sends reports.
+    // Either the game is exiting, and has already stopped the thread that sends reports,
+    // or `link::unload` has cleaned up.
     if link::attached() {
         return Ok(());
     }
@@ -89,10 +90,15 @@ fn on_detach() -> anyhow::Result<()> {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "system" fn DllMain(_hinst: HANDLE, reason: u32, _reserved: *mut c_void) -> i32 {
+unsafe extern "system" fn DllMain(module: HANDLE, reason: u32, _reserved: *mut c_void) -> i32 {
     unsafe {
         match reason {
             DLL_PROCESS_ATTACH => {
+                link::MODULE.store(module.0, Ordering::Relaxed);
+                if !link::has_room() {
+                    log_message("Not loading: the client is running out of TLS slots");
+                    return 0;
+                }
                 log_message("DllMain: DLL_PROCESS_ATTACH, initializing hooks");
                 match on_attach() {
                     Ok(_) => log_message("on_attach succeeded"),

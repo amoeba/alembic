@@ -1,6 +1,7 @@
 //! What the window needs from the outside world, so that it can be faked.
 
 use std::cell::{OnceCell, RefCell};
+use std::net::SocketAddr;
 use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
@@ -18,6 +19,7 @@ pub type Watch = Box<dyn Fn(Option<u32>)>;
 pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>)>;
 pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
 pub type Reconnect = Box<dyn Fn()>;
+pub type Inject = Box<dyn Fn(u32, bool)>;
 
 /// Besides these, a backend fills in `Frames` and reports `Event`s.
 pub struct Backend {
@@ -31,6 +33,9 @@ pub struct Backend {
     pub configure: Configure,
     /// Get back in touch with the clients after `Event::Disconnected`, with a new relay.
     pub reconnect: Reconnect,
+    /// Put Alembic's DLL into a running client, or take it out if false. It reports once
+    /// it's in, and stops before it's out.
+    pub inject: Inject,
 }
 
 /// The game client in use, and the relay in its Wine prefix.
@@ -42,7 +47,7 @@ struct Current {
 
 impl Current {
     /// Replace the relay, if there is one.
-    fn connect(&mut self, events: &UnboundedSender<Event>) {
+    fn connect(&mut self, address: SocketAddr, events: &UnboundedSender<Event>) {
         self.relay = None;
         let tell = |status| {
             let _ = events.unbounded_send(Event::Relay(status));
@@ -52,7 +57,7 @@ impl Current {
         };
         // Before it starts, since it reports the rest itself.
         tell(RelayStatus::Starting);
-        match Relay::start(client, events.clone()) {
+        match Relay::start(client, address, events.clone()) {
             Ok(relay) => self.relay = Some(relay),
             Err(error) => {
                 tell(RelayStatus::Stopped);
@@ -100,9 +105,17 @@ impl Backend {
                     };
                     // We may have given up on it, but we wouldn't see the clients.
                     if !current.relay.as_ref().is_some_and(Relay::is_running) {
-                        current.connect(&events);
+                        current.connect(address, &events);
                     }
                     wine::launch(client, address, accounts, events.clone());
+                }
+            }),
+            inject: Box::new({
+                let current = current.clone();
+                move |pid, inject| {
+                    if let Some(relay) = &current.borrow().relay {
+                        relay.inject(pid, inject);
+                    }
                 }
             }),
             reconnect: Box::new({
@@ -112,7 +125,7 @@ impl Backend {
                     if let Some(relay) = &current.relay {
                         relay.end_if_stuck();
                     }
-                    current.connect(&events);
+                    current.connect(address, &events);
                 }
             }),
             configure: Box::new(move |client| {
@@ -127,7 +140,7 @@ impl Backend {
                 if changed {
                     // The old relay's clients are out of reach now.
                     let _ = events.unbounded_send(Event::Disconnected { retrying: false });
-                    current.connect(&events);
+                    current.connect(address, &events);
                 }
             }),
         })

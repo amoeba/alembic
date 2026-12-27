@@ -1,23 +1,26 @@
 //! Runs on the game's main thread, once a frame. The client's own functions are only
 //! safe to call from here, so this is also the place to act on the game from.
 
-use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use libalembic::link::{Report, Status};
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 
+use super::Running;
 use crate::{game, link};
 
 const INTERVAL: Duration = Duration::from_millis(250);
+
+pub const USE_TIME: usize = 0x0041_1FA0;
 
 /// `bool Client::UseTime()`
 type fn_UseTime = extern "thiscall" fn(This: *mut c_void) -> bool;
 
 pub static Hook_UseTime: Lazy<GenericDetour<fn_UseTime>> = Lazy::new(|| {
-    let ori: fn_UseTime = unsafe { std::mem::transmute(0x0041_1FA0_usize) };
+    let ori: fn_UseTime = unsafe { std::mem::transmute(USE_TIME) };
     unsafe { GenericDetour::new(ori, Hook_UseTime_Impl).unwrap() }
 });
 
@@ -26,18 +29,22 @@ struct Last {
     status: Option<Status>,
 }
 
-thread_local! {
-    static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
+/// Report the status again, as there's a new launcher to tell.
+pub fn repeat() {
+    if let Ok(mut last) = LAST.try_lock() {
+        *last = None;
+    }
 }
 
 extern "thiscall" fn Hook_UseTime_Impl(This: *mut c_void) -> bool {
+    let _running = Running::new();
     let result = Hook_UseTime.call(This);
-    LAST.with(|last| {
-        // The game can run its loop from within itself, such as while showing a dialog.
-        if let Ok(mut last) = last.try_borrow_mut() {
-            report_status(&mut last);
-        }
-    });
+    // The game can run its loop from within itself, such as while showing a dialog.
+    if let Ok(mut last) = LAST.try_lock() {
+        report_status(&mut last);
+    }
     result
 }
 

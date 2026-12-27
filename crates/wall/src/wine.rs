@@ -51,8 +51,8 @@ pub enum RelayStatus {
 /// Cork's relay, which passes messages to clients. See its relay.rs. It exits when this
 /// is dropped, after passing on everything it was sent.
 pub struct Relay {
-    /// Always here until this is dropped.
-    messages: Option<mpsc::Sender<Message>>,
+    /// Lines for its stdin. Always here until this is dropped.
+    messages: Option<mpsc::Sender<String>>,
     /// Disconnects once every message has been written.
     written: mpsc::Receiver<()>,
     /// Whether we meant it to stop.
@@ -90,14 +90,38 @@ impl Relay {
     }
 
     pub fn send(&self, message: Message) {
+        let Message {
+            pid,
+            id,
+            wparam,
+            lparam,
+        } = message;
+        // The client is 32-bit, and so is the relay's signed LPARAM.
+        self.write(format!("{pid} {id} {wparam} {}\n", lparam as i32));
+    }
+
+    /// Put Alembic's DLL into a client, or take it out. The relay says if that fails.
+    pub fn inject(&self, pid: u32, inject: bool) {
+        let word = if inject { "inject" } else { "eject" };
+        self.write(format!("{word} {pid}\n"));
+    }
+
+    fn write(&self, line: String) {
         if let Some(messages) = &self.messages {
-            let _ = messages.send(message);
+            let _ = messages.send(line);
         }
     }
 
-    pub fn start(client: &WineClientConfig, events: UnboundedSender<Event>) -> Result<Self> {
+    /// Clients that have Alembic's DLL will report to `address`.
+    pub fn start(
+        client: &WineClientConfig,
+        address: SocketAddr,
+        events: UnboundedSender<Event>,
+    ) -> Result<Self> {
         let mut command = cork_command(client)?;
-        command.arg("relay");
+        command
+            .arg("relay")
+            .env(ADDRESS_VARIABLE, address.to_string());
         Self::run(command, events)
     }
 
@@ -119,19 +143,11 @@ impl Relay {
         let is_ready = ready.clone();
 
         // The relay exits once this thread ends and closes its stdin.
-        let (sender, messages) = mpsc::channel::<Message>();
+        let (sender, messages) = mpsc::channel::<String>();
         let (writing, written) = mpsc::channel();
         std::thread::spawn(move || {
             let _writing: mpsc::Sender<()> = writing;
-            for message in messages {
-                let Message {
-                    pid,
-                    id,
-                    wparam,
-                    lparam,
-                } = message;
-                // The client is 32-bit, and so is the relay's signed LPARAM.
-                let line = format!("{pid} {id} {wparam} {}\n", lparam as i32);
+            for line in messages {
                 if stdin.write_all(line.as_bytes()).is_err() {
                     return;
                 }
@@ -156,6 +172,7 @@ impl Relay {
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
                     Some(("state", state)) => parse_state(state),
+                    Some(("failed", failure)) => parse_failure(failure),
                     _ => None,
                 };
                 // Once we've moved on, its clients aren't ours any more.
@@ -185,6 +202,11 @@ impl Relay {
             group,
         })
     }
+}
+
+fn parse_failure(line: &str) -> Option<Event> {
+    let (pid, error) = line.split_once(' ')?;
+    Some(Event::InjectFailed(pid.parse().ok()?, error.into()))
 }
 
 fn parse_state(line: &str) -> Option<Event> {
@@ -495,6 +517,20 @@ mod tests {
         let (_relay, events) = run_relay("exit 1");
         let first = futures::executor::block_on_stream(events).next();
         assert!(matches!(first, Some(Event::Disconnected { retrying: false })));
+    }
+
+    #[test]
+    fn asks_the_relay_to_inject() {
+        // Fails whatever it's asked for.
+        let script = "echo ready; while read word pid; do echo failed $pid no $word; done";
+        let (relay, events) = run_relay(script);
+        relay.inject(7, true);
+        relay.inject(8, false);
+        let events: Vec<Event> = futures::executor::block_on_stream(events).take(3).collect();
+        let [_, Event::InjectFailed(7, inject), Event::InjectFailed(8, eject)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!([inject, eject], ["no inject", "no eject"]);
     }
 
     #[test]
