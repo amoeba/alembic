@@ -554,6 +554,10 @@ impl Key {
 
 #[cfg(test)]
 impl Input {
+    pub fn viewport(&self) -> Viewport {
+        self.state.borrow().viewport
+    }
+
     /// Pretend that W is held down.
     pub fn hold_w(&self) {
         let w = Key::from_mac(13).unwrap();
