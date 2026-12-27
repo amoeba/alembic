@@ -303,6 +303,14 @@ impl Wall {
                     if wall.playing.is_some() && wall.stats.tick(Instant::now()) {
                         cx.notify();
                     }
+                    // A hidden window isn't drawn, which is what usually does this.
+                    if wall
+                        .zoom
+                        .is_some_and(|(_, start, _)| start.elapsed() >= ZOOM)
+                    {
+                        wall.end_zoom();
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     return;
@@ -450,14 +458,14 @@ impl Wall {
                 self.statuses.remove(&pid);
                 self.chat.remove(&pid);
                 self.looking.remove(&pid);
-                if self.playing == Some(pid) {
+                if self.playing == Some(pid) || self.zoom.is_some_and(|(p, ..)| p == pid) {
                     self.play(None);
-                    self.zoom = None;
+                    self.end_zoom();
                 }
             }
             Event::Disconnected { retrying } => {
                 self.play(None);
-                self.zoom = None;
+                self.end_zoom();
                 self.clients.clear();
                 self.states.clear();
                 if retrying {
@@ -564,7 +572,18 @@ impl Wall {
         self.stats = Stats::default();
         self.input.play(pid);
         self.look();
-        (self.watch)(pid);
+        // Zooming out, the client stays sharp until `end_zoom`.
+        if pid.is_some() {
+            (self.watch)(pid);
+        }
+    }
+
+    /// Finish zooming, or cut it short. Every zoom out has to end here, or in playing
+    /// another client.
+    fn end_zoom(&mut self) {
+        if self.zoom.take().is_some() && self.playing.is_none() {
+            (self.watch)(None);
+        }
     }
 
     /// Hold the pointer while the client played is in mouse look. Other windows need it,
@@ -577,6 +596,7 @@ impl Wall {
     /// Leave the clients as if nobody is playing them, and stop the relay.
     fn stop(&mut self) {
         self.play(None);
+        self.end_zoom();
         (self.configure)(None);
     }
 
@@ -811,7 +831,7 @@ impl Render for Wall {
             if start.elapsed() < ZOOM {
                 window.request_animation_frame();
             } else {
-                self.zoom = None;
+                self.end_zoom();
             }
         }
         let front = self.playing.or(self.zoom.map(|(pid, ..)| pid));
@@ -1168,6 +1188,102 @@ mod tests {
             assert!(wall.clients.contains(&1));
         });
         assert!(log.borrow().contains(&"reconnect".into()));
+    }
+
+    type Watched = Rc<RefCell<Vec<Option<u32>>>>;
+
+    /// Go back to the wall from client 1, and get what is watched from then on.
+    fn zoom_out(wall: &mut Wall) -> Watched {
+        let watched = Watched::default();
+        let sent = watched.clone();
+        wall.watch = Box::new(move |pid| sent.borrow_mut().push(pid));
+        wall.play(None);
+        assert!(wall.zoom.is_some());
+        assert_eq!(*watched.borrow(), []);
+        watched
+    }
+
+    fn finish_zoom(wall: &mut Wall) {
+        wall.zoom.as_mut().unwrap().1 -= ZOOM;
+    }
+
+    #[gpui::test]
+    fn stays_sharp_until_zoomed_out(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        let watched = wall.update(cx, |wall, _| {
+            let watched = zoom_out(wall);
+            // Input doesn't wait.
+            assert!(log.borrow().contains(&format!("{WM_KEYUP:#x}")));
+            assert!(log.borrow().contains(&format!("{WM_KILLFOCUS:#x}")));
+            watched
+        });
+        wall.update(cx, |wall, cx| {
+            finish_zoom(wall);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(*watched.borrow(), [None]);
+    }
+
+    #[gpui::test]
+    fn zoom_ends_without_being_drawn(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let watched = wall.update(cx, |wall, _| {
+            let watched = zoom_out(wall);
+            finish_zoom(wall);
+            watched
+        });
+        cx.executor().advance_clock(login::STEP);
+        cx.run_until_parked();
+        assert_eq!(*watched.borrow(), [None]);
+    }
+
+    #[gpui::test]
+    fn playing_again_while_zooming_out_keeps_watching(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let watched = wall.update(cx, |wall, cx| {
+            let watched = zoom_out(wall);
+            wall.handle(Event::Appeared(2));
+            wall.play(Some(2));
+            finish_zoom(wall);
+            cx.notify();
+            watched
+        });
+        cx.executor().advance_clock(login::STEP);
+        cx.run_until_parked();
+        assert_eq!(*watched.borrow(), [Some(2)]);
+    }
+
+    #[gpui::test]
+    fn losing_the_client_while_zooming_out_stops_watching(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        wall.update(cx, |wall, _| {
+            for event in [Event::Gone(1), Event::Disconnected { retrying: true }] {
+                wall.handle(Event::Appeared(1));
+                wall.play(Some(1));
+                let watched = zoom_out(wall);
+                wall.handle(event);
+                assert_eq!(*watched.borrow(), [None]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn closing_while_zooming_out_stops_watching(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let watched = wall.update(cx, |wall, _| zoom_out(wall));
+        drop(wall);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(*watched.borrow(), [None]);
+    }
+
+    #[gpui::test]
+    fn quitting_while_zooming_out_stops_watching(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let watched = wall.update(cx, |wall, _| zoom_out(wall));
+        cx.cx.update(|cx| cx.shutdown());
+        assert_eq!(*watched.borrow(), [None]);
     }
 
     #[gpui::test]
