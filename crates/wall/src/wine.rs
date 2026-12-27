@@ -259,7 +259,10 @@ fn find_error(
         for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
             log.output(&line);
             // Only trim the end once it's redacted, since a password can have spaces there.
-            if let Some(error) = line.trim_ascii_start().strip_prefix(b"Error: ") {
+            // An empty error says nothing, so keep looking.
+            if let Some(error) = line.trim_ascii_start().strip_prefix(b"Error: ")
+                && !error.trim_ascii().is_empty()
+            {
                 let _ = sender.send(log.redact(error).trim().to_string());
             } else if first.is_none() && !line.trim_ascii().is_empty() {
                 first = Some(log.redact(&line).trim().to_string());
@@ -425,6 +428,8 @@ mod tests {
         let error = run(&format!("{NOISE} echo 'Error: no DLL' >&2; exit 1")).unwrap_err();
         assert_eq!(error.to_string(), "no DLL");
         assert_eq!(run("echo oh >&2").unwrap_err().to_string(), "oh");
+        let error = run("echo 'Error: ' >&2; echo 'Error: late' >&2").unwrap_err();
+        assert_eq!(error.to_string(), "late");
         assert_eq!(run("exit 1").unwrap_err().to_string(), "cork failed");
     }
 }
