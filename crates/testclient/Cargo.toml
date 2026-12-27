@@ -11,5 +11,6 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 anyhow = { workspace = true }
+libalembic = { path = "../libalembic" }
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D9"] }
 windows-numerics = "0.101.0"

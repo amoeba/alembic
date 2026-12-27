@@ -2,9 +2,11 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use libalembic::input_log;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -18,8 +20,20 @@ const SIZES: [(u32, u32); 2] = [(800, 600), (1024, 768)];
 const VK_BACK: u16 = 0x08;
 const VK_F2: u32 = 0x71;
 const MAX_TYPED: usize = 40;
+/// How many clicks to mark, and how many messages to list.
+const MAX_CLICKS: usize = 8;
+const MAX_RECENT: usize = 8;
 /// How far a pixel of dragging turns the cube, in radians.
 const TURN: f32 = 0.01;
+
+/// Where a button went down, and up again if it has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    /// The message it went down with, which says which button it is.
+    pub message: u32,
+    pub down: (i32, i32),
+    pub up: Option<(i32, i32)>,
+}
 
 /// Everything that messages change.
 #[derive(Clone, Default)]
@@ -32,6 +46,10 @@ pub struct Input {
     pub turned: (f32, f32),
     pub keys: BTreeSet<u32>,
     pub typed: VecDeque<char>,
+    /// The latest clicks, oldest first.
+    pub clicks: VecDeque<Click>,
+    /// The latest messages in words, oldest first, except for the mouse moving.
+    pub recent: VecDeque<String>,
     /// How many input messages there have been.
     pub messages: u32,
     /// Set by F2 until the window has changed size.
@@ -160,7 +178,12 @@ unsafe extern "system" fn window_proc(
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
-    INPUT.with_borrow_mut(|input| input.handle(message, wparam.0 as u32, lparam.0 as u32));
+    let (w, l) = (wparam.0 as u32, lparam.0 as u32);
+    INPUT.with_borrow_mut(|input| input.handle(message, w, l));
+    if let Some(line) = input_log::line(std::process::id(), message, w, l) {
+        // Nobody has to be listening.
+        let _ = writeln!(std::io::stdout(), "{line}");
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
@@ -168,6 +191,11 @@ impl Input {
     fn handle(&mut self, message: u32, wparam: u32, lparam: u32) {
         let low = |value: u32| i32::from(value as u16 as i16);
         let high = |value: u32| low(value >> 16);
+        if message != WM_MOUSEMOVE
+            && let Some(recent) = input_log::describe(message, wparam, lparam)
+        {
+            push(&mut self.recent, recent, MAX_RECENT);
+        }
         match message {
             WM_ACTIVATE => self.active = wparam & 0xffff != 0,
             WM_KILLFOCUS => self.keys.clear(),
@@ -204,10 +232,34 @@ impl Input {
                     self.turned.1 += (mouse.1 - self.mouse.1) as f32 * TURN;
                 }
                 self.mouse = mouse;
+                self.click(message, mouse);
             }
             _ => return,
         }
         self.messages += 1;
+    }
+
+    /// Keep track of clicks, if this message is part of one.
+    fn click(&mut self, message: u32, at: (i32, i32)) {
+        match message {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                let click = Click {
+                    message,
+                    down: at,
+                    up: None,
+                };
+                push(&mut self.clicks, click, MAX_CLICKS);
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                // Each comes right after its button's down.
+                let down = message - 1;
+                let mut clicks = self.clicks.iter_mut().rev();
+                if let Some(click) = clicks.find(|click| click.message == down) {
+                    click.up.get_or_insert(at);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn right_button(&self) -> bool {
@@ -239,9 +291,44 @@ impl Input {
     }
 }
 
+/// Add to the end, and make room at the start.
+fn push<T>(queue: &mut VecDeque<T>, item: T, most: usize) {
+    if queue.len() == most {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_clicks() {
+        let mut input = Input::default();
+        input.handle(WM_LBUTTONDOWN, 0x1, 0x0014_000a);
+        input.handle(WM_MOUSEMOVE, 0x1, 0x0016_000c);
+        input.handle(WM_RBUTTONDOWN, 0x3, 0x0016_000c);
+        input.handle(WM_LBUTTONUP, 0x2, 0x0018_000e);
+        let click = |message, down, up| Click { message, down, up };
+        assert_eq!(
+            input.clicks,
+            [
+                click(WM_LBUTTONDOWN, (10, 20), Some((14, 24))),
+                click(WM_RBUTTONDOWN, (12, 22), None),
+            ]
+        );
+        // Without the mouse moving, which would push out everything else.
+        assert_eq!(
+            input.recent,
+            ["left down 10,20", "right down 12,22", "left up 14,24"]
+        );
+        for _ in 0..20 {
+            input.handle(WM_LBUTTONDOWN, 0x1, 0);
+        }
+        assert_eq!(input.clicks.len(), MAX_CLICKS);
+        assert_eq!(input.recent.len(), MAX_RECENT);
+    }
 
     #[test]
     fn tracks_input() {

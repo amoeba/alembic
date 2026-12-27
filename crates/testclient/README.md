@@ -2,7 +2,7 @@
 
 A small stand-in for the game: a real 32-bit Direct3D 9 program, like `acclient.exe`, that needs no game files, server, account or injection. Use it to work on finding, capturing and sending input to clients.
 
-It draws a spinning cube, a crosshair where it thinks the mouse is, and a panel with the graphics card, size, frame rate, frame number and the input it has had. A frame number that stops, or a crosshair in the wrong place, shows what's broken.
+It draws a spinning cube, a crosshair where it thinks the mouse is, a square where each of the last 8 clicks went down (green for left, red for right, blue for others) with a line to where it came up, and a panel with the graphics card, size, frame rate, frame number and the latest input. A frame number that stops, or a crosshair in the wrong place, shows what's broken.
 
 ## Running
 
@@ -35,6 +35,25 @@ It ignores the game's other arguments.
 | Drag with right button   | Turn the cube                             |
 | Wheel                    | Zoom                                      |
 | F2                       | Switch between 800x600 and 1024x768       |
+
+## Checking input
+
+It prints every input message it gets, such as `input 32 left down 400,300`: its PID, and what happened where, in its own pixels. The gpui launcher logs what it sends in the same words, so whatever differs was lost or changed on the way:
+
+```sh
+wine target/i686-pc-windows-gnu/debug/testclient.exe > client.log
+WALL_LOG=input cargo run 2> wall.log # in crates/wall, then play the client
+diff <(grep '^input 32 ' wall.log | grep -v -e active -e focus) \
+  <(tr -d '\r' < client.log | grep '^input ' | grep -v -e active -e focus)
+```
+
+That leaves out focus, since Windows sends the client some of those messages itself. Keep the mouse off the client's own window, since it also prints what it gets from there.
+
+`input.py` checks the way there without a launcher. It starts a client and the real relay, sends every kind of input, and fails if anything arrives differently:
+
+```sh
+python3 crates/testclient/input.py
+```
 
 ## What it doesn't do
 
