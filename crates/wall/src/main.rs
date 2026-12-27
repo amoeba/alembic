@@ -52,8 +52,11 @@ const SIDEBAR: f32 = 280.0;
 const GAP: f32 = 12.0;
 const LABEL: f32 = 24.0;
 const ZOOM: Duration = Duration::from_millis(200);
+/// The widest a tile gets, however much room there is. Clients only get big when played.
+/// Three fit side by side in a window of the default size.
+const TILE_WIDTH: f32 = 312.0;
 /// The narrowest tile that has room for coordinates as well as a name.
-const PLACE_WIDTH: f32 = 330.0;
+const PLACE_WIDTH: f32 = 300.0;
 /// How long a tile shows a client's latest line of chat.
 const CHAT: Duration = Duration::from_secs(15);
 
@@ -129,31 +132,28 @@ impl Rect {
     }
 }
 
-/// Arrange `count` tiles in the columns that make them largest.
+/// Arrange `count` tiles in the columns that make them largest, up to `TILE_WIDTH`, and
+/// in as many columns as possible once they're that large. They're packed into the top
+/// left, so they stay put when another client appears, as long as there's room.
 fn tile(area: Rect, count: usize, aspect: f32) -> Vec<Rect> {
-    let cell = |columns: usize| {
+    let width = |columns: usize| {
         let rows = count.div_ceil(columns);
         let w = (area.w - GAP * (columns + 1) as f32) / columns as f32;
         let h = (area.h - GAP * (rows + 1) as f32) / rows as f32 - LABEL;
-        (w.max(1.0), h.max(1.0))
+        w.min(h * aspect).clamp(1.0, TILE_WIDTH)
     };
-    let width = |columns: usize| {
-        let (w, h) = cell(columns);
-        w.min(h * aspect)
-    };
+    // The last of equals wins, which is the one with the most columns.
     let columns = (1..=count.max(1))
         .max_by(|a, b| width(*a).total_cmp(&width(*b)))
         .unwrap_or(1);
-    let (w, h) = cell(columns);
+    let w = width(columns);
+    let h = w / aspect;
     (0..count)
-        .map(|i| {
-            Rect {
-                x: area.x + GAP + (i % columns) as f32 * (w + GAP),
-                y: area.y + GAP + (i / columns) as f32 * (h + LABEL + GAP),
-                w,
-                h,
-            }
-            .fit(aspect)
+        .map(|i| Rect {
+            x: area.x + GAP + (i % columns) as f32 * (w + GAP),
+            y: area.y + GAP + (i / columns) as f32 * (h + LABEL + GAP),
+            w,
+            h,
         })
         .collect()
 }
@@ -1296,17 +1296,63 @@ mod tests {
             w: 1060.0,
             h: 820.0,
         };
-        for count in 1..=16 {
+        for count in 1..=60 {
             let tiles = tile(area, count, 4.0 / 3.0);
             assert_eq!(tiles.len(), count);
             for (i, a) in tiles.iter().enumerate() {
                 assert!(a.x >= area.x && a.x + a.w <= area.x + area.w, "{count}");
-                assert!(a.y >= area.y && a.y + a.h <= area.y + area.h, "{count}");
+                let bottom = a.y + a.h + LABEL;
+                assert!(a.y >= area.y && bottom <= area.y + area.h, "{count}");
+                assert!(a.w <= TILE_WIDTH, "{count}");
                 for b in &tiles[i + 1..] {
                     let apart = a.x + a.w <= b.x || a.y + a.h + LABEL <= b.y || b.x + b.w <= a.x;
                     assert!(apart, "{count}");
                 }
             }
         }
+    }
+
+    /// What's left for tiles in a window of the default size.
+    const DEFAULT_AREA: Rect = Rect {
+        x: SIDEBAR,
+        y: 0.0,
+        w: 1280.0 - SIDEBAR,
+        h: 860.0 - STATUS_BAR,
+    };
+
+    #[test]
+    fn one_tile_stays_small_in_a_big_window() {
+        let area = Rect {
+            w: 3000.0,
+            h: 2000.0,
+            ..DEFAULT_AREA
+        };
+        for area in [DEFAULT_AREA, area] {
+            let at = tile(area, 1, 4.0 / 3.0)[0];
+            assert_eq!((at.x, at.y), (area.x + GAP, area.y + GAP));
+            assert_eq!(at.w, TILE_WIDTH);
+            assert!((at.h - TILE_WIDTH * 0.75).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn small_tiles_fill_rows_and_stay_put() {
+        let six = tile(DEFAULT_AREA, 6, 4.0 / 3.0);
+        assert!(six.iter().all(|at| at.w == TILE_WIDTH));
+        assert!(six[..3].iter().all(|at| at.y == six[0].y));
+        assert!(six[3].y > six[0].y && six[3].x == six[0].x);
+        for count in 1..6 {
+            for (a, b) in tile(DEFAULT_AREA, count, 4.0 / 3.0).iter().zip(&six) {
+                assert_eq!((a.x, a.y, a.w, a.h), (b.x, b.y, b.w, b.h), "{count}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_tiles_shrink_to_fit() {
+        let tiles = tile(DEFAULT_AREA, 40, 4.0 / 3.0);
+        let last = tiles[39];
+        assert!(last.w < TILE_WIDTH && last.w > 100.0);
+        assert!(last.y + last.h + LABEL <= DEFAULT_AREA.y + DEFAULT_AREA.h);
     }
 }
