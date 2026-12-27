@@ -26,7 +26,10 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
 use x11rb::protocol::dri3::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::ConnectionExt as _;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window as XWindow};
+use x11rb::protocol::xproto::{
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, MapState,
+    Window as XWindow,
+};
 use x11rb::rust_connection::RustConnection;
 use xgpui_gpu_interop::wgpu;
 use xgpui_gpu_interop::{AcquireError, EngineSurface, SurfaceDesc, SurfaceFormat, WgpuSurfaceTarget};
@@ -191,6 +194,11 @@ pub fn start(
                     }
 
                     for (pid, window) in found {
+                        // Clients in different Wine prefixes can have the same PID.
+                        // Stick to the first, as everything else goes by PID.
+                        if captures.get(&pid).is_some_and(|c| c.window != window) {
+                            continue;
+                        }
                         let size = match client_size(window, title_bar) {
                             Some(size) => size,
                             None => continue,
@@ -308,30 +316,56 @@ fn capture_loop(
     let copy = CopyPipeline::new(&engine.device);
     // The imported source + slot target, rebuilt when the window or tile resizes.
     let mut bound: Option<Bound> = None;
+    // What was bound before, whose last frame stays up until there's a new one.
+    let mut replaced: Option<Bound> = None;
+    let mut wanted_before = None;
     // Sticky: stays set across transient bind failures so a resize whose
     // ConfigureNotify we already consumed isn't lost (we'd otherwise freeze on
     // the stale pixmap until the next event).
     let mut pending_rebind = true;
 
     while !stop.load(Ordering::Relaxed) {
+        let mut reconfigured = false;
         while let Ok(Some(event)) = conn.poll_for_event() {
-            if let XEvent::ConfigureNotify(_) = event {
-                pending_rebind = true;
+            match event {
+                XEvent::ConfigureNotify(e) => {
+                    reconfigured = true;
+                    // Every resize allocates a new pixmap, even if by now the window
+                    // is back to the size we know.
+                    let size = (e.width as u32, e.height as u32);
+                    if bound.as_ref().is_some_and(|b| resized(&b.enclosing, e.window, size)) {
+                        pending_rebind = true;
+                    }
+                }
+                XEvent::ReparentNotify(_) => reconfigured = true,
+                // Mapping allocates a new pixmap even at an unchanged size.
+                XEvent::MapNotify(_) => pending_rebind = true,
+                _ => {}
             }
+        }
+        // Dragging a window also sends ConfigureNotify, but keeps its pixmap.
+        if reconfigured
+            && let Some(b) = &bound
+            && watch_enclosing(&conn, window).ok().as_ref() != Some(&b.enclosing)
+        {
+            pending_rebind = true;
         }
         let _ = conn.damage_subtract(damage, 0u32, 0u32);
 
         let want = *wanted.lock().unwrap();
-        if bound.as_ref().is_none_or(|b| b.wanted != want) {
-            pending_rebind = true;
+        // The size here is from the last scan. We've often noticed a resize ourselves
+        // before that, so it only matters if it's news to us.
+        if wanted_before != Some(want) {
+            wanted_before = Some(want);
+            pending_rebind |= bound.as_ref().is_none_or(|b| b.showing() != want);
         }
         if pending_rebind {
-            match bind(engine, &conn, window, want) {
+            match bind(engine, &conn, window, want.1) {
                 Ok(new) => {
-                    if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
-                        captured.surface = Some(new.target.surface().clone());
+                    let old = bound.replace(new);
+                    if old.as_ref().is_some_and(|b| b.shown) {
+                        replaced = old;
                     }
-                    bound = Some(new);
                     pending_rebind = false;
                 }
                 Err(error) => {
@@ -354,9 +388,18 @@ fn capture_loop(
             Err(error) => bail!("acquire slot: {error}"),
         };
         let dst = b.target.texture(&slot).context("slot texture")?;
-        let cmd = copy.encode(&engine.device, &b.src_view, &dst, b.slot_size);
+        let cmd = copy.encode(&engine.device, &b.src_view, &b.crop, &dst, b.slot_size);
         b.target.present(slot, [cmd]).context("present")?;
         last_frame.store(now().to_bits(), Ordering::Relaxed);
+        if !b.shown {
+            // Not before now: without a frame, the tile would flash black.
+            if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
+                captured.size = b.showing().0;
+                captured.surface = Some(b.target.surface().clone());
+            }
+            b.shown = true;
+            drop(replaced.take());
+        }
 
         if let Some(reason) = b.target.surface().unsupported() {
             bail!("compositor cannot import slots: {}", reason.reason());
@@ -368,13 +411,27 @@ fn capture_loop(
 }
 
 /// A bound capture: the imported window texture and the interop target it copies
-/// into, for one `(size, playing)` configuration.
+/// into, for one size of the client and whether it's being played.
 struct Bound {
     target: WgpuSurfaceTarget,
     _imported: wgpu::Texture,
     src_view: wgpu::TextureView,
+    /// The `Crop` uniform: which part of the source is the window's content.
+    crop: wgpu::Buffer,
+    /// The window and its ancestors as of this bind, to notice when they change.
+    enclosing: Vec<Enclosing>,
     slot_size: (u32, u32),
-    wanted: ((f64, f64), bool),
+    playing: bool,
+    /// Whether the UI has this one's surface, with a frame in it.
+    shown: bool,
+}
+
+impl Bound {
+    /// The client's size and whether it's being played, to compare with what's wanted.
+    fn showing(&self) -> ((f64, f64), bool) {
+        let (width, height) = self.enclosing[0].inner;
+        ((width as f64, height as f64), self.playing)
+    }
 }
 
 /// Name the window's current backing pixmap, import it, and build an interop
@@ -383,8 +440,11 @@ fn bind(
     engine: &Engine,
     conn: &RustConnection,
     window: XWindow,
-    wanted: ((f64, f64), bool),
+    playing: bool,
 ) -> Result<Bound> {
+    // Measured before naming the pixmap: if a resize lands in between, its
+    // ConfigureNotify finds a different geometry and we bind again.
+    let enclosing = watch_enclosing(conn, window)?;
     let pixmap = conn.generate_id()?;
     conn.composite_name_window_pixmap(window, pixmap)?
         .check()
@@ -396,18 +456,53 @@ fn bind(
     let imported = import_dmabuf(&engine.device, &buf).context("import dma-buf")?;
     let src_view = imported.create_view(&Default::default());
 
-    // `wanted.0` already has the title bar removed; on Linux `title_bar_height()`
-    // is 0, so the imported window and the client area are the same rectangle and
-    // the full-source sample below is not distorted. If a Linux title bar is ever
-    // introduced, crop the source by it here.
-    let (w, h) = super::output_size(wanted.0, wanted.1);
+    // The pixmap can belong to a larger window around the client, like mutter's frame
+    // with its shadow and title bar. So find whose it is by size, and crop to the
+    // client in it.
+    // (`title_bar_height()` is 0 on Linux, so the client area is the whole window.)
+    let content = enclosing[0].inner;
+    let owner = pixmap_owner(&enclosing, (buf.width, buf.height));
+    // If it's nobody's, show all of it: squeezed, but with nothing cut off.
+    let (origin, cropped) = match owner {
+        Some(owner) => (owner.content, content),
+        None => ((0, 0), (buf.width, buf.height)),
+    };
+    let (w, h) = super::output_size((content.0 as f64, content.1 as f64), playing);
     let (w, h) = (w.max(2) as u32, h.max(2) as u32);
     let target = WgpuSurfaceTarget::new(
         SurfaceDesc { width: w, height: h, format: SurfaceFormat::Rgba16FloatLinearP3, slots: 3 },
         &engine.device,
         &engine.queue,
     )?;
-    Ok(Bound { target, _imported: imported, src_view, slot_size: (w, h), wanted })
+    let crop = Crop::new((buf.width, buf.height), origin, cropped, (w, h));
+    eprintln!(
+        "capture bind for window 0x{window:x}: pixmap {}x{}, content {}x{} at {origin:?}, {}; \
+         window and ancestors: {}",
+        buf.width,
+        buf.height,
+        content.0,
+        content.1,
+        match owner {
+            Some(owner) => format!("pixmap matches window 0x{:x}", owner.window),
+            None => "NO WINDOW MATCHES the pixmap size, so showing all of it".into(),
+        },
+        enclosing
+            .iter()
+            .map(|e| format!("0x{:x} {}x{}", e.window, e.outer.0, e.outer.1))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let crop = crop.upload(engine);
+    Ok(Bound {
+        target,
+        _imported: imported,
+        src_view,
+        crop,
+        enclosing,
+        slot_size: (w, h),
+        playing,
+        shown: false,
+    })
 }
 
 // ---- X helpers -------------------------------------------------------------
@@ -421,24 +516,57 @@ fn find_windows() -> Result<Vec<(u32, XWindow)>, String> {
 fn find_windows_inner() -> Result<Vec<(u32, XWindow)>> {
     let (conn, screen_num) = x11rb::connect(None).context("connect to X")?;
     let root = conn.setup().roots[screen_num].root;
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(w) = stack.pop() {
-        if let Ok(tree) = conn.query_tree(w)?.reply() {
-            stack.extend(tree.children.iter().copied());
+    // Mutter says which window each of its frames is for.
+    let frame_for = conn.intern_atom(false, b"_MUTTER_FRAME_FOR")?.reply()?.atom;
+    let mut titled: Vec<Titled> = Vec::new();
+    // Each window with the nearest titled window around it.
+    let mut stack = vec![(root, None)];
+    while let Some((w, around)) = stack.pop() {
+        let pid = window_name(&conn, w)
+            .and_then(|name| name.strip_prefix("Asheron's Call #")?.trim().parse().ok());
+        let mut nearest = around;
+        if let Some(pid) = pid {
+            let viewable = conn
+                .get_window_attributes(w)?
+                .reply()
+                .is_ok_and(|attrs| attrs.map_state == MapState::VIEWABLE);
+            let frame = conn
+                .get_property(false, w, frame_for, AtomEnum::ANY, 0, 1)?
+                .reply()
+                .is_ok_and(|property| property.value_len > 0);
+            nearest = Some(titled.len());
+            titled.push(Titled { pid, window: w, viewable, frame, around });
         }
-        let Some(name) = window_name(&conn, w) else { continue };
-        let Some(pid) = name.strip_prefix("Asheron's Call #").and_then(|s| s.trim().parse().ok())
-        else {
-            continue;
-        };
-        if let Ok(attrs) = conn.get_window_attributes(w)?.reply() {
-            if attrs.map_state == x11rb::protocol::xproto::MapState::VIEWABLE {
-                out.push((pid, w));
-            }
+        if let Ok(tree) = conn.query_tree(w)?.reply() {
+            stack.extend(tree.children.iter().map(|child| (*child, nearest)));
         }
     }
-    Ok(out)
+    Ok(clients(&titled))
+}
+
+/// A window with a client's title.
+struct Titled {
+    pid: u32,
+    window: XWindow,
+    viewable: bool,
+    /// Whether the window manager says it's a frame, even if there's nothing in it.
+    frame: bool,
+    /// Index of the nearest titled window that it's in.
+    around: Option<usize>,
+}
+
+/// The visible windows that are clients themselves. Mutter's frame windows copy the title
+/// of the client they're around, even before the client can be seen.
+fn clients(titled: &[Titled]) -> Vec<(u32, XWindow)> {
+    let is_frame = |i: usize| {
+        titled.iter().any(|inner| inner.around == Some(i) && inner.pid == titled[i].pid)
+    };
+    titled
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| w.viewable && !w.frame && !is_frame(*i))
+        .map(|(_, w)| (w.pid, w.window))
+        .collect()
 }
 
 /// The client-area size: window geometry minus the title bar. `None` if degenerate.
@@ -463,6 +591,60 @@ fn window_name(conn: &RustConnection, w: XWindow) -> Option<String> {
         .reply()
         .ok()?;
     (!r.value.is_empty()).then(|| String::from_utf8_lossy(&r.value).into_owned())
+}
+
+/// A window whose pixmap might hold the client: the client itself or an ancestor.
+#[derive(Clone, Debug, PartialEq)]
+struct Enclosing {
+    window: XWindow,
+    /// Size without borders.
+    inner: (u32, u32),
+    /// Size with borders, which is what its pixmap covers.
+    outer: (u32, u32),
+    /// Where the client's content starts, from the outer top-left corner.
+    content: (i32, i32),
+}
+
+/// Measure `window` and its ancestors below the root, nearest first, and ask for
+/// events when any of them changes.
+fn watch_enclosing(conn: &RustConnection, window: XWindow) -> Result<Vec<Enclosing>> {
+    let mut out = Vec::new();
+    let mut current = window;
+    loop {
+        // Select before measuring, so that no change goes unnoticed. Event masks
+        // are per connection: this doesn't affect the client or window manager.
+        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY);
+        conn.change_window_attributes(current, &events)?.check().context("select events")?;
+        let geo = conn.get_geometry(current)?.reply().context("window geometry")?;
+        let at = conn
+            .translate_coordinates(window, current, 0, 0)?
+            .reply()
+            .context("translate coordinates")?;
+        let (width, height) = (geo.width as u32, geo.height as u32);
+        let border = geo.border_width as u32;
+        out.push(Enclosing {
+            window: current,
+            inner: (width, height),
+            outer: (width + 2 * border, height + 2 * border),
+            // Coordinates are relative to the inside of the border.
+            content: (at.dst_x as i32 + border as i32, at.dst_y as i32 + border as i32),
+        });
+        let tree = conn.query_tree(current)?.reply().context("query tree")?;
+        if tree.parent == tree.root || tree.parent == x11rb::NONE {
+            return Ok(out);
+        }
+        current = tree.parent;
+    }
+}
+
+/// The nearest window that a pixmap of this size could belong to.
+fn pixmap_owner(enclosing: &[Enclosing], pixmap: (u32, u32)) -> Option<&Enclosing> {
+    enclosing.iter().find(|e| e.outer == pixmap)
+}
+
+/// Whether an event gives one of these windows a different size than we measured.
+fn resized(enclosing: &[Enclosing], window: XWindow, size: (u32, u32)) -> bool {
+    enclosing.iter().any(|e| e.window == window && e.inner != size)
 }
 
 /// The dma-buf plane(s) backing a pixmap (DRI3 1.2).
@@ -654,8 +836,54 @@ fn import_dmabuf(device: &wgpu::Device, buf: &Dmabuf) -> Result<wgpu::Texture> {
     })
 }
 
-/// A compute pipeline that linearly samples the imported window texture into the
-/// interop slot, scaling native size down to the tile (or 1:1 when played).
+/// The most samples to average per output pixel, along each axis.
+const MAX_TAPS: u32 = 8;
+
+/// The part of the source to copy, laid out like the shader's `Crop`.
+#[derive(Debug, PartialEq)]
+struct Crop {
+    /// Top-left corner and size, as fractions of the source.
+    origin: [f32; 2],
+    size: [f32; 2],
+    /// Samples to average per output pixel; 1 unless scaling down.
+    taps: [u32; 2],
+}
+
+impl Crop {
+    /// Crop to the `size` at `origin` in the pixmap, clamped to the pixmap, for
+    /// output to a `slot`. All in pixels.
+    fn new(pixmap: (u32, u32), origin: (i32, i32), size: (u32, u32), slot: (u32, u32)) -> Self {
+        // Start, length and taps along one axis, always at least a pixel long.
+        let axis = |pixmap: u32, origin: i32, size: u32, slot: u32| {
+            let start = (origin as i64).clamp(0, pixmap as i64 - 1);
+            let end = (origin as i64 + size as i64).clamp(start + 1, pixmap as i64);
+            let length = (end - start) as u32;
+            // A linear sample already covers two pixels, so rounding is enough.
+            let taps = ((length as f64 / slot as f64).round() as u32).clamp(1, MAX_TAPS);
+            (start as f32 / pixmap as f32, length as f32 / pixmap as f32, taps)
+        };
+        let x = axis(pixmap.0, origin.0, size.0, slot.0);
+        let y = axis(pixmap.1, origin.1, size.1, slot.1);
+        Self { origin: [x.0, y.0], size: [x.1, y.1], taps: [x.2, y.2] }
+    }
+
+    fn upload(&self, engine: &Engine) -> wgpu::Buffer {
+        let floats = self.origin.iter().chain(&self.size).flat_map(|f| f.to_ne_bytes());
+        let bytes: Vec<u8> = floats.chain(self.taps.iter().flat_map(|n| n.to_ne_bytes())).collect();
+        let buffer = engine.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wall-crop"),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        engine.queue.write_buffer(&buffer, 0, &bytes);
+        buffer
+    }
+}
+
+/// A compute pipeline that samples the window's content in the imported texture
+/// into the interop slot, averaging when scaling native size down to the tile (or
+/// 1:1 when played).
 struct CopyPipeline {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
@@ -671,12 +899,27 @@ impl CopyPipeline {
                 @group(0) @binding(0) var src: texture_2d<f32>;
                 @group(0) @binding(1) var samp: sampler;
                 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
+                struct Crop { origin: vec2<f32>, size: vec2<f32>, taps: vec2<u32> }
+                @group(0) @binding(3) var<uniform> crop: Crop;
                 @compute @workgroup_size(8, 8)
                 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     let dim = textureDimensions(dst);
                     if (id.x >= dim.x || id.y >= dim.y) { return; }
-                    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(dim);
-                    let c = textureSampleLevel(src, samp, uv, 0.0);
+                    // Stay half a texel inside, so filtering can't blend in the frame.
+                    let inset = 0.5 / vec2<f32>(textureDimensions(src));
+                    let lo = crop.origin + inset;
+                    let hi = crop.origin + crop.size - inset;
+                    // Spread the taps over the output pixel; one tap is its centre.
+                    var sum = vec4<f32>(0.0);
+                    for (var y = 0u; y < crop.taps.y; y++) {
+                        for (var x = 0u; x < crop.taps.x; x++) {
+                            let tap = (vec2<f32>(vec2<u32>(x, y)) + 0.5) / vec2<f32>(crop.taps);
+                            let at = (vec2<f32>(id.xy) + tap) / vec2<f32>(dim);
+                            let uv = clamp(crop.origin + at * crop.size, lo, hi);
+                            sum += textureSampleLevel(src, samp, uv, 0.0);
+                        }
+                    }
+                    let c = sum / f32(crop.taps.x * crop.taps.y);
                     textureStore(dst, vec2<i32>(id.xy), c);
                 }
                 "#
@@ -712,6 +955,16 @@ impl CopyPipeline {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -740,6 +993,7 @@ impl CopyPipeline {
         &self,
         device: &wgpu::Device,
         src_view: &wgpu::TextureView,
+        crop: &wgpu::Buffer,
         dst: &wgpu::Texture,
         (w, h): (u32, u32),
     ) -> wgpu::CommandBuffer {
@@ -760,6 +1014,7 @@ impl CopyPipeline {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&dst_view),
                 },
+                wgpu::BindGroupEntry { binding: 3, resource: crop.as_entire_binding() },
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -770,5 +1025,89 @@ impl CopyPipeline {
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         encoder.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crops_to_the_content_inside_a_frame() {
+        let crop = Crop::new((1124, 942), (50, 87), (1024, 768), (1024, 768));
+        assert_eq!(crop.origin, [50.0 / 1124.0, 87.0 / 942.0]);
+        assert_eq!(crop.size, [1024.0 / 1124.0, 768.0 / 942.0]);
+        assert_eq!(crop.taps, [1, 1]);
+    }
+
+    #[test]
+    fn keeps_a_pixmap_that_is_all_content() {
+        let crop = Crop::new((800, 600), (0, 0), (800, 600), (800, 600));
+        assert_eq!(crop, Crop { origin: [0.0; 2], size: [1.0; 2], taps: [1; 2] });
+    }
+
+    #[test]
+    fn clamps_the_crop_to_the_pixmap() {
+        // The top-left is cut off on one axis, the bottom-right on the other.
+        let crop = Crop::new((100, 100), (-10, 50), (60, 80), (50, 50));
+        assert_eq!((crop.origin, crop.size), ([0.0, 0.5], [0.5, 0.5]));
+        // Entirely outside still leaves a pixel to sample.
+        let crop = Crop::new((100, 100), (200, -200), (10, 10), (10, 10));
+        assert_eq!((crop.origin, crop.size), ([0.99, 0.0], [0.01, 0.01]));
+    }
+
+    #[test]
+    fn averages_more_samples_the_smaller_the_tile() {
+        let taps = |width, slot| Crop::new((width, 600), (0, 0), (width, 600), (slot, 600)).taps;
+        assert_eq!(taps(640, 1280), [1, 1]);
+        assert_eq!(taps(1024, 640), [2, 1]);
+        assert_eq!(taps(2560, 640), [4, 1]);
+        assert_eq!(taps(10000, 100), [MAX_TAPS, 1]);
+    }
+
+    #[test]
+    fn captures_the_client_and_not_its_frame() {
+        let window = |pid, window, viewable, around| Titled {
+            pid,
+            window,
+            viewable,
+            frame: false,
+            around,
+        };
+        let framed = [window(7, 0xf1, true, None), window(7, 0xc1, true, Some(0))];
+        assert_eq!(clients(&framed), [(7, 0xc1)]);
+        // The frame can show up first. It isn't the client even then.
+        let opening = [window(7, 0xf1, true, None), window(7, 0xc1, false, Some(0))];
+        assert_eq!(clients(&opening), []);
+        // Or be empty, when the client isn't in it yet.
+        let empty = [Titled { frame: true, ..window(7, 0xf1, true, None) }];
+        assert_eq!(clients(&empty), []);
+        // Without a frame, or from another Wine prefix with the same PID.
+        let separate = [window(7, 0xc1, true, None), window(7, 0xc2, true, None)];
+        assert_eq!(clients(&separate), [(7, 0xc1), (7, 0xc2)]);
+    }
+
+    #[test]
+    fn finds_the_nearest_window_the_pixmap_fits() {
+        let window = |window, inner: (u32, u32), border: u32, content| Enclosing {
+            window,
+            inner,
+            outer: (inner.0 + 2 * border, inner.1 + 2 * border),
+            content,
+        };
+        let enclosing = [
+            window(1, (1024, 768), 0, (0, 0)),
+            window(2, (1122, 940), 1, (50, 87)),
+            window(3, (1124, 942), 0, (51, 88)),
+        ];
+        let owner = |pixmap| pixmap_owner(&enclosing, pixmap).map(|e| e.window);
+        assert_eq!(owner((1024, 768)), Some(1));
+        assert_eq!(owner((1124, 942)), Some(2));
+        assert_eq!(owner((900, 774)), None);
+
+        // Moving a window isn't a resize, and neither is anything about other windows.
+        assert!(resized(&enclosing, 1, (800, 600)));
+        assert!(!resized(&enclosing, 1, (1024, 768)));
+        assert!(!resized(&enclosing, 9, (800, 600)));
     }
 }
