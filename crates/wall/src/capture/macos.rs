@@ -27,8 +27,6 @@ use crate::Event;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// Tiles show the wall at this rate. Idle clients draw at most 10 frames a second.
 const TILE_FPS: i32 = 10;
-/// Above any display's rate, so the client being played is never held back.
-const PLAY_FPS: i32 = 240;
 
 #[derive(Clone)]
 pub struct Frame {
@@ -277,7 +275,7 @@ fn configuration(
     (size, playing): ((f64, f64), bool),
 ) -> Retained<SCStreamConfiguration> {
     let (width, height) = super::output_size(size, playing);
-    let fps = if playing { PLAY_FPS } else { TILE_FPS };
+    let fps = if playing { super::MAX_FPS } else { TILE_FPS };
     unsafe {
         let configuration = SCStreamConfiguration::new();
         configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
