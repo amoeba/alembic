@@ -27,7 +27,8 @@ use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
 use x11rb::protocol::dri3::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window as XWindow,
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, MapState,
+    Window as XWindow,
 };
 use x11rb::rust_connection::RustConnection;
 use xgpui_gpu_interop::wgpu;
@@ -310,6 +311,9 @@ fn capture_loop(
     let copy = CopyPipeline::new(&engine.device);
     // The imported source + slot target, rebuilt when the window or tile resizes.
     let mut bound: Option<Bound> = None;
+    // What was bound before, whose last frame stays up until there's a new one.
+    let mut replaced: Option<Bound> = None;
+    let mut wanted_before = None;
     // Sticky: stays set across transient bind failures so a resize whose
     // ConfigureNotify we already consumed isn't lost (we'd otherwise freeze on
     // the stale pixmap until the next event).
@@ -344,16 +348,19 @@ fn capture_loop(
         let _ = conn.damage_subtract(damage, 0u32, 0u32);
 
         let want = *wanted.lock().unwrap();
-        if bound.as_ref().is_none_or(|b| b.wanted != want) {
-            pending_rebind = true;
+        // The size here is from the last scan. We've often noticed a resize ourselves
+        // before that, so it only matters if it's news to us.
+        if wanted_before != Some(want) {
+            wanted_before = Some(want);
+            pending_rebind |= bound.as_ref().is_none_or(|b| b.showing() != want);
         }
         if pending_rebind {
-            match bind(engine, &conn, window, want) {
+            match bind(engine, &conn, window, want.1) {
                 Ok(new) => {
-                    if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
-                        captured.surface = Some(new.target.surface().clone());
+                    let old = bound.replace(new);
+                    if old.as_ref().is_some_and(|b| b.shown) {
+                        replaced = old;
                     }
-                    bound = Some(new);
                     pending_rebind = false;
                 }
                 Err(error) => {
@@ -379,6 +386,15 @@ fn capture_loop(
         let cmd = copy.encode(&engine.device, &b.src_view, &b.crop, &dst, b.slot_size);
         b.target.present(slot, [cmd]).context("present")?;
         last_frame.store(now().to_bits(), Ordering::Relaxed);
+        if !b.shown {
+            // Not before now: without a frame, the tile would flash black.
+            if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
+                captured.size = b.showing().0;
+                captured.surface = Some(b.target.surface().clone());
+            }
+            b.shown = true;
+            drop(replaced.take());
+        }
 
         if let Some(reason) = b.target.surface().unsupported() {
             bail!("compositor cannot import slots: {}", reason.reason());
@@ -390,7 +406,7 @@ fn capture_loop(
 }
 
 /// A bound capture: the imported window texture and the interop target it copies
-/// into, for one `(size, playing)` configuration.
+/// into, for one size of the client and whether it's being played.
 struct Bound {
     target: WgpuSurfaceTarget,
     _imported: wgpu::Texture,
@@ -400,7 +416,17 @@ struct Bound {
     /// The window and its ancestors as of this bind, to notice when they change.
     enclosing: Vec<Enclosing>,
     slot_size: (u32, u32),
-    wanted: ((f64, f64), bool),
+    playing: bool,
+    /// Whether the UI has this one's surface, with a frame in it.
+    shown: bool,
+}
+
+impl Bound {
+    /// The client's size and whether it's being played, to compare with what's wanted.
+    fn showing(&self) -> ((f64, f64), bool) {
+        let (width, height) = self.enclosing[0].inner;
+        ((width as f64, height as f64), self.playing)
+    }
 }
 
 /// Name the window's current backing pixmap, import it, and build an interop
@@ -409,7 +435,7 @@ fn bind(
     engine: &Engine,
     conn: &RustConnection,
     window: XWindow,
-    wanted: ((f64, f64), bool),
+    playing: bool,
 ) -> Result<Bound> {
     // Measured before naming the pixmap: if a resize lands in between, its
     // ConfigureNotify finds a different geometry and we bind again.
@@ -436,7 +462,7 @@ fn bind(
         Some(owner) => (owner.content, content),
         None => ((0, 0), (buf.width, buf.height)),
     };
-    let (w, h) = super::output_size(wanted.0, wanted.1);
+    let (w, h) = super::output_size((content.0 as f64, content.1 as f64), playing);
     let (w, h) = (w.max(2) as u32, h.max(2) as u32);
     let target = WgpuSurfaceTarget::new(
         SurfaceDesc { width: w, height: h, format: SurfaceFormat::Rgba16FloatLinearP3, slots: 3 },
@@ -462,7 +488,16 @@ fn bind(
             .join(", "),
     );
     let crop = crop.upload(engine);
-    Ok(Bound { target, _imported: imported, src_view, crop, enclosing, slot_size: (w, h), wanted })
+    Ok(Bound {
+        target,
+        _imported: imported,
+        src_view,
+        crop,
+        enclosing,
+        slot_size: (w, h),
+        playing,
+        shown: false,
+    })
 }
 
 // ---- X helpers -------------------------------------------------------------
@@ -476,31 +511,49 @@ fn find_windows() -> Result<Vec<(u32, XWindow)>, String> {
 fn find_windows_inner() -> Result<Vec<(u32, XWindow)>> {
     let (conn, screen_num) = x11rb::connect(None).context("connect to X")?;
     let root = conn.setup().roots[screen_num].root;
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(w) = stack.pop() {
-        if let Ok(tree) = conn.query_tree(w)?.reply() {
-            stack.extend(tree.children.iter().copied());
+    let mut titled: Vec<Titled> = Vec::new();
+    // Each window with the nearest titled window around it.
+    let mut stack = vec![(root, None)];
+    while let Some((w, around)) = stack.pop() {
+        let pid = window_name(&conn, w)
+            .and_then(|name| name.strip_prefix("Asheron's Call #")?.trim().parse().ok());
+        let mut nearest = around;
+        if let Some(pid) = pid {
+            let viewable = conn
+                .get_window_attributes(w)?
+                .reply()
+                .is_ok_and(|attrs| attrs.map_state == MapState::VIEWABLE);
+            nearest = Some(titled.len());
+            titled.push(Titled { pid, window: w, viewable, around });
         }
-        let Some(name) = window_name(&conn, w) else { continue };
-        let Some(pid) = name.strip_prefix("Asheron's Call #").and_then(|s| s.trim().parse().ok())
-        else {
-            continue;
-        };
-        if let Ok(attrs) = conn.get_window_attributes(w)?.reply() {
-            if attrs.map_state == x11rb::protocol::xproto::MapState::VIEWABLE {
-                keep_innermost(&mut out, pid, w);
-            }
+        if let Ok(tree) = conn.query_tree(w)?.reply() {
+            stack.extend(tree.children.iter().map(|child| (*child, nearest)));
         }
     }
-    Ok(out)
+    Ok(clients(&titled))
 }
 
-/// Note a client's window, given ancestors first. Mutter's frame windows copy the title
-/// of the client they're around, so the innermost window is the client itself.
-fn keep_innermost(found: &mut Vec<(u32, XWindow)>, pid: u32, window: XWindow) {
-    found.retain(|(other, _)| *other != pid);
-    found.push((pid, window));
+/// A window with a client's title.
+struct Titled {
+    pid: u32,
+    window: XWindow,
+    viewable: bool,
+    /// Index of the nearest titled window that it's in.
+    around: Option<usize>,
+}
+
+/// The visible windows that are clients themselves. Mutter's frame windows copy the title
+/// of the client they're around, even before the client can be seen.
+fn clients(titled: &[Titled]) -> Vec<(u32, XWindow)> {
+    let is_frame = |i: usize| {
+        titled.iter().any(|inner| inner.around == Some(i) && inner.pid == titled[i].pid)
+    };
+    titled
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| w.viewable && !is_frame(*i))
+        .map(|(_, w)| (w.pid, w.window))
+        .collect()
 }
 
 /// The client-area size: window geometry minus the title bar. `None` if degenerate.
@@ -1001,11 +1054,15 @@ mod tests {
 
     #[test]
     fn captures_the_client_and_not_its_frame() {
-        let mut found = Vec::new();
-        for (pid, window) in [(7, 0xf1), (8, 0xf2), (8, 0xc2), (7, 0xc1)] {
-            keep_innermost(&mut found, pid, window);
-        }
-        assert_eq!(found, [(8, 0xc2), (7, 0xc1)]);
+        let window = |pid, window, viewable, around| Titled { pid, window, viewable, around };
+        let framed = [window(7, 0xf1, true, None), window(7, 0xc1, true, Some(0))];
+        assert_eq!(clients(&framed), [(7, 0xc1)]);
+        // The frame can show up first. It isn't the client even then.
+        let opening = [window(7, 0xf1, true, None), window(7, 0xc1, false, Some(0))];
+        assert_eq!(clients(&opening), []);
+        // Without a frame, or from another Wine prefix with the same PID.
+        let separate = [window(7, 0xc1, true, None), window(7, 0xc2, true, None)];
+        assert_eq!(clients(&separate), [(7, 0xc1), (7, 0xc2)]);
     }
 
     #[test]
