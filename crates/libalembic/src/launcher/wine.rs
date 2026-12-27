@@ -2,24 +2,91 @@
 
 use std::{
     num::NonZero,
-    process::{Child, Command, Stdio},
+    path::PathBuf,
+    process::{Command, Stdio},
 };
 
 use crate::{
     client_config::{ClientConfig, WineClientConfig},
+    command_line::login_arguments,
     inject_config::InjectConfig,
     launcher::traits::ClientLauncher,
     scanner::windows_to_unix_path,
     settings::{Account, ClientConfigType, ServerInfo},
 };
 
+/// Find cork.exe - try multiple locations for dev vs release
+pub fn find_cork() -> Result<PathBuf, std::io::Error> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe_path| {
+            let parent = exe_path.parent()?;
+
+            // Strategy 1: Same directory as executable (release/installed)
+            let same_dir = parent.join("cork.exe");
+            if same_dir.exists() {
+                return Some(same_dir);
+            }
+
+            // Strategy 2: Development mode - look in cargo target directory
+            // e.g., if exe is at target/debug/desktop, look for target/i686-pc-windows-gnu/debug/cork.exe
+            // Try matching build type first (debug/release), then try the other
+            if let Some(target_dir) = parent.parent() {
+                let build_type = parent.file_name()?; // "debug" or "release"
+
+                // Try same build type first
+                let same_type_path = target_dir
+                    .join("i686-pc-windows-gnu")
+                    .join(build_type)
+                    .join("cork.exe");
+                if same_type_path.exists() {
+                    return Some(same_type_path);
+                }
+
+                // Fall back to opposite build type
+                let other_type = if build_type == "debug" { "release" } else { "debug" };
+                let other_type_path = target_dir
+                    .join("i686-pc-windows-gnu")
+                    .join(other_type)
+                    .join("cork.exe");
+                if other_type_path.exists() {
+                    return Some(other_type_path);
+                }
+            }
+
+            None
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cork.exe not found. Expected in same directory as executable or target/i686-pc-windows-gnu/[debug|release]/",
+            )
+        })
+}
+
+/// A command that runs cork in a client's Wine prefix. Add cork's arguments to it.
+pub fn cork_command(client: &WineClientConfig) -> Result<Command, std::io::Error> {
+    let mut command = wine_command(client);
+    command.arg(find_cork()?);
+    Ok(command)
+}
+
+/// A command that runs a program in a client's Wine prefix. Add the program to it.
+pub fn wine_command(client: &WineClientConfig) -> Command {
+    let launch = &client.launch_command;
+    let mut command = Command::new(&launch.program);
+    command.args(&launch.args).envs(&launch.env);
+    if !launch.env.contains_key("WINEDEBUG") {
+        command.env("WINEDEBUG", "-all");
+    }
+    command
+}
+
 pub struct WineLauncherImpl {
     config: WineClientConfig,
     inject_config: Option<InjectConfig>,
     server_info: ServerInfo,
     account_info: Account,
-    child_pid: Option<u32>,
-    child: Option<Child>,
 }
 
 impl ClientLauncher for WineLauncherImpl {
@@ -39,60 +106,22 @@ impl ClientLauncher for WineLauncherImpl {
             inject_config,
             server_info,
             account_info,
-            child_pid: None,
-            child: None,
         }
     }
 
     fn launch(&mut self) -> Result<NonZero<u32>, std::io::Error> {
+        // Cork checks this too, but only we can tell the user.
+        login_arguments(
+            &self.server_info.hostname,
+            &self.server_info.port,
+            &self.account_info.username,
+            &self.account_info.password,
+        )
+        .map_err(std::io::Error::other)?;
+
         println!("Launching new client via Wine...");
 
-        // Find cork.exe - try multiple locations for dev vs release
-        let cork_path = std::env::current_exe()
-            .ok()
-            .and_then(|exe_path| {
-                let parent = exe_path.parent()?;
-
-                // Strategy 1: Same directory as executable (release/installed)
-                let same_dir = parent.join("cork.exe");
-                if same_dir.exists() {
-                    return Some(same_dir);
-                }
-
-                // Strategy 2: Development mode - look in cargo target directory
-                // e.g., if exe is at target/debug/desktop, look for target/i686-pc-windows-gnu/debug/cork.exe
-                // Try matching build type first (debug/release), then try the other
-                if let Some(target_dir) = parent.parent() {
-                    let build_type = parent.file_name()?; // "debug" or "release"
-
-                    // Try same build type first
-                    let same_type_path = target_dir
-                        .join("i686-pc-windows-gnu")
-                        .join(build_type)
-                        .join("cork.exe");
-                    if same_type_path.exists() {
-                        return Some(same_type_path);
-                    }
-
-                    // Fall back to opposite build type
-                    let other_type = if build_type == "debug" { "release" } else { "debug" };
-                    let other_type_path = target_dir
-                        .join("i686-pc-windows-gnu")
-                        .join(other_type)
-                        .join("cork.exe");
-                    if other_type_path.exists() {
-                        return Some(other_type_path);
-                    }
-                }
-
-                None
-            })
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "cork.exe not found. Expected in same directory as executable or target/i686-pc-windows-gnu/[debug|release]/",
-                )
-            })?;
+        let cork_path = find_cork()?;
 
         let client_exe = self.config.client_path().display().to_string();
         let launch_cmd = &self.config.launch_command;
@@ -247,11 +276,10 @@ impl ClientLauncher for WineLauncherImpl {
         println!("===========================");
         println!();
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         let unix_pid = child.id();
-
-        self.child_pid = Some(unix_pid);
-        self.child = Some(child);
+        // It stays around as a zombie until somebody waits for it.
+        std::thread::spawn(move || child.wait());
 
         Ok(NonZero::new(unix_pid).unwrap())
     }

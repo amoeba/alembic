@@ -5,15 +5,15 @@ use libalembic::{
     client_config::{LaunchCommand, WindowsClientConfig, WineClientConfig},
     inject_config::DllType,
     inject_config::InjectConfig,
-    scanner,
     settings::{AlembicSettings, ClientConfigType},
 };
 
-use super::components::centered_text;
+use super::{components::centered_text, find_clients::FindClients};
 use egui_extras::{Column, TableBuilder};
 
 pub struct SettingsClientsTab {
     pub selected_index: Option<usize>,
+    pub find_clients: FindClients,
 }
 
 impl Widget for &mut SettingsClientsTab {
@@ -22,11 +22,15 @@ impl Widget for &mut SettingsClientsTab {
             ui.heading("Client Installations");
 
             ui.add_space(8.0);
+            ui.add(&mut self.find_clients);
+            ui.add_space(8.0);
 
             if let Some(s) = ui.data_mut(|data| {
                 data.get_persisted::<Arc<Mutex<AlembicSettings>>>(egui::Id::unique("settings"))
             }) {
                 let mut settings = s.lock().unwrap();
+                // Finding clients, among others, can select one too.
+                self.selected_index = settings.selected_client;
 
                 ui.horizontal(|ui| {
                     if ui.button("New Client").clicked() {
@@ -50,46 +54,12 @@ impl Widget for &mut SettingsClientsTab {
                         self.selected_index = Some(settings.clients.len() - 1);
                         let _ = settings.save();
                     }
-
-                    if ui.button("Discover Clients").clicked() {
-                        match scanner::scan_all() {
-                            Ok(discovered) => {
-                                let had_no_clients = settings.clients.is_empty();
-                                let mut added_count = 0;
-
-                                for config in discovered {
-                                    let already_exists =
-                                        settings.clients.iter().any(|existing| {
-                                            existing.install_path() == config.install_path()
-                                        });
-
-                                    if !already_exists {
-                                        let should_select =
-                                            had_no_clients && added_count == 0;
-                                        settings.add_client(config, should_select);
-                                        settings.is_configured = true;
-                                        added_count += 1;
-                                    }
-                                }
-
-                                if added_count > 0 {
-                                    let _ = settings.save();
-                                    println!("Added {} new client(s)", added_count);
-                                } else {
-                                    println!("No new clients found");
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("Error scanning for clients: {}", e);
-                            }
-                        }
-                    }
                 });
 
                 ui.add_space(8.0);
 
                 if settings.clients.is_empty() {
-                    ui.label("No clients. Click \"Discover Clients\" to scan for installations, or \"New Client\" to add one manually.");
+                    ui.label("No clients. Click \"Find Clients\" to look for installations, or \"New Client\" to add one manually.");
                     return;
                 }
 
@@ -300,29 +270,8 @@ impl Widget for &mut SettingsClientsTab {
                         // Scan button
                         ui.horizontal(|ui| {
                             if ui.button("Discover DLLs").clicked() {
-                                match libalembic::scanner::scan_for_decal_dlls(&settings.clients) {
-                                    Ok(discovered_dlls) => {
-                                        if !discovered_dlls.is_empty() {
-                                            let had_no_dlls = settings
-                                                .get_client_dlls(idx)
-                                                .map(|dlls| dlls.is_empty())
-                                                .unwrap_or(true);
-
-                                            for dll in discovered_dlls {
-                                                settings.add_dll_to_client(idx, dll);
-                                            }
-
-                                            if had_no_dlls {
-                                                settings.select_dll_for_client(idx, Some(0));
-                                            }
-
-                                            let _ = settings.save();
-                                        }
-                                    }
-                                    Err(e) => {
-                                        eprintln!("Error scanning for DLLs: {}", e);
-                                    }
-                                }
+                                settings.find_dlls_for_client(idx);
+                                let _ = settings.save();
                             }
 
                             if ui.button("New DLL").clicked() {
@@ -432,9 +381,6 @@ impl Widget for &mut SettingsClientsTab {
                     });
                 });
 
-                // Set selected_client before releasing the lock
-                settings.selected_client = self.selected_index;
-
                 // Handle deletion
                 if delete_client
                     && let Some(idx) = self.selected_index
@@ -449,6 +395,10 @@ impl Widget for &mut SettingsClientsTab {
                     did_update = true;
                 }
 
+                if settings.selected_client != self.selected_index {
+                    settings.selected_client = self.selected_index;
+                    did_update = true;
+                }
                 if did_update {
                     let _ = settings.save();
                 }

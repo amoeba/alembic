@@ -1,0 +1,1236 @@
+//! Prototype launcher that shows every running client live, like a wall of security
+//! cameras. Click one to play it in place.
+
+#[cfg(not(target_os = "macos"))]
+compile_error!("wall is macOS-only for now: it captures windows with ScreenCaptureKit");
+
+mod backend;
+mod capture;
+mod config;
+mod fake;
+mod http;
+mod input;
+mod link;
+mod login;
+mod menu;
+mod message;
+mod settings;
+mod setup;
+mod sidebar;
+mod text_field;
+mod ui;
+mod wine;
+mod wizard;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use futures::StreamExt;
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use gpui::{
+    App, Bounds, Context, Entity, FocusHandle, KeyBinding, ObjectFit, Render, SharedString, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, surface,
+};
+use libalembic::characters::{AccountKey, ClientState, KnownCharacters, Screen};
+use libalembic::link::{Report, Status, Vital};
+use libalembic::settings::{Account, ServerInfo, get_state_dir};
+use libalembic::{community, scanner};
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{NSView, NSWindow, NSWindowStyleMask};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use backend::{Backend, Configure, Launch, Reconnect, Watch};
+use capture::Frames;
+use config::{Config, Sources};
+use input::{Input, Viewport};
+use login::{Login, Step};
+use sidebar::View;
+use wizard::Wizard;
+
+const STATUS_BAR: f32 = 28.0;
+const SIDEBAR: f32 = 280.0;
+const GAP: f32 = 12.0;
+const LABEL: f32 = 24.0;
+const ZOOM: Duration = Duration::from_millis(200);
+/// The narrowest tile that has room for coordinates as well as a name.
+const PLACE_WIDTH: f32 = 330.0;
+/// How long a tile shows a client's latest line of chat.
+const CHAT: Duration = Duration::from_secs(15);
+
+actions!(
+    wall,
+    [
+        ShowWall,
+        NextClient,
+        PreviousClient,
+        CloseClient,
+        LaunchPicked,
+        OpenSetup
+    ]
+);
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = wall, no_json)]
+struct PlayClient(usize);
+
+/// What the background threads tell the window.
+#[derive(Debug)]
+pub enum Event {
+    /// A client's window appeared or went away.
+    Appeared(u32),
+    Gone(u32),
+    /// We've lost touch with every client. Any that are still running appear again once
+    /// there's a new relay, which there will be if `retrying`.
+    Disconnected {
+        retrying: bool,
+    },
+    /// A client we launched for this account.
+    Launched(u32, AccountKey),
+    /// What a client is doing has changed.
+    State(u32, ClientState),
+    /// Something from inside a client.
+    Report(u32, Report),
+    Failed(String),
+    /// Something that had failed with this error works again.
+    Recovered(String),
+    /// Some client has a new frame.
+    Frame,
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn towards(self, other: Rect, t: f32) -> Rect {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Rect {
+            x: mix(self.x, other.x),
+            y: mix(self.y, other.y),
+            w: mix(self.w, other.w),
+            h: mix(self.h, other.h),
+        }
+    }
+
+    /// The largest rectangle with this aspect ratio that fits, centered.
+    fn fit(self, aspect: f32) -> Rect {
+        let w = self.w.min(self.h * aspect);
+        let h = w / aspect;
+        Rect {
+            x: self.x + (self.w - w) / 2.0,
+            y: self.y + (self.h - h) / 2.0,
+            w,
+            h,
+        }
+    }
+}
+
+/// Arrange `count` tiles in the columns that make them largest.
+fn tile(area: Rect, count: usize, aspect: f32) -> Vec<Rect> {
+    let cell = |columns: usize| {
+        let rows = count.div_ceil(columns);
+        let w = (area.w - GAP * (columns + 1) as f32) / columns as f32;
+        let h = (area.h - GAP * (rows + 1) as f32) / rows as f32 - LABEL;
+        (w.max(1.0), h.max(1.0))
+    };
+    let width = |columns: usize| {
+        let (w, h) = cell(columns);
+        w.min(h * aspect)
+    };
+    let columns = (1..=count.max(1))
+        .max_by(|a, b| width(*a).total_cmp(&width(*b)))
+        .unwrap_or(1);
+    let (w, h) = cell(columns);
+    (0..count)
+        .map(|i| {
+            Rect {
+                x: area.x + GAP + (i % columns) as f32 * (w + GAP),
+                y: area.y + GAP + (i / columns) as f32 * (h + LABEL + GAP),
+                w,
+                h,
+            }
+            .fit(aspect)
+        })
+        .collect()
+}
+
+/// How the played client's frames are arriving, over the last second.
+#[derive(Default)]
+struct Stats {
+    since: Option<Instant>,
+    last: f64,
+    frames: u32,
+    age: f64,
+    /// Frames a second, and how old they were in milliseconds if there were any.
+    shown: Option<(u32, Option<f64>)>,
+}
+
+impl Stats {
+    /// Count a frame that's about to be drawn, unless it was drawn before.
+    fn record(&mut self, frame_time: f64) {
+        if frame_time != self.last {
+            self.last = frame_time;
+            self.frames += 1;
+            self.age += capture::now() - frame_time;
+        }
+    }
+
+    /// Update `shown` once a second, even if no frames came. Returns whether it did.
+    fn tick(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        let elapsed = now - since;
+        if elapsed < Duration::from_secs(1) {
+            return false;
+        }
+        let fps = (f64::from(self.frames) / elapsed.as_secs_f64()).round() as u32;
+        let age = (self.frames > 0).then(|| self.age / f64::from(self.frames) * 1000.0);
+        self.shown = Some((fps, age));
+        (self.since, self.frames, self.age) = (Some(now), 0, 0.0);
+        true
+    }
+
+    fn describe(&self) -> Option<String> {
+        self.shown.map(|shown| match shown {
+            (fps, Some(age)) => format!("{fps} fps  ·  {age:.0} ms behind"),
+            (_, None) => "no new frames".into(),
+        })
+    }
+}
+
+struct Wall {
+    config: Entity<Config>,
+    /// The setup wizard, while it's open.
+    setup: Option<Entity<Wizard>>,
+    // Copied from the config whenever it changes.
+    servers: Vec<ServerInfo>,
+    accounts: Vec<Account>,
+    /// Indices of accounts ticked for launch.
+    ticked: HashSet<usize>,
+    view: View,
+    /// Whether the panel to change the view is open.
+    view_open: bool,
+
+    frames: Frames,
+    input: Input,
+    watch: Watch,
+    launch: Launch,
+    configure: Configure,
+    reconnect: Reconnect,
+    _monitor: Option<Retained<AnyObject>>,
+
+    /// Running clients by PID, in the order the wall shows them.
+    clients: BTreeSet<u32>,
+    /// The accounts of clients we launched.
+    keys: HashMap<u32, AccountKey>,
+    states: HashMap<u32, ClientState>,
+    /// What clients with Alembic's DLL last told us.
+    statuses: HashMap<u32, Status>,
+    chat: HashMap<u32, (SharedString, Instant)>,
+    /// Clients in mouse look.
+    looking: HashSet<u32>,
+    /// Whether our window is the one in use.
+    active: bool,
+    known: KnownCharacters,
+    /// Clients being logged in.
+    logins: HashMap<u32, Login>,
+    playing: Option<u32>,
+    /// The client zooming in or out, when that started, and where it started from.
+    zoom: Option<(u32, Instant, f32)>,
+    stats: Stats,
+    error: Option<SharedString>,
+    focus: FocusHandle,
+    /// Log events and statistics to stderr, if WALL_LOG is set.
+    log: bool,
+}
+
+impl Wall {
+    fn new(
+        memory: Memory,
+        backend: Backend,
+        frames: Frames,
+        mut events: UnboundedReceiver<Event>,
+        view: Option<Retained<NSView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = Input::new(backend.send);
+
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let updated = this.update(cx, |wall, cx| {
+                    wall.handle(event);
+                    // Many frames can arrive between redraws.
+                    while let Ok(event) = events.try_recv() {
+                        wall.handle(event);
+                    }
+                    // Not on every frame, because everyone hears about it.
+                    let running = wall.clients.len();
+                    if wall.config.read(cx).running != running {
+                        wall.config.update(cx, |config, cx| {
+                            config.running = running;
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(login::STEP).await;
+                let updated = this.update(cx, |wall, cx| {
+                    if !wall.logins.is_empty() {
+                        wall.step_logins();
+                        cx.notify();
+                    }
+                    // Nothing else redraws the status bar once frames stop coming.
+                    if wall.playing.is_some() && wall.stats.tick(Instant::now()) {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |wall, window, _| {
+            wall.active = window.is_window_active();
+            if !wall.active {
+                wall.input.release();
+            }
+            wall.look();
+        })
+        .detach();
+        // Closing the window drops us before the app quits.
+        cx.on_release(|wall, _| wall.stop()).detach();
+        cx.on_app_quit(|wall, _| {
+            wall.stop();
+            std::future::ready(())
+        })
+        .detach();
+
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let config = Config::shared(cx);
+        cx.observe(&config, |wall, _, cx| wall.refresh(cx)).detach();
+        let mut wall = Self {
+            config,
+            setup: None,
+            servers: Vec::new(),
+            accounts: Vec::new(),
+            ticked: HashSet::new(),
+            view: memory.view,
+            view_open: false,
+            frames,
+            _monitor: view.and_then(|view| input.watch(view)),
+            input,
+            watch: backend.watch,
+            launch: backend.launch,
+            configure: backend.configure,
+            reconnect: backend.reconnect,
+            clients: BTreeSet::new(),
+            keys: HashMap::new(),
+            states: HashMap::new(),
+            statuses: HashMap::new(),
+            chat: HashMap::new(),
+            looking: HashSet::new(),
+            active: window.is_window_active(),
+            known: memory.known,
+            logins: HashMap::new(),
+            playing: None,
+            zoom: None,
+            stats: Stats::default(),
+            error: None,
+            focus,
+            log: std::env::var_os("WALL_LOG").is_some(),
+        };
+        wall.refresh(cx);
+        if !wall.config.read(cx).settings.is_configured {
+            wall.open_setup(window, cx);
+        }
+        wall
+    }
+
+    /// Catch up with the config.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let config = self.config.read(cx);
+        let settings = &config.settings;
+        if self.servers != settings.servers || self.accounts != settings.accounts {
+            self.servers = settings.servers.clone();
+            self.accounts = settings.accounts.clone();
+            // These are indices, so they could be for other accounts now.
+            self.ticked.clear();
+        }
+        (self.configure)(config.client());
+        cx.notify();
+    }
+
+    fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup.is_some() {
+            return;
+        }
+        self.play(None);
+        let wizard = cx.new(|cx| Wizard::new(window, cx));
+        cx.subscribe_in(
+            &wizard,
+            window,
+            |wall, _, _: &wizard::Closed, window, cx| {
+                wall.setup = None;
+                wall.focus.focus(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.setup = Some(wizard);
+        cx.notify();
+    }
+
+    fn handle(&mut self, event: Event) {
+        if self.log && !matches!(event, Event::Frame) {
+            eprintln!("{event:?}");
+        }
+        match event {
+            Event::Appeared(pid) => {
+                if self.clients.insert(pid) && self.clients.len() == 1 {
+                    // There's nothing to capture until now.
+                    (self.watch)(self.playing);
+                }
+                if self.playing != Some(pid) {
+                    self.input.idle(pid);
+                }
+            }
+            Event::Gone(pid) => {
+                self.clients.remove(&pid);
+                self.keys.remove(&pid);
+                self.states.remove(&pid);
+                self.logins.remove(&pid);
+                self.statuses.remove(&pid);
+                self.chat.remove(&pid);
+                self.looking.remove(&pid);
+                if self.playing == Some(pid) {
+                    self.play(None);
+                    self.zoom = None;
+                }
+            }
+            Event::Disconnected { retrying } => {
+                self.play(None);
+                self.zoom = None;
+                self.clients.clear();
+                self.states.clear();
+                if retrying {
+                    (self.reconnect)();
+                }
+            }
+            Event::Launched(pid, key) => {
+                if let Some(character) = self.known.login(&key) {
+                    self.logins
+                        .insert(pid, Login::new(character.clone(), Instant::now()));
+                }
+                // It can have been picked again while it was starting.
+                let (servers, accounts) = (&self.servers, &self.accounts);
+                self.ticked.retain(|i| {
+                    accounts.get(*i).is_some_and(|account| {
+                        let server = servers.get(account.server_index);
+                        server.is_none_or(|server| AccountKey::new(server, account) != key)
+                    })
+                });
+                self.keys.insert(pid, key);
+                self.remember(pid);
+            }
+            Event::State(pid, state) => {
+                self.states.insert(pid, state);
+                self.remember(pid);
+            }
+            Event::Report(pid, Report::Status(Some(status))) => {
+                self.statuses.insert(pid, status);
+            }
+            Event::Report(pid, Report::Status(None)) => {
+                self.statuses.remove(&pid);
+            }
+            Event::Report(pid, Report::Chat { text, .. }) => {
+                self.chat.insert(pid, (text.into(), Instant::now()));
+            }
+            Event::Report(pid, Report::MouseLook(on)) => {
+                if on {
+                    self.looking.insert(pid);
+                } else {
+                    self.looking.remove(&pid);
+                }
+                self.look();
+            }
+            Event::Report(_, Report::Hello { .. }) => {}
+            Event::Failed(error) => {
+                eprintln!("{error}");
+                self.error = Some(error.into());
+            }
+            Event::Recovered(error) => {
+                if self.error.as_ref().is_some_and(|shown| *shown == error) {
+                    self.error = None;
+                }
+            }
+            Event::Frame => {}
+        }
+    }
+
+    /// Remember a client's characters. We may learn its account before or after them.
+    fn remember(&mut self, pid: u32) {
+        if let (Some(key), Some(state)) = (self.keys.get(&pid), self.states.get(&pid))
+            && state.screen != Screen::Other
+        {
+            self.known.remember(key, &state.characters);
+        }
+    }
+
+    fn step_logins(&mut self) {
+        let now = Instant::now();
+        let mut failed = None;
+        // Until we hear from a client, it's like one that's starting.
+        let starting = ClientState::default();
+        self.logins.retain(|pid, login| {
+            let state = self.states.get(pid).unwrap_or(&starting);
+            match login.step(state, now) {
+                Step::Send(id, wparam, lparam) => self.input.send(*pid, id, wparam, lparam),
+                Step::Wait => {}
+                Step::Done => return false,
+                Step::Failed(error) => {
+                    failed = Some(error);
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(error) = failed {
+            self.handle(Event::Failed(error));
+        }
+    }
+
+    /// Play a client, or go back to the wall.
+    fn play(&mut self, pid: Option<u32>) {
+        if self.playing == pid {
+            return;
+        }
+        let zoomed = self.zoomed();
+        self.zoom = match (pid, self.playing) {
+            // Switching between clients is a cut, not a zoom.
+            (Some(_), Some(_)) => None,
+            (Some(pid), None) | (None, Some(pid)) => Some((pid, Instant::now(), zoomed)),
+            (None, None) => None,
+        };
+        self.playing = pid;
+        self.view_open = false;
+        self.stats = Stats::default();
+        self.input.play(pid);
+        self.look();
+        (self.watch)(pid);
+    }
+
+    /// Hold the pointer while the client played is in mouse look. Other windows need it,
+    /// even if the client is still in mouse look.
+    fn look(&self) {
+        let looking = self.playing.is_some_and(|pid| self.looking.contains(&pid));
+        self.input.look(self.active && looking);
+    }
+
+    /// Leave the clients as if nobody is playing them, and stop the relay.
+    fn stop(&mut self) {
+        self.play(None);
+        (self.configure)(None);
+    }
+
+    /// How far the zooming client is from its tile (0) to filling the window (1).
+    fn zoomed(&self) -> f32 {
+        let target = if self.playing.is_some() { 1.0 } else { 0.0 };
+        match self.zoom {
+            Some((_, start, from)) => {
+                let t = (start.elapsed().as_secs_f32() / ZOOM.as_secs_f32()).min(1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                from + (target - from) * eased
+            }
+            None => target,
+        }
+    }
+
+    fn step(&mut self, by: isize) {
+        let pids: Vec<u32> = self.clients.iter().copied().collect();
+        if pids.is_empty() {
+            return;
+        }
+        let next = match self
+            .playing
+            .and_then(|p| pids.iter().position(|pid| *pid == p))
+        {
+            Some(i) => (i as isize + by).rem_euclid(pids.len() as isize) as usize,
+            None if by < 0 => pids.len() - 1,
+            None => 0,
+        };
+        self.play(Some(pids[next]));
+    }
+
+    fn launch(&mut self) {
+        let mut ticked: Vec<usize> = self.ticked.drain().collect();
+        ticked.sort();
+        let accounts = ticked
+            .into_iter()
+            .map(|i| {
+                let account = self.accounts[i].clone();
+                (self.servers[account.server_index].clone(), account)
+            })
+            .collect();
+        self.error = None;
+        (self.launch)(accounts);
+    }
+
+    /// The character being played, or that it's on its way.
+    fn character(&self, pid: u32) -> Option<String> {
+        if self.logins.contains_key(&pid) {
+            return Some("logging in…".into());
+        }
+        let state = self.states.get(&pid)?;
+        (state.screen == Screen::World)
+            .then(|| state.selected().map(|character| character.name.clone()))?
+    }
+
+    /// The account and character, as far as we know them.
+    fn name(&self, pid: u32) -> SharedString {
+        let account = self.keys.get(&pid).map(|key| key.username.clone());
+        match (account, self.character(pid)) {
+            (Some(account), Some(character)) => format!("{account}  ·  {character}").into(),
+            (Some(name), None) | (None, Some(name)) => name.into(),
+            (None, None) => format!("Client {pid}").into(),
+        }
+    }
+
+    fn picture(&self, pid: u32, at: Rect) -> gpui::Div {
+        let frame = self
+            .frames
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .and_then(|captured| captured.frame.clone());
+        div()
+            .absolute()
+            .left(px(at.x))
+            .top(px(at.y))
+            .w(px(at.w))
+            .h(px(at.h))
+            .bg(rgb(0x000000))
+            .children(frame.map(|frame| {
+                surface(frame.buffer)
+                    .object_fit(ObjectFit::Fill)
+                    .size_full()
+            }))
+    }
+
+    /// The latest line of chat, over the bottom of a tile.
+    fn chat_line(&self, pid: u32) -> Option<impl IntoElement> {
+        let (text, at) = self.chat.get(&pid)?;
+        (at.elapsed() < CHAT).then(|| {
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .w_full()
+                .px_2()
+                .py_1()
+                .bg(rgba(0x000000b0))
+                .text_xs()
+                .truncate()
+                .child(text.clone())
+        })
+    }
+
+    /// Bars for the character's health, stamina and mana, and where it is if there's room.
+    fn status(&self, pid: u32, width: f32) -> Option<impl IntoElement> {
+        let status = self.statuses.get(&pid)?;
+        let bar = |vital: Vital, color| {
+            div()
+                .w_full()
+                .h(px(4.0))
+                .bg(rgb(0x2a2d35))
+                .child(div().h_full().w(relative(vital.fraction())).bg(rgb(color)))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(0x8b919c))
+                .children(
+                    status
+                        .place
+                        .filter(|_| width >= PLACE_WIDTH)
+                        .map(|place| place.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(bar(status.health, 0xd9534f))
+                        .child(bar(status.stamina, 0xd9a441))
+                        .child(bar(status.mana, 0x4a86e8)),
+                ),
+        )
+    }
+
+    fn size(&self, pid: u32) -> (f64, f64) {
+        let frames = self.frames.lock().unwrap();
+        frames.get(&pid).map_or((800.0, 600.0), |c| c.size)
+    }
+
+    fn status_bar(&self) -> impl IntoElement + use<> {
+        let status = match (self.playing, self.stats.describe()) {
+            (Some(pid), Some(stats)) => format!("{}  ·  {stats}", self.name(pid)),
+            (Some(pid), None) => self.name(pid).to_string(),
+            (None, _) => {
+                let playing = |pid: &&u32| {
+                    let state = self.states.get(pid);
+                    state.is_some_and(|state| state.screen == Screen::World)
+                };
+                format!(
+                    "{} running  ·  {} in the world",
+                    self.clients.len(),
+                    self.clients.iter().filter(playing).count()
+                )
+            }
+        };
+        let hint = if self.playing.is_some() {
+            "⌘E wall   ⌘[ ⌘] switch"
+        } else {
+            "⌘1–9 play"
+        };
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .h(px(STATUS_BAR))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .border_t_1()
+            .border_color(rgb(0x2a2d35))
+            .bg(rgb(0x1b1d22))
+            .text_xs()
+            .child(div().flex_none().child(status))
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error)),
+            )
+            .child(div().flex_none().text_color(rgb(0x8b919c)).child(hint))
+    }
+}
+
+impl Render for Wall {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.log {
+            eprintln!("render {} clients", self.clients.len());
+        }
+        if let Some(wizard) = &self.setup {
+            return div()
+                .size_full()
+                .text_color(rgb(ui::TEXT))
+                .child(wizard.clone())
+                .into_any_element();
+        }
+        let viewport = window.viewport_size();
+        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: width,
+            h: height - STATUS_BAR,
+        };
+        let area = Rect {
+            x: SIDEBAR,
+            w: width - SIDEBAR,
+            ..full
+        };
+
+        let pids: Vec<u32> = self.clients.iter().copied().collect();
+        let tiles = tile(area, pids.len(), 4.0 / 3.0);
+        let zoomed = self.zoomed();
+        if let Some((_, start, _)) = self.zoom {
+            if start.elapsed() < ZOOM {
+                window.request_animation_frame();
+            } else {
+                self.zoom = None;
+            }
+        }
+        let front = self.playing.or(self.zoom.map(|(pid, ..)| pid));
+
+        let front = front.map(|pid| {
+            let client = self.size(pid);
+            let target = full.fit((client.0 / client.1) as f32);
+            let from = pids.iter().position(|p| *p == pid).map(|i| tiles[i]);
+            let at = from.unwrap_or(target).towards(target, zoomed);
+            if self.playing == Some(pid) {
+                self.input.set_viewport(Viewport {
+                    x: at.x.into(),
+                    y: at.y.into(),
+                    width: at.w.into(),
+                    height: at.h.into(),
+                    client,
+                });
+                let time = self
+                    .frames
+                    .lock()
+                    .unwrap()
+                    .get(&pid)
+                    .and_then(|captured| Some(captured.frame.as_ref()?.time));
+                if let Some(time) = time {
+                    self.stats.record(time);
+                }
+                if self.stats.tick(Instant::now())
+                    && self.log
+                    && let Some(stats) = self.stats.describe()
+                {
+                    eprintln!("{pid}: {stats}");
+                }
+            }
+            self.picture(pid, at)
+        });
+
+        div()
+            .track_focus(&self.focus)
+            .key_context("Wall")
+            .on_action(cx.listener(|wall, _: &ShowWall, _, cx| {
+                if wall.playing.is_some() {
+                    wall.play(None);
+                } else {
+                    wall.step(0);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|wall, _: &OpenSetup, window, cx| wall.open_setup(window, cx)))
+            .on_action(cx.listener(|wall, _: &NextClient, _, cx| {
+                wall.step(1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|wall, _: &PreviousClient, _, cx| {
+                wall.step(-1);
+                cx.notify();
+            }))
+            // The menu bar enables these only while they're handled.
+            .when_some(self.playing, |root, pid| {
+                root.on_action(cx.listener(move |wall, _: &CloseClient, _, _| {
+                    wall.input.close(pid);
+                }))
+            })
+            .when(!self.ticked.is_empty(), |root| {
+                root.on_action(cx.listener(|wall, _: &LaunchPicked, _, cx| {
+                    wall.launch();
+                    cx.notify();
+                }))
+            })
+            .on_action(cx.listener(|wall, PlayClient(i): &PlayClient, _, cx| {
+                if let Some(pid) = wall.clients.iter().nth(*i).copied() {
+                    wall.play(Some(pid));
+                    cx.notify();
+                }
+            }))
+            .relative()
+            .size_full()
+            .bg(rgb(0x0e0f12))
+            .text_color(rgb(0xe6e8ec))
+            // Nothing else is visible once a client fills the window.
+            .when(zoomed < 1.0, |root| {
+                root.child(self.sidebar(cx))
+                    .children(pids.iter().zip(&tiles).enumerate().map(|(i, (pid, at))| {
+                        let pid = *pid;
+                        self.picture(pid, *at)
+                            .id(("tile", pid as usize))
+                            .cursor_pointer()
+                            .hover(|tile| tile.border_2().border_color(rgb(0x3b6fd4)))
+                            .on_click(cx.listener(move |wall, _, _, cx| {
+                                wall.play(Some(pid));
+                                cx.notify();
+                            }))
+                            .children(self.chat_line(pid))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(at.h))
+                                    .left_0()
+                                    .w_full()
+                                    .h(px(LABEL))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(div().truncate().child(format!(
+                                        "{}  {}",
+                                        i + 1,
+                                        self.name(pid)
+                                    )))
+                                    .children(self.status(pid, at.w)),
+                            )
+                    }))
+                    .when(pids.is_empty(), |root| {
+                        root.child(
+                            div()
+                                .absolute()
+                                .left(px(area.x))
+                                .top(px(area.y))
+                                .w(px(area.w))
+                                .h(px(area.h))
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(0x8b919c))
+                                .map(|empty| {
+                                    let ready = self.config.read(cx).client().is_some()
+                                        && !self.accounts.is_empty();
+                                    if ready {
+                                        return empty.child(
+                                            "No clients running. Pick accounts on the left to launch.",
+                                        );
+                                    }
+                                    empty.child("Alembic isn't set up yet.").child(
+                                        ui::main_button("set-up", "Set Up Alembic…").text_color(rgb(ui::TEXT)).on_click(
+                                            cx.listener(|wall, _, window, cx| {
+                                                wall.open_setup(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(self.view_open, |root| root.child(self.view_panel(cx)))
+            })
+            .when(zoomed >= 1.0, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(rgb(0x000000)),
+                )
+            })
+            .children(front)
+            .child(self.status_bar())
+            .into_any_element()
+    }
+}
+
+fn native_view(window: &Window) -> Option<Retained<NSView>> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        // The pointer is to the view of this window, which is open.
+        RawWindowHandle::AppKit(handle) => unsafe {
+            Retained::retain(handle.ns_view.as_ptr().cast())
+        },
+        _ => None,
+    }
+}
+
+/// How much taller a window is than its content, to leave the title bar out.
+fn title_bar_height() -> f64 {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 28.0;
+    };
+    let content = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
+    NSWindow::frameRectForContentRect_styleMask(content, NSWindowStyleMask::Titled, mtm)
+        .size
+        .height
+        - 100.0
+}
+
+/// What the wall remembers, other than Alembic's settings.
+struct Memory {
+    known: KnownCharacters,
+    view: View,
+}
+
+fn sources() -> Sources {
+    Sources {
+        discover: scanner::discover,
+        locate: scanner::locate,
+        community: || community::parse(&http::get(community::URL)?),
+        can_record: || CGPreflightScreenCaptureAccess(),
+        ask_to_record: || {
+            // This only asks the first time. After that, it's up to System Settings.
+            if !CGRequestScreenCaptureAccess() {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    .status();
+            }
+        },
+    }
+}
+
+/// What to pretend, if `--fake` was passed.
+#[derive(Debug, PartialEq)]
+struct Fake {
+    /// How many clients to start with.
+    count: u32,
+    /// Start as if Alembic had never been set up.
+    setup: bool,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Fake>> {
+    const USAGE: &str = "Usage: Alembic [--fake [count | setup]]";
+    let mut fake = Fake {
+        count: 6,
+        setup: false,
+    };
+    match args.next().as_deref() {
+        None => return Ok(None),
+        Some("--fake") => match args.next().as_deref() {
+            None => {}
+            Some("setup") => fake.setup = true,
+            Some(count) => fake.count = count.parse().context(USAGE)?,
+        },
+        Some(_) => anyhow::bail!(USAGE),
+    }
+    anyhow::ensure!(args.next().is_none(), USAGE);
+    Ok(Some(fake))
+}
+
+fn main() -> Result<()> {
+    let (sender, events) = unbounded();
+    let frames = Frames::default();
+    let (config, memory, backend) = match parse_args(std::env::args().skip(1))? {
+        Some(Fake { count, setup }) => {
+            // Not saved, so fakes never mix with real clients.
+            let memory = Memory {
+                known: KnownCharacters::default(),
+                view: View::default(),
+            };
+            let count = if setup { 0 } else { count };
+            let backend = fake::start(count, frames.clone(), sender);
+            (fake::config(!setup), memory, backend)
+        }
+        None => {
+            let memory = Memory {
+                known: KnownCharacters::load()?,
+                view: View::load(&get_state_dir()?.join("wall.json")),
+            };
+            let backend = Backend::real(title_bar_height(), frames.clone(), sender)?;
+            (Config::load(sources())?, memory, backend)
+        }
+    };
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        config.share(cx);
+        menu::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-e", ShowWall, None),
+            KeyBinding::new("cmd-]", NextClient, None),
+            KeyBinding::new("cmd-[", PreviousClient, None),
+            KeyBinding::new("cmd-w", CloseClient, None),
+            KeyBinding::new("cmd-l", LaunchPicked, None),
+        ]);
+        cx.bind_keys(
+            [
+                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| KeyBinding::new(key, PlayClient(i), None)),
+        );
+        menu::show(cx);
+
+        let bounds = Bounds::centered(None, size(px(1280.0), px(860.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Playing should never be held back by a power-saving frame limit.
+                inactive_frame_interval: None,
+                low_power_frame_interval: None,
+                thermal_frame_interval: None,
+                ..Default::default()
+            },
+            |window, cx| {
+                window.set_window_title("Alembic");
+                let view = native_view(window);
+                cx.new(|cx| Wall::new(memory, backend, frames, events, view, window, cx))
+            },
+        )
+        .detach();
+        // Other windows can close without quitting.
+        cx.on_window_closed(|cx, _| {
+            let mut windows = cx.windows().into_iter();
+            if !windows.any(|window| window.downcast::<Wall>().is_some()) {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::message::*;
+
+    #[test]
+    fn notices_when_frames_stop() {
+        let start = Instant::now();
+        let at = |tenths: u64| start + Duration::from_millis(tenths * 100);
+        let mut stats = Stats::default();
+        assert!(!stats.tick(at(0)));
+        for time in [1.0, 2.0, 2.0, 3.0, 4.0] {
+            stats.record(time);
+        }
+        // Four frames, over two seconds.
+        assert!(stats.tick(at(20)));
+        assert_eq!(stats.shown.unwrap().0, 2);
+        stats.record(4.0);
+        assert!(!stats.tick(at(25)));
+        assert!(stats.tick(at(30)));
+        assert_eq!(stats.describe().unwrap(), "no new frames");
+    }
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// A window playing client 1 with W held down, and what it has told the backend
+    /// since.
+    fn walking(cx: &mut TestAppContext) -> (Entity<Wall>, Log, &mut VisualTestContext) {
+        cx.update(|cx| fake::config(true).share(cx));
+        let log = Log::default();
+        let (sent, configured, reconnected) = (log.clone(), log.clone(), log.clone());
+        let backend = Backend {
+            send: Box::new(move |message| sent.borrow_mut().push(format!("{:#x}", message.id))),
+            watch: Box::new(|_| {}),
+            launch: Box::new(|_| {}),
+            configure: Box::new(move |client| {
+                if client.is_none() {
+                    configured.borrow_mut().push("stop".into());
+                }
+            }),
+            reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
+        };
+        let memory = Memory {
+            known: KnownCharacters::default(),
+            view: View::default(),
+        };
+        let (wall, cx) = cx.add_window_view(|window, cx| {
+            let events = unbounded().1;
+            Wall::new(memory, backend, Frames::default(), events, None, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::Appeared(1));
+            wall.play(Some(1));
+            wall.input.hold_w();
+        });
+        log.borrow_mut().clear();
+        (wall, log, cx)
+    }
+
+    #[gpui::test]
+    fn losing_the_relay_stops_playing(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::Disconnected { retrying: true });
+            assert_eq!(wall.playing, None);
+            assert!(wall.clients.is_empty());
+            // The new relay finds the client again.
+            wall.handle(Event::Appeared(1));
+            assert!(wall.clients.contains(&1));
+        });
+        assert!(log.borrow().contains(&"reconnect".into()));
+    }
+
+    #[gpui::test]
+    fn switching_apps_lets_go_of_keys(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(*log.borrow(), [format!("{WM_KEYUP:#x}")]);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+    }
+
+    #[gpui::test]
+    fn quitting_lets_go_of_the_client(cx: &mut TestAppContext) {
+        let (_wall, log, cx) = walking(cx);
+        cx.cx.update(|cx| cx.shutdown());
+        assert_let_go(&log);
+    }
+
+    #[gpui::test]
+    fn closing_the_window_lets_go_of_the_client(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        drop(wall);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_let_go(&log);
+    }
+
+    /// The relay has to stop last, to pass on the rest.
+    fn assert_let_go(log: &Log) {
+        let messages = [WM_KEYUP, WM_KILLFOCUS, WM_ACTIVATE];
+        let mut expected: Vec<_> = messages.iter().map(|id| format!("{id:#x}")).collect();
+        expected.push("stop".into());
+        assert_eq!(*log.borrow(), expected);
+    }
+
+    #[test]
+    fn parses_fakes() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string()));
+        assert_eq!(parse(&[]).unwrap(), None);
+        let fake = |count, setup| Some(Fake { count, setup });
+        assert_eq!(parse(&["--fake"]).unwrap(), fake(6, false));
+        assert_eq!(parse(&["--fake", "12"]).unwrap(), fake(12, false));
+        assert_eq!(parse(&["--fake", "setup"]).unwrap(), fake(6, true));
+        assert!(parse(&["--fake", "many"]).is_err());
+        assert!(parse(&["--real"]).is_err());
+    }
+
+    #[test]
+    fn tiles_stay_inside_without_overlapping() {
+        let area = Rect {
+            x: 220.0,
+            y: 40.0,
+            w: 1060.0,
+            h: 820.0,
+        };
+        for count in 1..=16 {
+            let tiles = tile(area, count, 4.0 / 3.0);
+            assert_eq!(tiles.len(), count);
+            for (i, a) in tiles.iter().enumerate() {
+                assert!(a.x >= area.x && a.x + a.w <= area.x + area.w, "{count}");
+                assert!(a.y >= area.y && a.y + a.h <= area.y + area.h, "{count}");
+                for b in &tiles[i + 1..] {
+                    let apart = a.x + a.w <= b.x || a.y + a.h + LABEL <= b.y || b.x + b.w <= a.x;
+                    assert!(apart, "{count}");
+                }
+            }
+        }
+    }
+}

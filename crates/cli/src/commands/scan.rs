@@ -5,10 +5,7 @@ pub fn client_scan() -> anyhow::Result<()> {
 
     println!("Scanning for AC client installations...");
 
-    // Get the prefixes that will be scanned (for reporting)
-    let scanned_prefixes = scanner::WineScanner::get_scannable_prefixes();
-
-    let discovered = scanner::scan_all()?;
+    let discovery = scanner::discover();
 
     let mut added_count = 0;
     let mut skipped_configs: Vec<String> = vec![];
@@ -17,13 +14,9 @@ pub fn client_scan() -> anyhow::Result<()> {
     // Check if there are any existing clients before we start adding
     let had_no_clients = SettingsManager::get(|s| s.clients.is_empty());
 
-    for config in &discovered {
-        // Check if already exists
-        let already_exists = SettingsManager::get(|s| {
-            s.clients
-                .iter()
-                .any(|existing| existing.install_path() == config.install_path())
-        });
+    for found in &discovery.clients {
+        let config = &found.config;
+        let already_exists = SettingsManager::get(|s| s.find_client(config).is_some());
 
         if already_exists {
             skipped_configs.push(format!(
@@ -42,6 +35,9 @@ pub fn client_scan() -> anyhow::Result<()> {
             "Type: {}",
             if config.is_wine() { "Wine" } else { "Windows" }
         );
+        if let Some(warning) = found.warning() {
+            println!("Warning: {warning}");
+        }
 
         print!("Add this client? (y/n): ");
         io::stdout().flush()?;
@@ -77,14 +73,24 @@ pub fn client_scan() -> anyhow::Result<()> {
     println!();
     println!("=== Scan Report ===");
     println!();
-    println!("Scanned {} wine prefix(es):", scanned_prefixes.len());
-    for prefix in &scanned_prefixes {
-        println!("  - {}", prefix.display());
+    println!(
+        "Checked {} Wine prefix(es) or folder(s):",
+        discovery.searched.len()
+    );
+    for place in &discovery.searched {
+        println!("  - {}", place.display());
+    }
+    for prefix in &discovery.without_wine {
+        println!();
+        println!(
+            "Found a client in {}, but not the Wine that runs it",
+            prefix.display()
+        );
     }
     println!();
     println!(
         "Found {} client(s), added {}, skipped {}",
-        discovered.len(),
+        discovery.clients.len(),
         added_configs.len(),
         skipped_configs.len()
     );
@@ -105,9 +111,11 @@ pub fn client_scan() -> anyhow::Result<()> {
         }
     }
 
-    if discovered.is_empty() {
+    if discovery.clients.is_empty() {
         println!();
-        println!("No client installations found.");
+        if discovery.without_wine.is_empty() {
+            println!("No client installations found.");
+        }
         println!("You can add a client manually with: alembic config client add");
     }
 

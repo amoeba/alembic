@@ -31,6 +31,13 @@ enum Commands {
         command: ConfigCommands,
     },
 
+    #[cfg(not(target_os = "windows"))]
+    /// Start, list and stop game clients on this computer, each in its own Wine prefix
+    Client {
+        #[command(subcommand)]
+        command: RunningCommands,
+    },
+
     /// Execute launch with all parameters specified via command line
     Exec {
         /// Launch mode (windows or wine)
@@ -50,11 +57,11 @@ enum Commands {
         port: String,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         username: String,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: String,
 
         /// Launcher path (DLL for Windows, wine64 executable for Wine)
@@ -80,8 +87,46 @@ enum Commands {
         server: Option<String>,
 
         /// Account username to use (overrides selected account in settings)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         account: Option<String>,
+    },
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Subcommand)]
+enum RunningCommands {
+    /// Start clients in the background, each in a new copy of a Wine prefix
+    Start(commands::running::StartArgs),
+
+    /// List running clients, whoever started them
+    List {
+        /// Print JSON, for scripts
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stop clients, and delete their copies of the Wine prefix
+    Stop {
+        /// Names of the clients to stop
+        #[arg(required_unless_present = "mine", conflicts_with = "mine")]
+        names: Vec<String>,
+
+        /// Stop all of your own clients
+        #[arg(long)]
+        mine: bool,
+
+        /// Stop clients that belong to somebody else
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Print a free port to start a server on, and keep it for you for 10 minutes
+    Port,
+
+    /// Take turns with the mouse, keyboard and screen
+    Screen {
+        #[command(subcommand)]
+        command: commands::running::ScreenCommands,
     },
 }
 
@@ -115,11 +160,11 @@ enum AccountCommands {
         server: usize,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         username: String,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: String,
     },
 
@@ -155,11 +200,11 @@ enum AccountCommands {
         server: Option<usize>,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         username: Option<String>,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: Option<String>,
     },
 }
@@ -496,6 +541,16 @@ fn main() -> anyhow::Result<()> {
                 } => commands::server::server_edit(index, name, hostname, port),
             },
         },
+        #[cfg(not(target_os = "windows"))]
+        Commands::Client { command } => match command {
+            RunningCommands::Start(args) => commands::running::start(args),
+            RunningCommands::List { json } => commands::running::list(json),
+            RunningCommands::Stop { names, mine, force } => {
+                commands::running::stop(names, mine, force)
+            }
+            RunningCommands::Port => commands::running::port(),
+            RunningCommands::Screen { command } => commands::running::screen(command),
+        },
         Commands::Exec {
             mode,
             client_path,
@@ -519,5 +574,17 @@ fn main() -> anyhow::Result<()> {
         ),
         Commands::Launch { server, account } => commands::launch::preset_launch(server, account),
         Commands::Inject => commands::inject::inject(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_details_can_start_with_a_dash() {
+        let add = "alembic config account add --server 0 --username -me --password -secret";
+        assert!(Cli::try_parse_from(add.split(' ')).is_ok());
+        assert!(Cli::try_parse_from(["alembic", "launch", "--account", "-me"]).is_ok());
     }
 }

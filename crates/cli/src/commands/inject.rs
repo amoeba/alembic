@@ -15,7 +15,9 @@ pub fn inject() -> anyhow::Result<()> {
     let client_config = match client_config {
         Some(config) => config,
         None => {
-            bail!("No client selected. Use 'alembic client select <index>' to select a client.");
+            bail!(
+                "No client selected. Use 'alembic config client select <index>' to select a client."
+            );
         }
     };
 
@@ -37,7 +39,7 @@ pub fn inject() -> anyhow::Result<()> {
         Some(config) => config.dll_path.display().to_string(),
         None => {
             bail!(
-                "No DLL selected. Use 'alembic client dll --client <index> select <dll_index>' to select a DLL for injection."
+                "No DLL selected. Use 'alembic config client dll --client <index> select <dll_index>' to select a DLL for injection."
             );
         }
     };

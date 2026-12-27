@@ -1,0 +1,90 @@
+# Alembic (gpui prototype)
+
+A prototype launcher, built with [gpui](https://gpui.rs), that shows every running client live. Click a client to play it inside the launcher. macOS only.
+
+The first time you run it, a wizard sets it up. It shares its settings with Alembic's desktop app and command line, so if you've used those, you're already set up.
+
+## Running
+
+Build cork and Alembic's DLL first, then run from this directory, which has its own workspace and lockfile:
+
+```sh
+cargo build --target i686-pc-windows-gnu -p cork -p dll # from the repository root
+cd crates/wall
+cargo run --release
+```
+
+Set `WALL_LOG=1` to log events, frame rate and delay.
+
+### Setting up
+
+The wizard goes through the game client, permission to record the screen, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…**, or change the same things in **Settings**.
+
+It looks for `acclient.exe` in:
+
+- `~/.wine`, `$WINEPREFIX`, and folders in `~`, `~/Games`, `~/Wine`, `~/wineprefixes` and `~/.local/share/wineprefixes`
+- CrossOver, Whisky, PlayOnMac and Heroic's prefixes
+- apps made with Sikarugir, Kegworks or Wineskin
+- any other prefix that Spotlight knows about
+
+In each prefix it picks the final (2016) client over older copies, and it uses the Wine that the prefix belongs to. If it still misses yours, choose the prefix, its app, or `acclient.exe` yourself. This is in `libalembic/src/scanner`, and the desktop app and `alembic` command use it too.
+
+### The client list
+
+The sidebar lists every account on every server, plus any client that was started elsewhere. Click a running client to play it, or click stopped accounts to pick them and then launch them all, even across servers.
+
+- **All, Running, Stopped** filter the list.
+- **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health, and shows or hides characters. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
+- Click a group's heading to fold it.
+
+This only changes the sidebar: the wall always shows every running client, and the number beside a client is its tile's. Your choices are saved in `wall.json`, next to Alembic's `state.json`.
+
+### Characters
+
+Once a client you launched reaches the login screen, the launcher remembers the characters on that account and lists them under it. Click one to have it logged in whenever you launch the account, and click it again to go back to choosing by hand.
+
+They're saved in `characters.json`, next to Alembic's `state.json`. It's safe to delete.
+
+### Fake clients
+
+To work on the launcher itself, run it with pretend clients. This needs no Wine, server, settings or screen recording permission:
+
+```sh
+cargo run -- --fake    # 6 clients
+cargo run -- --fake 12
+cargo run -- --fake setup # as if for the first time
+```
+
+Each one draws the input it gets: a crosshair where it thinks the mouse is, the keys being held, recent messages, and a chat box (press Return). Walk with WASD or the arrow keys, turn by dragging with the right button, and zoom with the wheel. As with the game, they slow down when idle, change size after you click Enter, and take a moment to launch from the sidebar. "Broken account" always fails to launch.
+
+Their characters, and how you set up the client list, are remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
+
+### Keys
+
+| Keys            | Action                                      |
+| --------------- | ------------------------------------------- |
+| `⌘1`–`⌘9`       | Play a client                               |
+| `⌘E`            | Back to the wall, or play the first client  |
+| `⌘[` and `⌘]`   | Previous and next client                    |
+| `⌘W`            | Close the client being played               |
+| `⌘L`            | Launch the accounts you've picked           |
+| `⌘,`            | Settings                                    |
+
+These and the usual macOS shortcuts are in the menu bar. The game gets every key without `⌘` while you play.
+
+**Alembic → Check for Updates…** compares this version with the releases on GitHub, betas included. It only checks when you ask.
+
+### Vitals, coordinates and chat
+
+Each tile shows the character's health, stamina and mana, its coordinates while it's outdoors, and its latest line of chat. These come from Alembic's DLL, so only clients started from the launcher have them, and only if `alembic.dll` was built.
+
+## How it works
+
+- **Launching:** `cork launch --multi` opens the DAT files read-only and skips the client's check for another running client. The check is only patched in the final (2016) `acclient.exe`.
+- **Video:** ScreenCaptureKit captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU.
+- **Input:** `cork relay` runs in the same Wine prefix and sends clients window messages, which is where the client gets all of its mouse and keyboard input. Clients don't need to be focused, and nothing is injected for this.
+- **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only. To log in, the launcher clicks the character, waits for the client to say it's selected, then clicks Enter. This works on idle clients.
+- **Data from the game:** `cork launch --alembic-dll` injects Alembic's DLL, alongside any DLL chosen in Alembic. The DLL connects to a local port that the launcher passes in `ALEMBIC_LINK`, and sends the reports in `libalembic/src/link.rs`. For the final (2016) `acclient.exe` only.
+- **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is.
+
+Client windows have to stay open behind the launcher. Minimizing one stops its picture.

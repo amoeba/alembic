@@ -8,7 +8,7 @@ use crate::validation::ValidationResult;
 
 /// A command specification for launching processes, modeled after std::process::Command.
 /// Contains the program to run, ordered arguments, and environment variables.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LaunchCommand {
     /// The program/executable to run (e.g., "flatpak", "/usr/bin/wine")
     pub program: PathBuf,

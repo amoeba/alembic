@@ -94,12 +94,13 @@ Your clients, servers, and accounts are stored in `config.json`. Account passwor
 
 ## Source Code
 
-The project is managed as a single Cargo Workspace with four subcrates:
+The project is managed as a single Cargo Workspace with these subcrates:
 
 - **cli:** CLI for launching game clients and injecting
 - **cork:** Shim program to launch and inject game clients under Wine
 - **desktop:** Cross-platform egui desktop application for launching game clients and injecting
 - **dll:**: Source for for the injected DLL. Windows-only.
+- **wall:** Prototype gpui launcher for macOS that shows every running client live. It has a workspace of its own. See [its README](./crates/wall/README.md).
 - **libalembic:** Common and/shared functionality. Lots of code in here.
 
 ## Future Plans

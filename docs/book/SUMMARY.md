@@ -7,4 +7,5 @@
   - [DLL](architecture/dll.md)
   - [libalembic](architecture/libalembic.md)
 - [Building](building.md)
+- [Running Several Clients](running-clients.md)
 - [Contributing](contributing.md)
