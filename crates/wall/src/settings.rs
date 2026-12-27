@@ -46,7 +46,7 @@ pub fn open(cx: &mut App) {
             })
         },
     )
-    .detach();
+    .ok();
 }
 
 impl Render for SettingsWindow {

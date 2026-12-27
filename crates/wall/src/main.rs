@@ -1,9 +1,6 @@
 //! Prototype launcher that shows every running client live, like a wall of security
 //! cameras. Click one to play it in place.
 
-#[cfg(not(target_os = "macos"))]
-compile_error!("wall is macOS-only for now: it captures windows with ScreenCaptureKit");
-
 mod backend;
 mod capture;
 mod config;
@@ -12,8 +9,10 @@ mod http;
 mod input;
 mod link;
 mod login;
+#[cfg(target_os = "macos")]
 mod menu;
 mod message;
+mod platform;
 mod settings;
 mod setup;
 mod sidebar;
@@ -29,20 +28,13 @@ use anyhow::{Context as _, Result};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, KeyBinding, ObjectFit, Render, SharedString, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size, surface,
+    App, Bounds, Context, Entity, FocusHandle, KeyBinding, Render, SharedString, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size,
 };
 use libalembic::characters::{AccountKey, ClientState, KnownCharacters, Screen};
 use libalembic::link::{Report, Status, Vital};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
-use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSView, NSWindow, NSWindowStyleMask};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use backend::{Backend, Configure, Launch, Reconnect, Watch};
 use capture::Frames;
@@ -225,7 +217,9 @@ struct Wall {
     launch: Launch,
     configure: Configure,
     reconnect: Reconnect,
-    _monitor: Option<Retained<AnyObject>>,
+    /// Keeps the macOS raw-input event monitor alive while the window is open.
+    #[cfg(target_os = "macos")]
+    _monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 
     /// Running clients by PID, in the order the wall shows them.
     clients: BTreeSet<u32>,
@@ -258,11 +252,14 @@ impl Wall {
         backend: Backend,
         frames: Frames,
         mut events: UnboundedReceiver<Event>,
-        view: Option<Retained<NSView>>,
+        view: Option<platform::NativeView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = Input::new(backend.send);
+        // On Linux there's no native view to watch for raw input yet.
+        #[cfg(not(target_os = "macos"))]
+        let _ = view;
 
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -338,6 +335,7 @@ impl Wall {
             view: memory.view,
             view_open: false,
             frames,
+            #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
             input,
             watch: backend.watch,
@@ -617,12 +615,6 @@ impl Wall {
     }
 
     fn picture(&self, pid: u32, at: Rect) -> gpui::Div {
-        let frame = self
-            .frames
-            .lock()
-            .unwrap()
-            .get(&pid)
-            .and_then(|captured| captured.frame.clone());
         div()
             .absolute()
             .left(px(at.x))
@@ -630,11 +622,7 @@ impl Wall {
             .w(px(at.w))
             .h(px(at.h))
             .bg(rgb(0x000000))
-            .children(frame.map(|frame| {
-                surface(frame.buffer)
-                    .object_fit(ObjectFit::Fill)
-                    .size_full()
-            }))
+            .children(crate::capture::tile_child(&self.frames, pid))
     }
 
     /// The latest line of chat, over the bottom of a tile.
@@ -794,13 +782,7 @@ impl Render for Wall {
                     height: at.h.into(),
                     client,
                 });
-                let time = self
-                    .frames
-                    .lock()
-                    .unwrap()
-                    .get(&pid)
-                    .and_then(|captured| Some(captured.frame.as_ref()?.time));
-                if let Some(time) = time {
+                if let Some(time) = crate::capture::frame_time(&self.frames, pid) {
                     self.stats.record(time);
                 }
                 if self.stats.tick(Instant::now())
@@ -939,29 +921,6 @@ impl Render for Wall {
     }
 }
 
-fn native_view(window: &Window) -> Option<Retained<NSView>> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    match handle.as_raw() {
-        // The pointer is to the view of this window, which is open.
-        RawWindowHandle::AppKit(handle) => unsafe {
-            Retained::retain(handle.ns_view.as_ptr().cast())
-        },
-        _ => None,
-    }
-}
-
-/// How much taller a window is than its content, to leave the title bar out.
-fn title_bar_height() -> f64 {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return 28.0;
-    };
-    let content = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
-    NSWindow::frameRectForContentRect_styleMask(content, NSWindowStyleMask::Titled, mtm)
-        .size
-        .height
-        - 100.0
-}
-
 /// What the wall remembers, other than Alembic's settings.
 struct Memory {
     known: KnownCharacters,
@@ -973,15 +932,8 @@ fn sources() -> Sources {
         discover: scanner::discover,
         locate: scanner::locate,
         community: || community::parse(&http::get(community::URL)?),
-        can_record: || CGPreflightScreenCaptureAccess(),
-        ask_to_record: || {
-            // This only asks the first time. After that, it's up to System Settings.
-            if !CGRequestScreenCaptureAccess() {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                    .status();
-            }
-        },
+        can_record: platform::can_record,
+        ask_to_record: platform::ask_to_record,
     }
 }
 
@@ -1032,14 +984,14 @@ fn main() -> Result<()> {
                 known: KnownCharacters::load()?,
                 view: View::load(&get_state_dir()?.join("wall.json")),
             };
-            let backend = Backend::real(title_bar_height(), frames.clone(), sender)?;
+            let backend = Backend::real(platform::title_bar_height(), frames.clone(), sender)?;
             (Config::load(sources())?, memory, backend)
         }
     };
 
     gpui_platform::application().run(move |cx: &mut App| {
         config.share(cx);
-        menu::init(cx);
+        platform::init_menu(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-e", ShowWall, None),
             KeyBinding::new("cmd-]", NextClient, None),
@@ -1055,7 +1007,7 @@ fn main() -> Result<()> {
             .enumerate()
             .map(|(i, key)| KeyBinding::new(key, PlayClient(i), None)),
         );
-        menu::show(cx);
+        platform::show_menu(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(860.0)), cx);
         cx.open_window(
@@ -1069,11 +1021,11 @@ fn main() -> Result<()> {
             },
             |window, cx| {
                 window.set_window_title("Alembic");
-                let view = native_view(window);
+                let view = platform::native_view(window);
                 cx.new(|cx| Wall::new(memory, backend, frames, events, view, window, cx))
             },
         )
-        .detach();
+        .expect("couldn't open the main window");
         // Other windows can close without quitting.
         cx.on_window_closed(|cx, _| {
             let mut windows = cx.windows().into_iter();

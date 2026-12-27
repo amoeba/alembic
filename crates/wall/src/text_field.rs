@@ -5,11 +5,14 @@
 
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, KeyDownEvent, Render, SharedString, Window,
-    div, prelude::*, px, rgb,
+    actions, div, prelude::*, px, rgb,
 };
 
-use crate::menu::{Copy, Cut, Paste, SelectAll};
 use crate::ui::{ACCENT, BORDER, CHOSEN, MUTED};
+
+// The text-editing actions, shared with the macOS menu bar (which binds them to
+// its Edit menu). Defined here because text fields need them on every platform.
+actions!(alembic, [Copy, Cut, Paste, SelectAll]);
 
 /// Return was pressed.
 pub struct Submitted;
@@ -216,7 +219,9 @@ impl Render for TextField {
     }
 }
 
-#[cfg(test)]
+// These edits are driven by the macOS menu bar's key bindings (menu::init), which
+// don't exist on Linux yet.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use gpui::TestAppContext;
 
