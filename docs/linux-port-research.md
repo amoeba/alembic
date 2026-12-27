@@ -130,5 +130,21 @@ Also needed, lower-risk: a `cfg(target_os = "linux")` dep set in `crates/wall/Ca
 
 ---
 
+## 5b. Spike results
+
+**Spike #1 — external GPU frame into gpui on Linux: DONE, PASSED (2026-12-26).** `crates/wall-linux-spike` renders an animated gradient on its own wgpu/Vulkan device and composites it into an xgpui window via `xgpui-gpu-interop`'s `EngineSurface`. Verified on this machine (AMD RX 6600, RADV/Mesa 26.1.6, Wayland/GNOME): `SurfaceStats.composited` climbs in lockstep with `presents`, `would_block=0`, no `Unsupported`. The zero-copy external-memory path (opaque-fd + timeline semaphore) works end to end. **The make-or-break risk is retired** — the Linux port is viable on xgpui + interop.
+
+Notable facts learned:
+- Stack that works: `xgpui` 9.0.1 (lib name `gpui`), `xgpui-platform` 8.0.0 (`gpui_platform::application()`; needs `x11`+`wayland` features or it runs headless), `xgpui-gpu-interop` 0.9.0 (`wgpu` feature). Linux compositor is `xgpui-wgpu`, so interop's external-memory hooks apply.
+- Build in the Sesh sandbox needs two workarounds (both in the crate): redirect `CARGO_HOME` to a writable dir (the real `~/.cargo` is mounted read-only), and local dev symlinks for `libxkbcommon`/`libxkbcommon-x11` (runtime `.so.0` present, `-dev` packages absent, no root to `apt install`). Build+run: `cd crates/wall-linux-spike && CARGO_HOME=$PWD/.cargohome cargo build` then run with `WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000`.
+- Single-GPU constraint was not a problem here despite two AMD GPUs; the HighPerformance adapter (discrete RX 6600) matched the compositor.
+
+**Spike #2 — XComposite capture of X11/Xwayland windows: DONE, PASSED (2026-12-26).** `crates/wall-xcomposite-spike` (x11rb, pure Rust) redirects a window with `CompositeRedirectWindow(Automatic)`, names its backing pixmap, reads it back (CPU `GetImage`) and reports non-black coverage + PNG. Verified on this machine (GNOME/Wayland, RX 6600, `DISPLAY=:0` with the mutter Xwayland xauth) against three targets:
+- **glxgears** (GL) — captured correctly.
+- **Wine notepad** (GDI) — 100% non-black.
+- **real `acclient.exe`** (DirectX) — the login/connect screen captured non-black (18.6%). **The flagged Wine/DirectX black-window risk does NOT bite for AC** (D3D via wined3d→GL under Wine-GE). Launch needs `-h -p -a -v` args (see `libalembic/src/command_line.rs`); a writable win32 prefix was built in `/tmp` by copying the prefix minus the 1.4G game data and symlinking it back.
+
+Both big risks are now retired. **Remaining engineering (known-feasible, not yet done):** the zero-copy GPU path — DRI3 `BufferFromPixmap` → dma-buf fd → Vulkan external-memory import → feed an `xgpui-gpu-interop` slot — instead of the CPU `GetImage` readback this spike uses. Then: occlusion behavior under Xwayland (the ~1 Hz throttle — may force the gamescope fallback), multi-window, and the actual `wall` `Backend` port.
+
 ## 6. Sources
 Full source URLs are in the research threads behind this record (XComposite protocol & OBS `xcomposite-input.c`; Xwayland throttling bugs on KWin/Mutter; xdg-desktop-portal ScreenCast docs & `ext-image-copy-capture`; gamescope capture/streaming & headless bug #1984; gpui `surface.rs` macOS gate, blade-graphics README, `xgpui-gpu-interop` docs; `gpui-video-player`). Re-request the threads for the link list when writing up any spike.
