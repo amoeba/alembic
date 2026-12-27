@@ -5,7 +5,12 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("cork can only be built for Windows targets");
 
-use anyhow::Result;
+#[cfg(target_os = "windows")]
+mod memory;
+#[cfg(target_os = "windows")]
+mod relay;
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::Path;
 
@@ -38,11 +43,11 @@ enum Commands {
         port: String,
 
         /// Account username
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         account: String,
 
         /// Account password
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         password: String,
 
         /// Path to DLL to inject (e.g., C:\\Program Files (x86)\\Decal 3.0\\Inject.dll)
@@ -52,7 +57,27 @@ enum Commands {
         /// Optional function name to execute in the DLL after injection (e.g., "DecalStartup")
         #[arg(long)]
         function: Option<String>,
+
+        /// Open the DAT files read-only, so several clients can share one install
+        #[arg(long)]
+        rodat: bool,
+
+        /// Allow this client to start while others are running. Implies --rodat.
+        #[arg(long)]
+        multi: bool,
+
+        /// Also inject Alembic's own DLL, alembic.dll, from the folder cork is in
+        #[arg(long)]
+        alembic_dll: bool,
+
+        /// Don't bring the client to the front when it opens
+        #[arg(long)]
+        background: bool,
     },
+
+    /// Pass input to running clients, whether or not they're focused. See relay.rs.
+    #[cfg(target_os = "windows")]
+    Relay,
 }
 
 #[cfg(target_os = "windows")]
@@ -64,8 +89,12 @@ fn launch_client_with_injection(
     password: &str,
     dll_path: Option<&str>,
     dll_function: Option<&str>,
+    rodat: bool,
+    multi: bool,
+    alembic_dll: bool,
+    background: bool,
 ) -> Result<()> {
-    if dll_path.is_some() {
+    if dll_path.is_some() || alembic_dll {
         println!("Cork: Launching AC client with DLL injection");
     } else {
         println!("Cork: Launching AC client (no DLL injection)");
@@ -113,23 +142,46 @@ fn launch_client_with_injection(
         }
     }
 
+    let alembic_dll = if alembic_dll {
+        let path = std::env::current_exe()?.with_file_name("alembic.dll");
+        anyhow::ensure!(path.exists(), "DLL not found at path: {}", path.display());
+        println!("  Alembic's DLL: {}", path.display());
+        Some(path)
+    } else {
+        None
+    };
+
     // Build the command line arguments
-    let arguments = format!("-h {} -p {} -a {} -v {}", hostname, port, account, password);
+    let mut arguments =
+        libalembic::command_line::login_arguments(hostname, port, account, password)?;
+    if rodat || multi {
+        // A bare flag: the client only opens the files read-only if it has no value,
+        // so "-rodat on" would turn it off.
+        arguments.push_str(" -rodat");
+    }
 
     println!("\nStarting process...");
 
-    if let Some(dll) = dll_path {
-        libalembic::injector::launch_suspended_inject_and_resume(
-            client_path,
-            &arguments,
-            dll,
-            dll_function,
-        )?;
-        println!("Client launched and DLL injected successfully!");
-    } else {
-        libalembic::injector::launch_without_injection(client_path, &arguments)?;
-        println!("Client launched successfully!");
-    }
+    let pid = libalembic::injector::launch_suspended(client_path, &arguments, |process| {
+        if multi {
+            libalembic::injector::allow_multiple_clients(process)?;
+        }
+        // Coming to the front is a nuisance, but no reason not to start.
+        if background && let Err(error) = libalembic::injector::open_in_background(process) {
+            println!("Warning: {error:#}");
+        }
+        if let Some(dll) = &alembic_dll {
+            let dll = dll.to_str().context("Path to alembic.dll isn't Unicode")?;
+            libalembic::injector::inject_into_process(process, dll, None)?;
+        }
+        if let Some(dll) = dll_path {
+            libalembic::injector::inject_into_process(process, dll, dll_function)?;
+        }
+        Ok(())
+    })?;
+    println!("Client launched successfully!");
+    // Read by the wall launcher, to match clients with accounts.
+    println!("PID {pid}");
 
     Ok(())
 }
@@ -143,6 +195,10 @@ fn launch_client_with_injection(
     _password: &str,
     _dll_path: Option<&str>,
     _dll_function: Option<&str>,
+    _rodat: bool,
+    _multi: bool,
+    _alembic_dll: bool,
+    _background: bool,
 ) -> Result<()> {
     anyhow::bail!("Cork client launching is only supported on Windows");
 }
@@ -159,6 +215,10 @@ fn main() -> Result<()> {
             password,
             dll,
             function,
+            rodat,
+            multi,
+            alembic_dll,
+            background,
         } => launch_client_with_injection(
             &client,
             &hostname,
@@ -167,6 +227,12 @@ fn main() -> Result<()> {
             &password,
             dll.as_deref(),
             function.as_deref(),
+            rodat,
+            multi,
+            alembic_dll,
+            background,
         ),
+        #[cfg(target_os = "windows")]
+        Commands::Relay => relay::run(),
     }
 }

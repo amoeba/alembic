@@ -1,10 +1,10 @@
 use std::ffi::c_void;
 
-use libalembic::{acclient::PStringBase, msg::client_server::ClientServerMessage};
+use libalembic::{acclient::PStringBase, link::Report, msg::client_server::ClientServerMessage};
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 
-use crate::ensure_channel;
+use crate::{ensure_channel, link};
 
 // char_ptr
 type fn_AddTextToScroll_Impl_char_ptr =
@@ -97,6 +97,18 @@ extern "thiscall" fn Hook_AddTextToScroll_Impl_ushort_ptr_ptr(
     b: u8,
     c: u32,
 ) -> i32 {
+    if link::attached() {
+        let line =
+            unsafe { PStringBase::<*const u16>::new(text).and_then(|text| text.to_string()) };
+        if let Ok(line) = line {
+            link::report(Report::Chat {
+                kind: a,
+                text: line.trim().to_string(),
+            });
+        }
+        return Hook_AddTextToScroll_ushort_ptr_ptr.call(This, text, a, b, c);
+    }
+
     unsafe {
         match PStringBase::<*const u16>::new(text)
             .and_then(|p| p.to_string())

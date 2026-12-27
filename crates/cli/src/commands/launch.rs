@@ -97,7 +97,7 @@ pub fn preset_launch(
     // Get selected client config
     let client_config =
         SettingsManager::get(|s| s.get_selected_client().cloned()).ok_or_else(|| {
-            anyhow::anyhow!("No client selected. Use 'alembic client select <index>'")
+            anyhow::anyhow!("No client selected. Use 'alembic config client select <index>'")
         })?;
 
     // Get server (by name override or selected index)
@@ -106,7 +106,7 @@ pub fn preset_launch(
             .with_context(|| format!("Server '{}' not found in settings", name))?
     } else {
         SettingsManager::get(|s| s.get_selected_server().cloned()).ok_or_else(|| {
-            anyhow::anyhow!("No server selected. Use 'alembic server select <index>'")
+            anyhow::anyhow!("No server selected. Use 'alembic config server select <index>'")
         })?
     };
 
@@ -121,7 +121,7 @@ pub fn preset_launch(
         .with_context(|| format!("Account '{}' not found in settings", username))?
     } else {
         SettingsManager::get(|s| s.get_selected_account().cloned()).ok_or_else(|| {
-            anyhow::anyhow!("No account selected. Use 'alembic account select <index>'")
+            anyhow::anyhow!("No account selected. Use 'alembic config account select <index>'")
         })?
     };
 

@@ -7,7 +7,7 @@ pub fn client_list() -> anyhow::Result<()> {
 
     if clients.is_empty() {
         println!("No clients configured.");
-        println!("Run 'alembic client scan' to discover clients.");
+        println!("Run 'alembic config client scan' to discover clients.");
         return Ok(());
     }
 
@@ -25,7 +25,7 @@ pub fn client_show(index: usize) -> anyhow::Result<()> {
     let client_config =
         SettingsManager::get(|s| s.clients.get(index).cloned()).ok_or_else(|| {
             anyhow::anyhow!(
-                "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+                "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
                 index
             )
         })?;
@@ -73,7 +73,7 @@ pub fn client_edit(
     let client_exists = SettingsManager::get(|s| s.clients.get(index).is_some());
     if !client_exists {
         bail!(
-            "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+            "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
             index
         );
     }
@@ -210,7 +210,7 @@ pub fn client_select(index: usize) -> anyhow::Result<()> {
 
     if index >= clients.len() {
         bail!(
-            "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+            "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
             index
         );
     }
@@ -252,7 +252,7 @@ pub fn client_remove(index: usize) -> anyhow::Result<()> {
     })
     .ok_or_else(|| {
         anyhow::anyhow!(
-            "Invalid client index: {}. Use 'alembic client list' to see available clients.",
+            "Invalid client index: {}. Use 'alembic config client list' to see available clients.",
             index
         )
     })?;

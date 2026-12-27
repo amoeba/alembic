@@ -2,7 +2,7 @@ use eframe::egui::{self, Align, Layout, Response, Ui, Widget};
 
 use crate::application::AppPage;
 
-use super::settings_clients_tab::SettingsClientsTab;
+use super::{find_clients::FindClients, settings_clients_tab::SettingsClientsTab};
 
 pub struct Settings {
     clients_tab: SettingsClientsTab,
@@ -19,6 +19,7 @@ impl Settings {
         Self {
             clients_tab: SettingsClientsTab {
                 selected_index: None,
+                find_clients: FindClients::default(),
             },
         }
     }

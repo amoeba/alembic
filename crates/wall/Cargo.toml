@@ -1,0 +1,41 @@
+# Separate from the main workspace: see `exclude` in the root Cargo.toml.
+[workspace]
+
+[package]
+name = "wall"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Prototype gpui launcher with a live wall of game clients (macOS only)"
+license = "MIT"
+
+# macOS shows this name, as the app has no bundle.
+[[bin]]
+name = "Alembic"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+libalembic = { path = "../libalembic" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+futures = "0.3"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+raw-window-handle = "0.6"
+serde_json = "1.0"
+ureq = "3.6"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }

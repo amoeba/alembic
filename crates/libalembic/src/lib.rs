@@ -1,9 +1,13 @@
 pub mod acclient;
 pub mod async_runtime;
+pub mod characters;
 pub mod client_config;
+pub mod command_line;
+pub mod community;
 pub mod inject_config;
 pub mod injector;
 pub mod launcher;
+pub mod link;
 pub mod msg;
 pub mod rpc;
 pub mod scanner;

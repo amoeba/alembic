@@ -8,16 +8,19 @@ use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0};
-use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessA, CreateRemoteThread, GetExitCodeThread, INFINITE,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOA, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, INFINITE,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
-use windows::core::{PCSTR, PSTR};
+use windows::core::{HSTRING, PCSTR, PCWSTR, PWSTR};
+
+use crate::command_line::{quote, to_windows_1252};
 
 /// MemoryGuard automatically calls VirtualFreeEx on Drop
 struct MemoryGuard {
@@ -67,112 +70,231 @@ impl Drop for LibraryGuard {
 /// * `dll_function` - Optional name of a function to execute in the DLL after injection
 ///
 /// # Returns
-/// * `Ok(())` if successful
+/// * `Ok(pid)` with the new process's ID if successful
 /// * `Err` with details if any step fails
 pub fn launch_suspended_inject_and_resume(
     executable_path: &str,
     executable_args: &str,
     dll_path: &str,
     dll_function: Option<&str>,
-) -> Result<()> {
+) -> Result<u32> {
+    launch_suspended(executable_path, executable_args, |process| {
+        inject_into_process(process, dll_path, dll_function)
+    })
+}
+
+/// Launch a process without DLL injection
+pub fn launch_without_injection(executable_path: &str, executable_args: &str) -> Result<u32> {
+    launch_suspended(executable_path, executable_args, |_| Ok(()))
+}
+
+/// The client asks Windows for its command line in the system's own encoding, whichever
+/// that is, and takes it for Windows-1252. So this finds the text that Windows turns into
+/// the right bytes. Where the system uses Windows-1252 too, that's the same text.
+fn client_arguments(arguments: &str) -> Result<Vec<u16>> {
+    let bytes = to_windows_1252(arguments).context("The client can't read its arguments")?;
+    if bytes.is_empty() {
+        return Ok(vec![]);
+    }
+    // It never takes more characters than bytes.
+    let mut text = vec![0; bytes.len()];
+    let length =
+        unsafe { MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, &bytes, Some(&mut text)) };
+    anyhow::ensure!(
+        length > 0,
+        "Windows can't pass these login details to the game in this system's language"
+    );
+    text.truncate(length as usize);
+    Ok(text)
+}
+
+/// Launch a process in suspended state, run `before_resume` on it, and resume it.
+/// If `before_resume` fails, the process is ended without having run. Returns the
+/// process ID.
+pub fn launch_suspended(
+    executable_path: &str,
+    executable_args: &str,
+    before_resume: impl FnOnce(HANDLE) -> Result<()>,
+) -> Result<u32> {
     // Combine filename and executable_args into command line
-    let command_line = format!("{} {}", executable_path, executable_args);
-    let command_line_cstring =
-        CString::new(command_line).context("Failed to create command line CString")?;
+    let mut command_line: Vec<u16> = format!("{} ", quote(executable_path))
+        .encode_utf16()
+        .collect();
+    command_line.extend(client_arguments(executable_args)?);
+    command_line.push(0);
 
     // Get working directory from the executable path
     let working_dir = Path::new(executable_path)
         .parent()
         .and_then(|p| p.to_str())
         .context("Failed to get working directory from file path")?;
-    let working_dir_cstring =
-        CString::new(working_dir).context("Failed to create working directory CString")?;
+    let working_dir = HSTRING::from(working_dir);
 
-    let mut startup_info: STARTUPINFOA = unsafe { std::mem::zeroed() };
-    startup_info.cb = std::mem::size_of::<STARTUPINFOA>() as u32;
+    let mut startup_info: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup_info.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
 
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
     // Create the process in suspended state
-    // CreateProcessA requires a mutable command line buffer, so we need to use PSTR
     let success = unsafe {
-        CreateProcessA(
-            PCSTR::null(),
-            Some(PSTR(command_line_cstring.as_ptr() as *mut u8)),
+        CreateProcessW(
+            PCWSTR::null(),
+            Some(PWSTR(command_line.as_mut_ptr())),
             None,
             None,
             false,
             CREATE_SUSPENDED,
             None,
-            PCSTR(working_dir_cstring.as_ptr() as *const u8),
+            &working_dir,
             &startup_info,
             &mut process_info,
         )
     };
 
     if success.is_err() {
-        return Err(anyhow::anyhow!("CreateProcessA failed"));
+        return Err(anyhow::anyhow!("CreateProcessW failed"));
     }
 
-    // Inject the DLL (and optionally execute function)
-    let result = inject_into_process(process_info.hProcess, dll_path, dll_function);
+    let result = before_resume(process_info.hProcess);
 
-    // Always resume the thread and close handles
     unsafe {
-        ResumeThread(process_info.hThread);
+        if result.is_ok() {
+            ResumeThread(process_info.hThread);
+        } else {
+            TerminateProcess(process_info.hProcess, 1).ok();
+        }
         CloseHandle(process_info.hThread).ok();
         CloseHandle(process_info.hProcess).ok();
     }
 
-    result
+    result.map(|()| process_info.dwProcessId)
 }
 
-/// Launch a process without DLL injection (just create and resume)
-pub fn launch_without_injection(executable_path: &str, executable_args: &str) -> Result<()> {
-    // Combine filename and executable_args into command line
-    let command_line = format!("{} {}", executable_path, executable_args);
-    let command_line_cstring =
-        CString::new(command_line).context("Failed to create command line CString")?;
+/// Where `Client::IsAlreadyRunning` compares the last error with
+/// ERROR_ALREADY_EXISTS, in the final (2016) acclient.exe.
+const INSTANCE_CHECK_ADDRESS: usize = 0x004122c0;
+/// `cmp eax, 0xb7` and `jne`, which skips the "already running" error.
+const INSTANCE_CHECK: [u8; 7] = [0x3d, 0xb7, 0x00, 0x00, 0x00, 0x75, 0x3a];
 
-    // Get working directory from the executable path
-    let working_dir = Path::new(executable_path)
-        .parent()
-        .and_then(|p| p.to_str())
-        .context("Failed to get working directory from file path")?;
-    let working_dir_cstring =
-        CString::new(working_dir).context("Failed to create working directory CString")?;
-
-    let mut startup_info: STARTUPINFOA = unsafe { std::mem::zeroed() };
-    startup_info.cb = std::mem::size_of::<STARTUPINFOA>() as u32;
-
-    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-
-    // Create the process normally (not suspended)
-    let success = unsafe {
-        CreateProcessA(
-            PCSTR::null(),
-            Some(PSTR(command_line_cstring.as_ptr() as *mut u8)),
+/// Whether a process is the client build that our addresses are for. True whether or
+/// not `allow_multiple_clients` has patched it.
+pub fn is_known_client(process_handle: HANDLE) -> bool {
+    // The comparison before the instruction that gets patched.
+    let mut found = [0u8; 5];
+    let read = unsafe {
+        ReadProcessMemory(
+            process_handle,
+            INSTANCE_CHECK_ADDRESS as *const _,
+            found.as_mut_ptr() as *mut _,
+            found.len(),
             None,
-            None,
-            false,
-            Default::default(), // No special flags - just launch normally
-            None,
-            PCSTR(working_dir_cstring.as_ptr() as *const u8),
-            &startup_info,
-            &mut process_info,
         )
     };
+    read.is_ok() && found == INSTANCE_CHECK[..5]
+}
 
-    if success.is_err() {
-        return Err(anyhow::anyhow!("CreateProcessA failed"));
-    }
-
-    // Close handles (no need to resume since we didn't suspend)
+/// Let a suspended client start while others are running, by always skipping its
+/// "There is a client already running" error. Fails without changing anything if
+/// the client isn't the build we know.
+pub fn allow_multiple_clients(process_handle: HANDLE) -> Result<()> {
+    let mut found = [0u8; INSTANCE_CHECK.len()];
     unsafe {
-        CloseHandle(process_info.hThread).ok();
-        CloseHandle(process_info.hProcess).ok();
+        ReadProcessMemory(
+            process_handle,
+            INSTANCE_CHECK_ADDRESS as *const _,
+            found.as_mut_ptr() as *mut _,
+            found.len(),
+            None,
+        )
     }
+    .context("Failed to read the client's instance check")?;
+    anyhow::ensure!(
+        found == INSTANCE_CHECK,
+        "Unknown acclient.exe build: can't allow multiple clients"
+    );
 
+    // jne -> jmp. WriteProcessMemory makes the page writable and flushes the
+    // instruction cache itself.
+    let jmp = [0xebu8];
+    unsafe {
+        WriteProcessMemory(
+            process_handle,
+            (INSTANCE_CHECK_ADDRESS + 5) as *const _,
+            jmp.as_ptr() as *const _,
+            jmp.len(),
+            None,
+        )
+    }
+    .context("Failed to patch the client's instance check")
+}
+
+/// Where the client makes its window, in the final (2016) acclient.exe.
+const CREATE_WINDOW_ADDRESS: usize = 0x0043_bd2e;
+/// `push 0`, which is the extended style, and `call [CreateWindowExA]`.
+const CREATE_WINDOW: [u8; 8] = [0x6a, 0x00, 0xff, 0x15, 0xe0, 0x34, 0x79, 0x00];
+/// `call`s what `SHOW_IN_BACKGROUND` has at 28, and `nop`s.
+const CREATE_IN_BACKGROUND: [u8; 8] = [0xe8, 0x9f, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90];
+
+/// Where it shows the window, soon after.
+const SHOW_WINDOW_ADDRESS: usize = 0x0043_bdb6;
+/// `ShowWindow(window, SW_SHOWNORMAL)`, `UpdateWindow(window)`,
+/// `SetForegroundWindow(window)` and `SetActiveWindow(window)`.
+const SHOW_WINDOW: [u8; 47] = [
+    0x6a, 0x01, 0x52, 0xff, 0x15, 0xdc, 0x34, 0x79, 0x00, 0xa1, 0xa4, 0x81, 0x83, 0x00, 0x50, 0xff,
+    0x15, 0xd8, 0x34, 0x79, 0x00, 0x8b, 0x0d, 0xa4, 0x81, 0x83, 0x00, 0x51, 0xff, 0x15, 0xc8, 0x34,
+    0x79, 0x00, 0x8b, 0x15, 0xa4, 0x81, 0x83, 0x00, 0x52, 0xff, 0x15, 0xc4, 0x34, 0x79, 0x00,
+];
+/// `ShowWindow(window, SW_SHOWNOACTIVATE)`. Then it calls the client's own window procedure
+/// with WM_SETFOCUS, as the client ignores typed text until it has had that.
+///
+/// The rest is jumped over. It's for `CREATE_IN_BACKGROUND`, to call `CreateWindowExA`
+/// with WS_EX_NOACTIVATE: `pop eax`, `push 0x08000000`, `push eax`, `jmp [CreateWindowExA]`.
+const SHOW_IN_BACKGROUND: [u8; 47] = [
+    0x6a, 0x04, 0x52, 0xff, 0x15, 0xdc, 0x34, 0x79, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x07, 0xff,
+    0x35, 0xa4, 0x81, 0x83, 0x00, 0xe8, 0x90, 0xda, 0xff, 0xff, 0xeb, 0x13, 0x58, 0x68, 0x00, 0x00,
+    0x00, 0x08, 0x50, 0xff, 0x25, 0xe0, 0x34, 0x79, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+];
+
+/// Make a suspended client open its window without bringing it to the front. Fails
+/// without changing anything if the client isn't the build we know.
+///
+/// Not activating the window isn't enough under Wine on macOS, which still brings the
+/// client to the front. The style stops that. Clicks on the window don't activate it
+/// then, either.
+pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
+    let patches: [(usize, &[u8], &[u8]); 2] = [
+        (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
+        (CREATE_WINDOW_ADDRESS, &CREATE_WINDOW, &CREATE_IN_BACKGROUND),
+    ];
+    for (address, original, _) in patches {
+        let mut found = vec![0u8; original.len()];
+        unsafe {
+            ReadProcessMemory(
+                process_handle,
+                address as *const _,
+                found.as_mut_ptr() as *mut _,
+                found.len(),
+                None,
+            )
+        }
+        .context("Failed to read how the client opens its window")?;
+        anyhow::ensure!(
+            found == original,
+            "Unknown acclient.exe build: can't open it in the background"
+        );
+    }
+    for (address, _, patched) in patches {
+        unsafe {
+            WriteProcessMemory(
+                process_handle,
+                address as *const _,
+                patched.as_ptr() as *const _,
+                patched.len(),
+                None,
+            )
+        }
+        .context("Failed to patch how the client opens its window")?;
+    }
     Ok(())
 }
 
@@ -425,10 +547,10 @@ fn execute_at_address(process_handle: HANDLE, address_to_execute: *const ()) -> 
         exit_code, exit_code
     );
 
-    // The C# code checks if exit_code != 0, treating non-zero as success
-    // This is a bit unusual, but we match that behavior for DecalStartup
+    // Mag-ACClientLauncher takes 0 as failure. We don't know that every DLL does, and
+    // an error here would stop the client from starting, so only warn.
     if exit_code == 0 {
-        return Err(anyhow::anyhow!("Function execution returned 0 (failure)"));
+        println!("Warning: the function returned 0, which may mean that it failed");
     }
 
     Ok(())

@@ -5,7 +5,7 @@ use std::{
 
 use eframe::egui::{self, Id, Response, ScrollArea, Ui, Widget};
 use egui_extras::{Column, TableBuilder};
-use libalembic::settings::{AlembicSettings, ServerInfo};
+use libalembic::settings::AlembicSettings;
 
 use crate::{
     backend::Backend,
@@ -97,7 +97,7 @@ impl Widget for &mut AccountsCommunityServersTab {
                             ui.label("Retrying...");
                         }
                         FetchWrapper::Success(servers) => {
-                            if servers.servers.is_empty() {
+                            if servers.is_empty() {
                                 ui.label("No servers to show");
                             } else {
                                 let text_height = egui::TextStyle::Body.resolve(ui.style()).size;
@@ -158,7 +158,7 @@ impl Widget for &mut AccountsCommunityServersTab {
                                         });
                                     })
                                     .body(|mut body| {
-                                        for server in &servers.servers {
+                                        for server in servers {
                                             body.row(text_height, |mut table_row| {
                                                 table_row.col(|ui| {
                                                     if ui.button("Import").clicked()
@@ -168,11 +168,7 @@ impl Widget for &mut AccountsCommunityServersTab {
                                                     {
                                                         let mut settings = s.lock().unwrap();
 
-                                                        let to_import = ServerInfo {
-                                                            name: server.name.clone(),
-                                                            hostname: server.server_host.clone(),
-                                                            port: server.server_port.clone(),
-                                                        };
+                                                        let to_import = server.info();
 
                                                         match settings.servers.iter().position(|s| s.name == server.name) {
                                                             Some(idx) => {

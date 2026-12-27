@@ -955,6 +955,8 @@ dependencies = [
  "clap",
  "comfy-table",
  "libalembic",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1117,6 +1119,8 @@ dependencies = [
  "anyhow",
  "clap",
  "libalembic",
+ "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -1412,7 +1416,6 @@ dependencies = [
  "reqwest",
  "ringbuffer",
  "serde",
- "serde-xml-rs",
  "serde_json",
  "serde_with",
  "tarpc",
@@ -1497,6 +1500,7 @@ dependencies = [
  "libalembic",
  "once_cell",
  "retour",
+ "serde_json",
  "tarpc",
  "tokio",
  "windows 0.101.0",
@@ -3196,6 +3200,7 @@ dependencies = [
  "region 4.0.2",
  "retour",
  "serde",
+ "serde-xml-rs",
  "serde_json",
  "serde_yaml",
  "tarpc",

@@ -1,0 +1,3 @@
+# Share the main target dir, so libalembic finds cork.exe next to our binary.
+[build]
+target-dir = "../../target"

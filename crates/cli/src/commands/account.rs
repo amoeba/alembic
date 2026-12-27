@@ -6,7 +6,7 @@ pub fn account_add(server: usize, username: String, password: String) -> anyhow:
 
     if server >= servers.len() {
         bail!(
-            "Invalid server index {}. Run 'alembic server list' to see available servers.",
+            "Invalid server index {}. Run 'alembic config server list' to see available servers.",
             server
         );
     }
@@ -46,7 +46,7 @@ pub fn account_list(server_filter: Option<usize>) -> anyhow::Result<()> {
     let selected_account = SettingsManager::get(|s| s.selected_account);
 
     if servers.is_empty() {
-        println!("No servers configured. Use 'server add' to add a server first.");
+        println!("No servers configured. Use 'alembic config server add' to add a server first.");
         return Ok(());
     }
 
@@ -67,16 +67,16 @@ pub fn account_list(server_filter: Option<usize>) -> anyhow::Result<()> {
         if let Some(server) = server_filter {
             if server >= servers.len() {
                 bail!(
-                    "Invalid server index {}. Run 'alembic server list' to see available servers.",
+                    "Invalid server index {}. Run 'alembic config server list' to see available servers.",
                     server
                 );
             }
             println!(
-                "No accounts configured for server '{}'. Use 'account add' to add an account.",
+                "No accounts configured for server '{}'. Use 'alembic config account add' to add an account.",
                 servers[server].name
             );
         } else {
-            println!("No accounts configured. Use 'account add' to add an account.");
+            println!("No accounts configured. Use 'alembic config account add' to add an account.");
         }
         return Ok(());
     }
@@ -102,7 +102,7 @@ pub fn account_select(index: usize) -> anyhow::Result<()> {
 
     if index >= accounts.len() {
         bail!(
-            "Invalid account index: {}. Use 'alembic account list' to see available accounts.",
+            "Invalid account index: {}. Use 'alembic config account list' to see available accounts.",
             index
         );
     }
@@ -139,7 +139,7 @@ pub fn account_remove(index: usize) -> anyhow::Result<()> {
 
     if index >= accounts.len() {
         bail!(
-            "Invalid index {}. No account exists at that index. Run 'alembic account list' to see available accounts.",
+            "Invalid index {}. No account exists at that index. Run 'alembic config account list' to see available accounts.",
             index
         );
     }
@@ -148,18 +148,7 @@ pub fn account_remove(index: usize) -> anyhow::Result<()> {
 
     println!("Removing account '{}'...", username);
 
-    SettingsManager::modify(|settings| {
-        settings.accounts.remove(index);
-
-        // Update selected_account if it was this one or needs adjustment
-        if let Some(selected) = settings.selected_account {
-            if selected == index {
-                settings.selected_account = None;
-            } else if selected > index {
-                settings.selected_account = Some(selected - 1);
-            }
-        }
-    })?;
+    SettingsManager::modify(|settings| settings.remove_account(index))?;
 
     println!("✓ Account removed!");
 
@@ -176,7 +165,7 @@ pub fn account_edit(
 
     if index >= accounts.len() {
         bail!(
-            "Invalid index {}. No account exists at that index. Run 'alembic account list' to see available accounts.",
+            "Invalid index {}. No account exists at that index. Run 'alembic config account list' to see available accounts.",
             index
         );
     }

@@ -8,6 +8,9 @@ members = [
   "crates/libalembic",
   "crates/tui",
 ]
+# gpui and egui pin incompatible versions of unicode-properties, so wall has its
+# own workspace and lockfile.
+exclude = ["crates/wall"]
 default-members = [
   "crates/cli",
   "crates/desktop",
@@ -41,6 +44,8 @@ features = ["thiscall-abi"]
 version = "0.101.0"
 features = [
   "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
