@@ -1,61 +1,768 @@
 //! Linux capture backend.
 //!
-//! Phase 1 (this file): a structural stub so the whole crate builds and runs on
-//! Linux with the full UI and blank tiles. The real work — redirecting each
-//! X11/Xwayland client window with XComposite, importing its pixmap as a GPU
-//! texture (DRI3 -> dma-buf -> Vulkan), and compositing it zero-copy through
-//! `xgpui-gpu-interop` — lands in phase 2 (the capture->interop join).
+//! Captures each redirected X11/Xwayland client window zero-copy: XComposite
+//! keeps a backing pixmap, DRI3 `BuffersFromPixmap` hands it to us as a dma-buf,
+//! we import that into a shared wgpu/Vulkan device (handling AMD's multi-plane
+//! tiled+DCC modifiers in raw `ash`, which wgpu-hal's single-plane helper can't),
+//! and a per-client compute pass copies it into an `xgpui-gpu-interop` slot that
+//! gpui composites as the tile. No CPU readback in the hot path.
+//!
+//! Known limitation (see docs/linux-port-research.md): Xwayland throttles
+//! occluded source windows to ~1 Hz, so live-rate tiles for hidden clients need
+//! the gamescope-headless fallback — not yet wired in here.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
+use anyhow::{Context as _, Result, bail};
 use futures::channel::mpsc::UnboundedSender;
+use gpui::prelude::*;
+use wgpu::hal::api::Vulkan;
+use x11rb::connection::Connection;
+use x11rb::protocol::Event as XEvent;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
+use x11rb::protocol::dri3::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window as XWindow};
+use x11rb::rust_connection::RustConnection;
+use xgpui_gpu_interop::wgpu;
+use xgpui_gpu_interop::{AcquireError, EngineSurface, SurfaceDesc, SurfaceFormat, WgpuSurfaceTarget};
 
 use crate::Event;
 
-/// A captured client tile. Phase 1 has no live content yet (blank tiles); the
-/// zero-copy capture path will add an `xgpui_gpu_interop::EngineSurface` here.
-#[derive(Default)]
+/// How often to rescan for new, closed and resized client windows.
+const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A captured client tile: its client-area size (for layout) and, once capture
+/// is running, the interop surface the UI paints plus when it last presented.
 pub struct Captured {
     /// Size of the client area, in the client's own pixels.
     pub size: (f64, f64),
+    /// The interop surface to composite, replaced when the window resizes.
+    surface: Option<EngineSurface>,
+    /// `now()` seconds of the most recent present, shared with the capture thread.
+    last_frame: Arc<AtomicU64>,
+}
+
+impl Captured {
+    /// A blank tile of a given size, with no capture surface yet.
+    pub(crate) fn blank(size: (f64, f64)) -> Self {
+        Self { size, surface: None, last_frame: Arc::new(AtomicU64::new(0)) }
+    }
 }
 
 /// The latest tile of each client, by Windows PID.
 pub type Frames = Arc<Mutex<HashMap<u32, Captured>>>;
 
-/// Start capturing every client window. Phase 1 stub: it accepts the
-/// played-client channel (so the UI wiring is identical to macOS) and drains it;
-/// no windows are captured yet.
-pub fn start(
-    _title_bar: f64,
-    _frames: Frames,
-    _events: UnboundedSender<Event>,
-) -> mpsc::Sender<Option<u32>> {
-    let (sender, receiver) = mpsc::channel::<Option<u32>>();
-    std::thread::spawn(move || {
-        // Keep the channel alive so the UI's sends don't error.
-        while receiver.recv().is_ok() {}
-    });
-    sender
-}
-
-/// The element that paints a client's latest frame. Phase 1: always a blank
-/// tile; phase 2 paints the client's `EngineSurface` via `surface.paint(...)`.
-pub fn tile_child(_frames: &Frames, _pid: u32) -> Option<gpui::AnyElement> {
-    None
-}
-
 /// Seconds on a monotonic clock, matching the shape of the macOS host clock.
 pub fn now() -> f64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// When a client's latest frame was drawn. Phase 1 has no frames, so never.
-pub fn frame_time(_frames: &Frames, _pid: u32) -> Option<f64> {
-    None
+/// When a client's latest frame was presented, in `now()` seconds, if any.
+pub fn frame_time(frames: &Frames, pid: u32) -> Option<f64> {
+    let frames = frames.lock().unwrap();
+    let bits = frames.get(&pid)?.last_frame.load(Ordering::Relaxed);
+    (bits != 0).then(|| f64::from_bits(bits))
+}
+
+/// The element that paints a client's latest frame via the interop surface, or
+/// `None` for a blank tile.
+pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {
+    let surface = frames.lock().unwrap().get(&pid)?.surface.clone()?;
+    Some(
+        gpui::canvas(
+            move |_bounds, _window, _cx| {},
+            move |bounds, _prepaint, window, cx| {
+                surface.paint(window, cx, bounds, gpui::Corners::default());
+            },
+        )
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+/// The shared GPU engine: one Vulkan device for every client's surfaces. Created
+/// with both external-memory features so interop's opaque-fd slot sharing and our
+/// dma-buf import both work.
+#[derive(Clone)]
+struct Engine {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl Engine {
+    fn new() -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
+        });
+        let adapter = gpui::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("no Vulkan adapter")?;
+        let needed = wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
+            | wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        if !adapter.features().contains(needed) {
+            bail!("GPU lacks external-memory import features needed for zero-copy capture");
+        }
+        let (device, queue) = gpui::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("wall-capture-engine"),
+            required_features: needed,
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .context("request GPU device")?;
+        Ok(Self { device, queue })
+    }
+}
+
+/// One client's capture, owned by the scan thread. The worker thread does the
+/// X/GPU work; these let the scan thread retarget and stop it.
+struct Capture {
+    window: XWindow,
+    stop: Arc<AtomicBool>,
+    /// Desired `(size, playing)`; the worker recreates its surface when it changes.
+    wanted: Arc<Mutex<((f64, f64), bool)>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Capture {
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Start capturing every client window. Send the PID being played, or None for
+/// the wall, to the returned channel.
+pub fn start(
+    title_bar: f64,
+    frames: Frames,
+    events: UnboundedSender<Event>,
+) -> mpsc::Sender<Option<u32>> {
+    let (sender, playing_changes) = mpsc::channel::<Option<u32>>();
+    std::thread::spawn(move || {
+        let engine = match Engine::new() {
+            Ok(engine) => engine,
+            Err(error) => {
+                let _ = events
+                    .unbounded_send(Event::Failed(format!("GPU capture unavailable: {error:#}")));
+                // Keep draining so the UI's sends don't error.
+                while playing_changes.recv().is_ok() {}
+                return;
+            }
+        };
+
+        let mut captures: HashMap<u32, Capture> = HashMap::new();
+        let mut playing: Option<u32> = None;
+        let mut failed: Option<String> = None;
+
+        loop {
+            match find_windows() {
+                Ok(found) => {
+                    if let Some(error) = failed.take() {
+                        let _ = events.unbounded_send(Event::Recovered(error));
+                    }
+                    // Drop captures whose window closed or whose worker died.
+                    let gone: Vec<u32> = captures
+                        .iter()
+                        .filter(|(pid, c)| {
+                            let open = found.iter().any(|(p, w)| p == *pid && *w == c.window);
+                            !open || c.join.as_ref().is_none_or(|j| j.is_finished())
+                        })
+                        .map(|(pid, _)| *pid)
+                        .collect();
+                    for pid in gone {
+                        if let Some(capture) = captures.remove(&pid) {
+                            capture.stop();
+                        }
+                        frames.lock().unwrap().remove(&pid);
+                    }
+
+                    for (pid, window) in found {
+                        let size = match client_size(window, title_bar) {
+                            Some(size) => size,
+                            None => continue,
+                        };
+                        {
+                            let mut frames = frames.lock().unwrap();
+                            match frames.get_mut(&pid) {
+                                Some(captured) => captured.size = size,
+                                None => {
+                                    frames.insert(pid, Captured::blank(size));
+                                }
+                            }
+                        }
+                        let wanted = (size, playing == Some(pid));
+                        match captures.get(&pid) {
+                            Some(capture) => *capture.wanted.lock().unwrap() = wanted,
+                            None => {
+                                let capture = open(&engine, pid, window, wanted, &frames);
+                                captures.insert(pid, capture);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if failed.as_ref() != Some(&error) {
+                        failed = Some(error.clone());
+                        let _ = events.unbounded_send(Event::Failed(error));
+                    }
+                }
+            }
+
+            // Switch the played client straight away, without waiting for a scan.
+            match playing_changes.recv_timeout(SCAN_INTERVAL) {
+                Ok(new) => {
+                    playing = playing_changes.try_iter().last().unwrap_or(new);
+                    for (pid, capture) in &captures {
+                        capture.wanted.lock().unwrap().1 = playing == Some(*pid);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    for (_, capture) in captures.drain() {
+                        capture.stop();
+                    }
+                    return;
+                }
+            }
+        }
+    });
+    sender
+}
+
+/// Spawn a worker that captures `window` into an interop surface until stopped.
+fn open(
+    engine: &Engine,
+    pid: u32,
+    window: XWindow,
+    wanted: ((f64, f64), bool),
+    frames: &Frames,
+) -> Capture {
+    let stop = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(Mutex::new(wanted));
+    let last_frame = frames
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .map(|c| c.last_frame.clone())
+        .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+
+    let join = std::thread::spawn({
+        let (engine, frames) = (engine.clone(), frames.clone());
+        let (stop, wanted) = (stop.clone(), wanted.clone());
+        move || {
+            if let Err(error) =
+                capture_loop(&engine, window, &frames, pid, &stop, &wanted, &last_frame)
+            {
+                // Windows close all the time; don't alarm the user, just log. The
+                // scan thread drops this capture once the window is gone.
+                eprintln!("capture for pid {pid} ended: {error:#}");
+            }
+            if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
+                captured.surface = None;
+            }
+        }
+    });
+
+    Capture { window, stop, wanted, join: Some(join) }
+}
+
+/// The per-client capture loop: redirect, import, then copy→present each frame,
+/// re-importing when the window resizes or the slot size changes.
+fn capture_loop(
+    engine: &Engine,
+    window: XWindow,
+    frames: &Frames,
+    pid: u32,
+    stop: &AtomicBool,
+    wanted: &Mutex<((f64, f64), bool)>,
+    last_frame: &AtomicU64,
+) -> Result<()> {
+    let (conn, _screen) = x11rb::connect(None).context("connect to X")?;
+    conn.dri3_query_version(1, 2)?.reply().context("DRI3 >= 1.2 required")?;
+    conn.composite_redirect_window(window, Redirect::AUTOMATIC)?
+        .check()
+        .context("redirect window")?;
+    let damage = conn.generate_id()?;
+    conn.damage_create(damage, window, ReportLevel::NON_EMPTY)?.check()?;
+    conn.flush()?;
+
+    let copy = CopyPipeline::new(&engine.device);
+    // The imported source + slot target, rebuilt when the window or tile resizes.
+    let mut bound: Option<Bound> = None;
+    // Sticky: stays set across transient bind failures so a resize whose
+    // ConfigureNotify we already consumed isn't lost (we'd otherwise freeze on
+    // the stale pixmap until the next event).
+    let mut pending_rebind = true;
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(Some(event)) = conn.poll_for_event() {
+            if let XEvent::ConfigureNotify(_) = event {
+                pending_rebind = true;
+            }
+        }
+        let _ = conn.damage_subtract(damage, 0u32, 0u32);
+
+        let want = *wanted.lock().unwrap();
+        if bound.as_ref().is_none_or(|b| b.wanted != want) {
+            pending_rebind = true;
+        }
+        if pending_rebind {
+            match bind(engine, &conn, window, want) {
+                Ok(new) => {
+                    if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
+                        captured.surface = Some(new.target.surface().clone());
+                    }
+                    bound = Some(new);
+                    pending_rebind = false;
+                }
+                Err(error) => {
+                    // A window mid-resize or just-unmapped can fail transiently;
+                    // keep pending_rebind set and try again next iteration.
+                    eprintln!("capture bind for pid {pid} failed: {error:#}");
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            }
+        }
+        let b = bound.as_mut().unwrap();
+
+        let slot = match b.target.surface().acquire() {
+            Ok(slot) => slot,
+            Err(AcquireError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            Err(error) => bail!("acquire slot: {error}"),
+        };
+        let dst = b.target.texture(&slot).context("slot texture")?;
+        let cmd = copy.encode(&engine.device, &b.src_view, &dst, b.slot_size);
+        b.target.present(slot, [cmd]).context("present")?;
+        last_frame.store(now().to_bits(), Ordering::Relaxed);
+
+        if let Some(reason) = b.target.surface().unsupported() {
+            bail!("compositor cannot import slots: {}", reason.reason());
+        }
+        // Pace to the display; also throttles us when the tile is hidden.
+        b.target.surface().wait_composited(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// A bound capture: the imported window texture and the interop target it copies
+/// into, for one `(size, playing)` configuration.
+struct Bound {
+    target: WgpuSurfaceTarget,
+    _imported: wgpu::Texture,
+    src_view: wgpu::TextureView,
+    slot_size: (u32, u32),
+    wanted: ((f64, f64), bool),
+}
+
+/// Name the window's current backing pixmap, import it, and build an interop
+/// target sized for the wanted tile/play output.
+fn bind(
+    engine: &Engine,
+    conn: &RustConnection,
+    window: XWindow,
+    wanted: ((f64, f64), bool),
+) -> Result<Bound> {
+    let pixmap = conn.generate_id()?;
+    conn.composite_name_window_pixmap(window, pixmap)?
+        .check()
+        .context("name window pixmap")?;
+    let buf = buffers_from_pixmap(conn, pixmap)?;
+    // The dma-buf fds keep the backing bo alive, so release the X pixmap XID now;
+    // otherwise every rebind (resize / play toggle) would leak a pixmap and bo.
+    let _ = conn.free_pixmap(pixmap);
+    let imported = import_dmabuf(&engine.device, &buf).context("import dma-buf")?;
+    let src_view = imported.create_view(&Default::default());
+
+    // `wanted.0` already has the title bar removed; on Linux `title_bar_height()`
+    // is 0, so the imported window and the client area are the same rectangle and
+    // the full-source sample below is not distorted. If a Linux title bar is ever
+    // introduced, crop the source by it here.
+    let (w, h) = super::output_size(wanted.0, wanted.1);
+    let (w, h) = (w.max(2) as u32, h.max(2) as u32);
+    let target = WgpuSurfaceTarget::new(
+        SurfaceDesc { width: w, height: h, format: SurfaceFormat::Rgba16FloatLinearP3, slots: 3 },
+        &engine.device,
+        &engine.queue,
+    )?;
+    Ok(Bound { target, _imported: imported, src_view, slot_size: (w, h), wanted })
+}
+
+// ---- X helpers -------------------------------------------------------------
+
+/// Client windows by Windows PID, which cork's relay puts in their titles
+/// (`Asheron's Call #<pid>`), same as the macOS backend.
+fn find_windows() -> Result<Vec<(u32, XWindow)>, String> {
+    find_windows_inner().map_err(|e| format!("listing client windows: {e:#}"))
+}
+
+fn find_windows_inner() -> Result<Vec<(u32, XWindow)>> {
+    let (conn, screen_num) = x11rb::connect(None).context("connect to X")?;
+    let root = conn.setup().roots[screen_num].root;
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        if let Ok(tree) = conn.query_tree(w)?.reply() {
+            stack.extend(tree.children.iter().copied());
+        }
+        let Some(name) = window_name(&conn, w) else { continue };
+        let Some(pid) = name.strip_prefix("Asheron's Call #").and_then(|s| s.trim().parse().ok())
+        else {
+            continue;
+        };
+        if let Ok(attrs) = conn.get_window_attributes(w)?.reply() {
+            if attrs.map_state == x11rb::protocol::xproto::MapState::VIEWABLE {
+                out.push((pid, w));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The client-area size: window geometry minus the title bar. `None` if degenerate.
+fn client_size(window: XWindow, title_bar: f64) -> Option<(f64, f64)> {
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let geo = conn.get_geometry(window).ok()?.reply().ok()?;
+    let size = (geo.width as f64, (geo.height as f64 - title_bar).max(0.0));
+    (size.0 >= 1.0 && size.1 >= 1.0).then_some(size)
+}
+
+fn window_name(conn: &RustConnection, w: XWindow) -> Option<String> {
+    let net = conn.intern_atom(false, b"_NET_WM_NAME").ok()?.reply().ok()?.atom;
+    let utf8 = conn.intern_atom(false, b"UTF8_STRING").ok()?.reply().ok()?.atom;
+    if let Ok(r) = conn.get_property(false, w, net, utf8, 0, 1024).ok()?.reply() {
+        if !r.value.is_empty() {
+            return Some(String::from_utf8_lossy(&r.value).into_owned());
+        }
+    }
+    let r = conn
+        .get_property(false, w, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    (!r.value.is_empty()).then(|| String::from_utf8_lossy(&r.value).into_owned())
+}
+
+/// The dma-buf plane(s) backing a pixmap (DRI3 1.2).
+struct Dmabuf {
+    fds: Vec<std::os::unix::io::OwnedFd>,
+    width: u32,
+    height: u32,
+    modifier: u64,
+    strides: Vec<u32>,
+    offsets: Vec<u32>,
+}
+
+fn buffers_from_pixmap(conn: &RustConnection, pixmap: u32) -> Result<Dmabuf> {
+    let reply = dri3::buffers_from_pixmap(conn, pixmap)?.reply().context("BuffersFromPixmap")?;
+    if reply.buffers.is_empty() {
+        bail!("BuffersFromPixmap returned no planes");
+    }
+    Ok(Dmabuf {
+        fds: reply.buffers,
+        width: reply.width as u32,
+        height: reply.height as u32,
+        modifier: reply.modifier,
+        strides: reply.strides,
+        offsets: reply.offsets,
+    })
+}
+
+// ---- GPU import + copy ------------------------------------------------------
+
+unsafe fn find_memory_type(
+    instance: &ash::Instance,
+    phys: ash::vk::PhysicalDevice,
+    bits: u32,
+) -> Option<u32> {
+    let props = unsafe { instance.get_physical_device_memory_properties(phys) };
+    (0..props.memory_type_count).find(|&i| bits & (1 << i) != 0)
+}
+
+/// Import a window's (possibly multi-plane, DCC-compressed) dma-buf as a sampled
+/// wgpu texture. wgpu-hal's `texture_from_dmabuf_fd` is single-plane only, so for
+/// AMD's tiled modifiers we build the VkImage in raw ash with explicit plane
+/// layouts and wrap it via `texture_from_raw`. Zero-copy: aliases the backing bo.
+fn import_dmabuf(device: &wgpu::Device, buf: &Dmabuf) -> Result<wgpu::Texture> {
+    use ash::vk;
+    use std::os::unix::io::IntoRawFd;
+
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let vk_format = vk::Format::B8G8R8A8_SRGB;
+    let size = wgpu::Extent3d { width: buf.width, height: buf.height, depth_or_array_layers: 1 };
+
+    // We bind one VkDeviceMemory (from plane 0's fd) for all planes, which is
+    // correct only when every plane lives in the same bo. AMD returns dup fds of
+    // a single bo (color + DCC metadata at offsets); a truly disjoint layout
+    // (distinct bos) would import as garbage, so detect and reject it.
+    if buf.fds.len() > 1 {
+        use std::os::unix::io::AsRawFd;
+        let inode = |fd: &std::os::unix::io::OwnedFd| -> Option<(u64, u64)> {
+            // SAFETY: `fd` is a live descriptor; `stat` is fully written by fstat.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0)
+                .then_some((st.st_dev as u64, st.st_ino as u64))
+        };
+        let first = inode(&buf.fds[0]);
+        if first.is_none() || buf.fds.iter().any(|fd| inode(fd) != first) {
+            bail!(
+                "disjoint multi-plane dma-buf (modifier 0x{:016x}, {} planes) not supported",
+                buf.modifier,
+                buf.fds.len()
+            );
+        }
+    }
+
+    let hal_tex = unsafe {
+        let hal_device = device.as_hal::<Vulkan>().context("vulkan hal device")?;
+        let raw: &ash::Device = hal_device.raw_device();
+        let instance: &ash::Instance = hal_device.shared_instance().raw_instance();
+        let phys = hal_device.raw_physical_device();
+
+        let plane_layouts: Vec<vk::SubresourceLayout> = (0..buf.fds.len())
+            .map(|i| vk::SubresourceLayout {
+                offset: buf.offsets[i] as u64,
+                size: 0,
+                row_pitch: buf.strides[i] as u64,
+                array_pitch: 0,
+                depth_pitch: 0,
+            })
+            .collect();
+        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut drm_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(buf.modifier)
+            .plane_layouts(&plane_layouts);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D { width: buf.width, height: buf.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_mem)
+            .push_next(&mut drm_info);
+        let image = raw.create_image(&image_info, None).map_err(|e| {
+            anyhow::anyhow!("create_image (modifier 0x{:016x}): {e:?}", buf.modifier)
+        })?;
+
+        let req = raw.get_image_memory_requirements(image);
+        let emfd = ash::khr::external_memory_fd::Device::new(instance, raw);
+        let fd0 = buf.fds[0].try_clone().context("dup dma-buf fd")?.into_raw_fd();
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        if let Err(e) = emfd.get_memory_fd_properties(
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            fd0,
+            &mut fd_props,
+        ) {
+            libc::close(fd0);
+            raw.destroy_image(image, None);
+            bail!("get_memory_fd_properties: {e:?}");
+        }
+        let bits = req.memory_type_bits & fd_props.memory_type_bits;
+        let mem_type = match find_memory_type(instance, phys, bits) {
+            Some(t) => t,
+            None => {
+                libc::close(fd0);
+                raw.destroy_image(image, None);
+                bail!("no memory type for imported dma-buf");
+            }
+        };
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(fd0);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut import)
+            .push_next(&mut dedicated);
+        let memory = match raw.allocate_memory(&alloc_info, None) {
+            Ok(m) => m,
+            Err(e) => {
+                libc::close(fd0);
+                raw.destroy_image(image, None);
+                bail!("allocate_memory (import dma-buf): {e:?}");
+            }
+        };
+        if let Err(e) = raw.bind_image_memory(image, memory, 0) {
+            raw.free_memory(memory, None);
+            raw.destroy_image(image, None);
+            bail!("bind_image_memory: {e:?}");
+        }
+
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: Some("wall-import"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: vec![],
+        };
+        hal_device.texture_from_raw(
+            image,
+            &hal_desc,
+            None,
+            wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
+        )
+    };
+
+    Ok(unsafe {
+        device.create_texture_from_hal::<Vulkan>(
+            hal_tex,
+            &wgpu::TextureDescriptor {
+                label: Some("wall-import"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            },
+            wgpu::TextureUses::UNINITIALIZED,
+        )
+    })
+}
+
+/// A compute pipeline that linearly samples the imported window texture into the
+/// interop slot, scaling native size down to the tile (or 1:1 when played).
+struct CopyPipeline {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+impl CopyPipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wall-copy"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @group(0) @binding(1) var samp: sampler;
+                @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
+                @compute @workgroup_size(8, 8)
+                fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                    let dim = textureDimensions(dst);
+                    if (id.x >= dim.x || id.y >= dim.y) { return; }
+                    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(dim);
+                    let c = textureSampleLevel(src, samp, uv, 0.0);
+                    textureStore(dst, vec2<i32>(id.xy), c);
+                }
+                "#
+                .into(),
+            ),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wall-copy"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wall-copy"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("wall-copy"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("wall-copy"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self { pipeline, layout, sampler }
+    }
+
+    fn encode(
+        &self,
+        device: &wgpu::Device,
+        src_view: &wgpu::TextureView,
+        dst: &wgpu::Texture,
+        (w, h): (u32, u32),
+    ) -> wgpu::CommandBuffer {
+        let dst_view = dst.create_view(&Default::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wall-copy"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&dst_view),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        encoder.finish()
+    }
 }
