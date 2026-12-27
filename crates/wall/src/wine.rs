@@ -81,6 +81,8 @@ impl Relay {
     /// Only for when someone asks: it could be Wine setting up a prefix.
     pub fn end_if_stuck(&self) {
         if self.is_running() && !self.ready.load(Ordering::Relaxed) {
+            // First, so that it isn't reported as a failure.
+            self.stopping.store(true, Ordering::Relaxed);
             let _ = Command::new("kill")
                 .args(["-TERM", "--", &format!("-{}", self.group)])
                 .status();
@@ -501,6 +503,7 @@ mod tests {
         let (relay, events) = run_relay("sleep 60; true");
         let (exited, started) = (relay.exited.clone(), Instant::now());
         relay.end_if_stuck();
+        std::thread::sleep(Duration::from_millis(100));
         drop(relay);
         // We asked for this, so it's not news. This ends once the relay has.
         assert_eq!(futures::executor::block_on_stream(events).count(), 0);
