@@ -96,6 +96,9 @@ pub enum Event {
     State(u32, ClientState),
     /// Something from inside a client.
     Report(u32, Report),
+    /// There won't be more from inside a client, most likely because it closed. Unlike
+    /// `Gone`, this comes after all of its reports, and doesn't need the relay.
+    ReportsEnded(u32),
     Failed(String),
     /// Something that had failed with this error works again.
     Recovered(String),
@@ -545,6 +548,12 @@ impl Wall {
                 self.look();
             }
             Event::Report(_, Report::Hello { .. }) => {}
+            Event::ReportsEnded(pid) => {
+                self.statuses.remove(&pid);
+                self.chat.remove(pid);
+                self.looking.remove(&pid);
+                self.look();
+            }
             Event::Failed(error) => {
                 eprintln!("{error}");
                 self.error = Some(error.into());
@@ -1571,13 +1580,20 @@ mod tests {
 
         click(cx, "chat-tab");
         assert!(cx.debug_bounds("chat-of-1").is_some());
-        // Its client going away doesn't take the page with it.
         click(cx, "chat-of-1");
-        wall.update(cx, |wall, cx| {
-            wall.handle(Event::Gone(1));
-            cx.notify();
-        });
-        cx.run_until_parked();
+        let tell = |cx: &mut VisualTestContext, event| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(event);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        // Losing the relay doesn't lose the chat.
+        tell(cx, Event::Disconnected { retrying: false });
+        assert!(cx.debug_bounds("chat-of-1").is_some());
+        // But a client closing does, even with no relay to say so.
+        tell(cx, Event::ReportsEnded(1));
+        assert!(cx.debug_bounds("chat-of-1").is_none());
         wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Chat));
 
         // Back to the wall first, and not straight into a client.
@@ -1586,6 +1602,32 @@ mod tests {
         wall.read_with(cx, |wall, _| {
             assert_eq!((wall.playing, wall.page), (None, Page::Clients))
         });
+    }
+
+    #[gpui::test]
+    fn vitals_fit_in_narrow_windows(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        wall.update(cx, |wall, _| {
+            let vital = libalembic::link::Vital { now: 100, max: 100 };
+            let status = Status {
+                health: vital,
+                stamina: vital,
+                mana: vital,
+                place: None,
+            };
+            wall.handle(Event::Report(1, Report::Status(Some(status))));
+        });
+        click(cx, "vitals-tab");
+        for (width, wrapped) in [(1200.0, false), (700.0, true)] {
+            cx.simulate_resize(size(px(width), px(600.0)));
+            cx.run_until_parked();
+            let row = cx.debug_bounds("vitals-1").unwrap();
+            let bars = cx.debug_bounds("vital-bars-1").unwrap();
+            assert!(row.right() <= px(width));
+            assert!(bars.right() <= row.right() && bars.bottom() <= row.bottom());
+            assert_eq!(bars.left() < row.left() + px(100.0), wrapped, "{width}");
+        }
     }
 
     #[gpui::test]

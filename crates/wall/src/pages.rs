@@ -1,7 +1,7 @@
 //! What the wall can show other than the clients' pictures: everyone's vitals, and
 //! everyone's chat. Both come from Alembic's DLL.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use gpui::{
     AnyElement, Context, IntoElement, ListAlignment, ListState, SharedString, div, list,
@@ -11,8 +11,8 @@ use libalembic::link::Vital;
 
 use crate::{Wall, ui};
 
-/// How many lines of chat to keep, over all clients.
-const LINES: usize = 2000;
+/// How many lines of chat to keep for each client.
+const LINES: usize = 1000;
 const HEALTH: u32 = 0xd9534f;
 const STAMINA: u32 = 0xd9a441;
 const MANA: u32 = 0x4a86e8;
@@ -52,11 +52,11 @@ impl Default for ChatLog {
 
 impl ChatLog {
     pub fn add(&mut self, pid: u32, text: &str) {
-        if self.lines.len() == LINES
-            && let Some(oldest) = self.lines.pop_front()
-            && self.shows(oldest.pid)
+        // Its own oldest line makes room, so that a busy client can't push out the rest.
+        if self.lines.iter().filter(|line| line.pid == pid).count() >= LINES
+            && let Some(oldest) = self.lines.iter().position(|line| line.pid == pid)
         {
-            self.list.splice(0..1, 0);
+            self.forget(oldest);
         }
         let text = readable(text).trim_end().to_string().into();
         self.lines.push_back(Line { pid, text });
@@ -68,11 +68,24 @@ impl ChatLog {
 
     /// Forget a client, whose PID could be another's next time.
     pub fn remove(&mut self, pid: u32) {
-        self.lines.retain(|line| line.pid != pid);
-        if self.only == Some(pid) {
-            self.only = None;
+        // One by one, to keep our place in the lines that stay.
+        for i in (0..self.lines.len()).rev() {
+            if self.lines[i].pid == pid {
+                self.forget(i);
+            }
         }
-        self.list.reset(self.shown().count());
+        if self.only == Some(pid) {
+            self.show_only(None);
+        }
+    }
+
+    fn forget(&mut self, i: usize) {
+        if self.shows(self.lines[i].pid) {
+            let before = self.lines.range(..i);
+            let row = before.filter(|line| self.shows(line.pid)).count();
+            self.list.splice(row..row + 1, 0);
+        }
+        self.lines.remove(i);
     }
 
     fn show_only(&mut self, only: Option<u32>) {
@@ -141,8 +154,11 @@ impl Wall {
                 .debug_selector(move || format!("vitals-{pid}"))
                 .flex()
                 .flex_none()
+                // The bars go below the name if they don't fit beside it.
+                .flex_wrap()
                 .items_center()
-                .gap_4()
+                .gap_x_4()
+                .gap_y_2()
                 .px_3()
                 .py_2()
                 .rounded_md()
@@ -156,7 +172,7 @@ impl Wall {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(180.0))
                         .child(div().text_sm().truncate().child(self.numbered_name(pid)))
                         .children(self.statuses.get(&pid).map(|status| {
                             let place = status.place.map(|place| place.to_string());
@@ -167,10 +183,18 @@ impl Wall {
                         })),
                 );
             match self.statuses.get(&pid) {
-                Some(status) => row
-                    .child(bar("Health", status.health, HEALTH))
-                    .child(bar("Stamina", status.stamina, STAMINA))
-                    .child(bar("Mana", status.mana, MANA)),
+                Some(status) => row.child(
+                    div()
+                        .debug_selector(move || format!("vital-bars-{pid}"))
+                        .flex_1()
+                        .min_w(px(270.0))
+                        .max_w(px(480.0))
+                        .flex()
+                        .gap_4()
+                        .child(bar("Health", status.health, HEALTH))
+                        .child(bar("Stamina", status.stamina, STAMINA))
+                        .child(bar("Mana", status.mana, MANA)),
+                ),
                 None => row.child(
                     div()
                         .flex_none()
@@ -194,7 +218,10 @@ impl Wall {
 
     /// What every client's chat window says, or only one's.
     pub fn chat_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let choices = std::iter::once(None).chain(self.clients.iter().copied().map(Some));
+        // We can have chat from clients that we've lost touch with.
+        let mut pids: BTreeSet<u32> = self.clients.clone();
+        pids.extend(self.chat.lines.iter().map(|line| line.pid));
+        let choices = std::iter::once(None).chain(pids.into_iter().map(Some));
         let choices = choices.map(|only| {
             let label = only.map_or("Everyone".into(), |pid| self.numbered_name(pid));
             ui::pill(("chat-of", only.unwrap_or(0) as usize), self.chat.only == only)
@@ -262,8 +289,8 @@ impl Wall {
 
 fn bar(name: &'static str, vital: Vital, color: u32) -> impl IntoElement {
     div()
-        .flex_none()
-        .w(px(150.0))
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(3.0))
@@ -298,6 +325,8 @@ fn empty(message: &'static str) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+    use gpui::ListOffset;
+
     use super::*;
 
     fn texts(log: &ChatLog) -> Vec<&str> {
@@ -332,15 +361,36 @@ mod tests {
     }
 
     #[test]
-    fn old_chat_is_forgotten() {
+    fn old_chat_makes_room_for_the_same_clients() {
         let mut log = ChatLog::default();
-        log.add(2, "first");
-        log.show_only(Some(1));
+        log.add(2, "quiet");
         for i in 0..LINES + 5 {
             log.add(1, &i.to_string());
             assert_eq!(log.list.item_count(), log.shown().count());
         }
-        assert_eq!(log.lines.len(), LINES);
-        assert_eq!(texts(&log)[0], "5");
+        assert_eq!(texts(&log)[..2], ["quiet", "5"]);
+        assert_eq!(log.lines.len(), LINES + 1);
+    }
+
+    #[test]
+    fn other_clients_closing_keeps_our_place() {
+        let mut log = ChatLog::default();
+        for i in 0..20 {
+            log.add(1 + i % 2, &i.to_string());
+        }
+        let at = |item_ix| ListOffset {
+            item_ix,
+            offset_in_item: px(0.0),
+        };
+        // Line 9, from client 2.
+        log.list.scroll_to(at(9));
+        log.remove(1);
+        assert_eq!(log.list.logical_scroll_top().item_ix, 4);
+        assert_eq!(texts(&log)[4], "9");
+        log.show_only(Some(2));
+        log.list.scroll_to(at(3));
+        log.add(3, "unseen");
+        log.remove(3);
+        assert_eq!(log.list.logical_scroll_top().item_ix, 3);
     }
 }

@@ -84,7 +84,7 @@ On X11, unlike Wayland, mouse look stops at the edge of the screen.
 
 ### Vitals, coordinates and chat
 
-**Vitals** lists every character's health, stamina and mana, and its coordinates while it's outdoors. Click one to play it. **Chat** has what every client's chat window has said since the launcher started, or only one client's. A client's chat is forgotten when it closes. These come from Alembic's DLL, so only clients started from the launcher have them, and only if `alembic.dll` was built.
+**Vitals** lists every character's health, stamina and mana, and its coordinates while it's outdoors. Click one to play it. **Chat** has the last 1000 lines from every client's chat window, or only one client's. A client's chat is forgotten when it closes. These come from Alembic's DLL, so only clients started from the launcher have them, and only if `alembic.dll` was built.
 
 ## How it works
 
