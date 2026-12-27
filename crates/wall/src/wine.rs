@@ -258,11 +258,14 @@ fn find_error(
         // Not `lines`, which gives up at anything that isn't UTF-8.
         for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
             log.output(&line);
-            let line = line.trim_ascii();
-            if let Some(error) = line.strip_prefix(b"Error: ") {
-                let _ = sender.send(log.redact(error));
-            } else if first.is_none() && !line.is_empty() {
-                first = Some(log.redact(line));
+            // Only trim the end once it's redacted, since a password can have spaces there.
+            // An empty error says nothing, so keep looking.
+            if let Some(error) = line.trim_ascii_start().strip_prefix(b"Error: ")
+                && !error.trim_ascii().is_empty()
+            {
+                let _ = sender.send(log.redact(error).trim().to_string());
+            } else if first.is_none() && !line.trim_ascii().is_empty() {
+                first = Some(log.redact(&line).trim().to_string());
             }
         }
         if let Some(first) = first {
@@ -377,6 +380,22 @@ mod tests {
     }
 
     #[test]
+    fn shows_errors_without_a_password_that_has_spaces_around_it() {
+        for password in [" made-up", "made-up ", " made-up "] {
+            for prefix in ["", "Error: ", "  Error: ", "Error: bad "] {
+                let test = TestFolder::new("spaces");
+                let mut command = Command::new("/bin/sh");
+                let script = "printf '%s\\n' \"$1\" >&2; exit 1";
+                command.args(["-c", script, "sh", &format!("{prefix}{password}")]);
+                let log = LaunchLog::create(&test.folder(), password);
+                let error = run_launch(command, log).unwrap_err().to_string();
+                assert!(error.ends_with("<hidden>"), "{error:?}");
+                assert!(!error.contains("made-up"), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
     fn logs_the_status_after_a_bad_pid() {
         let test = TestFolder::new("bad-pid");
         let error = run_in(&test, "echo PID what; echo more; exit 4").unwrap_err();
@@ -409,6 +428,8 @@ mod tests {
         let error = run(&format!("{NOISE} echo 'Error: no DLL' >&2; exit 1")).unwrap_err();
         assert_eq!(error.to_string(), "no DLL");
         assert_eq!(run("echo oh >&2").unwrap_err().to_string(), "oh");
+        let error = run("echo 'Error: ' >&2; echo 'Error: late' >&2").unwrap_err();
+        assert_eq!(error.to_string(), "late");
         assert_eq!(run("exit 1").unwrap_err().to_string(), "cork failed");
     }
 }
