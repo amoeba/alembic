@@ -1,0 +1,2 @@
+[build]
+rustflags = ["-L", "native=/home/bryce/.local/share/sesh/worktrees/alembic-f9d2a10b/go-find-my-other-sesh-session/crates/wall-linux-spike/linkstubs"]

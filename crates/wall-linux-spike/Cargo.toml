@@ -1,0 +1,16 @@
+[package]
+name = "wall-linux-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike: draw an external GPU texture in a gpui window on Linux (xgpui-gpu-interop)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+gpui_platform = { version = "8.0.0", package = "xgpui-platform", features = ["x11", "wayland"] }
+xgpui = "9.0.1"
+xgpui-gpu-interop = { version = "0.9.0", features = ["wgpu"] }
+
+# Own workspace + lockfile, like crates/wall.
+[workspace]

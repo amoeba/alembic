@@ -10,7 +10,7 @@ members = [
 ]
 # gpui and egui pin incompatible versions of unicode-properties, so wall has its
 # own workspace and lockfile.
-exclude = ["crates/wall"]
+exclude = ["crates/wall", "crates/wall-linux-spike"]
 default-members = [
   "crates/cli",
   "crates/desktop",
