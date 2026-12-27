@@ -160,7 +160,7 @@ impl Relay {
                 // Older versions of cork only say something once there's a client.
                 let word = line.split_whitespace().next();
                 if worked_since.is_none()
-                    && matches!(word, Some("ready" | "client" | "gone" | "state"))
+                    && matches!(word, Some("ready" | "scanned" | "client" | "gone" | "state"))
                 {
                     worked_since = Some(Instant::now());
                     is_ready.store(true, Ordering::Relaxed);
@@ -169,6 +169,7 @@ impl Relay {
                     }
                 }
                 let event = match line.trim().split_once(' ') {
+                    None if line.trim() == "scanned" => Some(Event::Scanned),
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
                     Some(("state", state)) => parse_state(state),
@@ -500,6 +501,9 @@ mod tests {
 
     #[test]
     fn says_how_the_relay_is_doing() {
+        let (_relay, events) = run_relay("echo ready; echo scanned");
+        let second = futures::executor::block_on_stream(events).nth(1);
+        assert!(matches!(second, Some(Event::Scanned)));
         for script in ["echo ready; echo client 7", "echo client 7"] {
             let (_relay, events) = run_relay(script);
             let events: Vec<Event> = futures::executor::block_on_stream(events).collect();

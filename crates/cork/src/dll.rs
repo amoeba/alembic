@@ -5,20 +5,25 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use libalembic::injector::{inject_into_process, is_known_client};
-use libalembic::link::{LINK, UNLOAD, injecting_event};
+use libalembic::link::{LINK, LINKED, UNLOAD, injecting_event};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
     PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
-use windows::Win32::UI::WindowsAndMessaging::SendNotifyMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SMTO_NORMAL, SendMessageTimeoutW, SendNotifyMessageW,
+};
 use windows::core::HSTRING;
 
 const NAME: &str = "alembic.dll";
 /// How long the DLL gets to leave. It waits for the client to be done with it, which
 /// takes longer while the client shows a dialog.
 const UNLOAD_TIME: Duration = Duration::from_secs(10);
+
+/// How long the DLL gets to answer.
+const LINK_TIME: Duration = Duration::from_secs(5);
 
 /// One at a time, so that nothing is injected while it's still leaving.
 static BUSY: Mutex<()> = Mutex::new(());
@@ -31,7 +36,7 @@ impl Drop for Handle {
     }
 }
 
-/// Tell the DLL, if it's in this client, which port to report to.
+/// Tell the DLL, if it's in this client and has no launcher, which port to report to.
 pub fn link(window: HWND, port: u16) {
     let _ = unsafe { SendNotifyMessageW(window, LINK, WPARAM(port.into()), LPARAM(0)) };
 }
@@ -49,7 +54,23 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
         let _injecting = Handle(unsafe { CreateEventW(None, true, false, &name) }?);
         inject_into_process(process.0, path, None)?;
     }
-    link(window, port);
+    // The DLL can be here for something else, like the desktop app.
+    let mut answer = 0;
+    unsafe {
+        SendMessageTimeoutW(
+            window,
+            LINK,
+            WPARAM(port.into()),
+            LPARAM(1),
+            SMTO_NORMAL,
+            LINK_TIME.as_millis() as u32,
+            Some(&mut answer),
+        )
+    };
+    ensure!(
+        answer as isize == LINKED,
+        "alembic.dll is in it, but didn't answer. It may be too old, or there for the desktop app"
+    );
     Ok(())
 }
 

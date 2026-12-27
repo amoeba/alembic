@@ -28,6 +28,7 @@ class Launcher:
         self.links = 0
         self.open_links = 0
         self.lines = []
+        self.sockets = []
         threading.Thread(target=self.accept, daemon=True).start()
         port = self.listener.getsockname()[1]
         self.relay = subprocess.Popen(
@@ -45,7 +46,11 @@ class Launcher:
 
     def accept(self):
         while True:
-            client, _ = self.listener.accept()
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            self.sockets.append(client)
             threading.Thread(target=self.listen, args=(client,), daemon=True).start()
 
     def listen(self, client):
@@ -62,6 +67,15 @@ class Launcher:
     def send(self, line):
         self.relay.stdin.write(f"{line}\n")
         self.relay.stdin.flush()
+
+    def close(self):
+        self.relay.stdin.close()
+        self.listener.close()
+        for link in self.sockets:
+            try:
+                link.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def said(self, start):
         return [line for line in self.lines if line.startswith(start)]
@@ -106,15 +120,26 @@ wait(lambda: first.reports["chat"] > chat, "chat after refusing")
 first.send(f"{pid} {HOOK_TOO} 0 0")
 print("Wasn't ejected from under another hook")
 
+# A launcher doesn't take another's clients by itself.
 second = Launcher()
-wait(lambda: second.reports["chat"] > 3 and first.open_links == 0, "a new launcher")
-print("Moved to a new launcher")
+wait(lambda: second.said("scanned"), "a second relay")
+time.sleep(1)
+assert second.links == 0 and first.open_links == 1
+second.inject(pid)
+wait(lambda: first.open_links == 0, "leaving the first launcher")
+print("Moved to another launcher when asked")
+
+second.close()
+wait(lambda: first.open_links == 1, "going back to the first launcher")
+first.close()
+second = Launcher()
+wait(lambda: second.reports["chat"] > 3, "a new launcher")
+print("Found a new launcher when its own closed")
 
 second.eject(pid)
 time.sleep(1)
 assert not second.said("failed") and not second.said("gone"), second.lines
 second.send(f"{pid} {WM_CLOSE} 0 0")
 wait(lambda: second.said(f"gone {pid}"), "closing")
+second.close()
 print("Closed")
-first.relay.stdin.close()
-second.relay.stdin.close()

@@ -88,6 +88,8 @@ pub enum Event {
     Disconnected {
         retrying: bool,
     },
+    /// A new relay has reported every client that was running already.
+    Scanned,
     /// How the relay is doing has changed.
     Relay(RelayStatus),
     /// A client we launched for this account.
@@ -215,6 +217,8 @@ impl Stats {
 struct Client {
     /// Whether the relay sees its window. If not, it's starting, or we've lost the relay.
     open: bool,
+    /// Whether it ever was open.
+    opened: bool,
     /// Whose it is, if we launched it.
     account: Option<AccountKey>,
     state: Option<ClientState>,
@@ -459,7 +463,8 @@ impl Wall {
         match event {
             Event::Appeared(pid) => {
                 let first = self.open_clients().next().is_none();
-                self.client(pid).open = true;
+                let client = self.client(pid);
+                (client.open, client.opened) = (true, true);
                 if first {
                     // There's nothing to capture until now.
                     (self.watch)(self.playing);
@@ -489,6 +494,15 @@ impl Wall {
                     (self.reconnect)();
                 } else {
                     self.relay = (RelayStatus::Stopped, Instant::now());
+                }
+            }
+            Event::Scanned => {
+                // Not the ones that are starting, or whose DLL is still talking to us.
+                let gone = |client: &Client| client.opened && !client.open && !client.linked;
+                let gone = self.clients.iter().filter(|(_, client)| gone(client));
+                for pid in gone.map(|(pid, _)| *pid).collect::<Vec<_>>() {
+                    self.clients.remove(&pid);
+                    self.chat.remove(pid);
                 }
             }
             Event::Relay(status) => {
@@ -531,9 +545,12 @@ impl Wall {
                 (client.status, client.looking) = (None, false);
                 (client.linked, client.injecting) = (false, false);
                 if !client.open {
-                    // The relay won't say that it has gone, or already has.
-                    self.clients.remove(&pid);
                     self.chat.remove(pid);
+                    // Without a relay, it could also have moved to another launcher. Then
+                    // the next relay knows, and we still know whose it is.
+                    if self.relay.0 == RelayStatus::Connected || !self.client(pid).opened {
+                        self.clients.remove(&pid);
+                    }
                 }
                 self.look();
             }
@@ -1531,7 +1548,7 @@ mod tests {
             };
             let status = || Event::Report(1, Report::Status(Some(Status::default())));
             // A new relay finds it again, and it's still Ann's.
-            wall.handle(Event::Launched(1, account));
+            wall.handle(Event::Launched(1, account.clone()));
             wall.handle(status());
             wall.handle(Event::Disconnected { retrying: true });
             assert_eq!(wall.open_clients().count(), 0);
@@ -1555,6 +1572,27 @@ mod tests {
             assert!(!wall.clients[&1].injecting);
             assert_eq!(wall.error.as_deref(), Some("Ann: no room"));
 
+            // Without a relay, its DLL leaving could mean that it closed, or that another
+            // launcher has it now.
+            wall.handle(Event::Report(1, Report::Hello { pid: 1 }));
+            wall.handle(Event::Disconnected { retrying: true });
+            wall.handle(Event::Scanned);
+            assert!(wall.clients.contains_key(&1));
+            wall.handle(Event::ReportsEnded(1));
+            assert!(!wall.chat.has(1));
+            wall.handle(Event::Launched(2, AccountKey::clone(&account)));
+            wall.handle(Event::Appeared(1));
+            wall.handle(Event::Scanned);
+            assert_eq!(wall.name(1), "Ann");
+            // Ejected, and closed while there was no relay.
+            wall.handle(Event::Disconnected { retrying: true });
+            wall.handle(Event::Scanned);
+            assert!(!wall.clients.contains_key(&1));
+            // This one is only starting.
+            assert!(wall.clients.remove(&2).is_some());
+
+            wall.handle(Event::Relay(RelayStatus::Connected));
+            wall.handle(Event::Appeared(1));
             // The relay and the DLL can say that it closed in either order.
             wall.handle(Event::Gone(1));
             wall.handle(status());

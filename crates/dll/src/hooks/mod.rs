@@ -45,8 +45,8 @@ unsafe fn code() -> [[u8; 5]; 4] {
     TARGETS.map(|target| unsafe { (target as *const [u8; 5]).read_volatile() })
 }
 
-/// Hook what a launcher wants to hear about. Does nothing if that's done. The client's
-/// main thread can't be running, unless this is it.
+/// Hook what a launcher wants to hear about, again if `disable` undid it. Does nothing if
+/// that's done. The client's main thread can't be running, unless this is it.
 pub unsafe fn enable() -> Result<(), String> {
     let mut hooked = HOOKED.lock().unwrap_or_else(PoisonError::into_inner);
     if hooked.is_some() {
@@ -58,9 +58,11 @@ pub unsafe fn enable() -> Result<(), String> {
             .and_then(|()| frame::Hook_UseTime.enable())
             .and_then(|()| input::Hook_UseTime.enable())
             .and_then(|()| input::Hook_WindowProc.enable())
+            .map_err(|error| error.to_string())
+            .and_then(|()| input::retake_cursor().map_err(|error| error.to_string()))
     };
     *hooked = Some(unsafe { code() });
-    result.map_err(|error| error.to_string())
+    result
 }
 
 /// Leave the client as it was before `enable`, or fail and change nothing. Only on the
@@ -87,8 +89,11 @@ pub unsafe fn disable() -> Result<(), String> {
                     .map_err(|error| error.to_string())
             })
     };
-    if result.is_ok() {
-        *hooked = None;
+    *hooked = None;
+    drop(hooked);
+    if result.is_err() {
+        // Some of them may be out.
+        let _ = unsafe { enable() };
     }
     result
 }

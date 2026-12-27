@@ -11,7 +11,7 @@ use std::mem::transmute;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use libalembic::link::{LINK, MOUSE_MOVED, Report, UNLOAD};
+use libalembic::link::{LINK, LINKED, MOUSE_MOVED, Report, UNLOAD};
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -98,8 +98,8 @@ extern "system" fn Hook_WindowProc_Impl(
     let _running = Running::new();
     match message {
         LINK => {
-            link::connect_to_port(wparam.0 as u16);
-            return LRESULT(0);
+            link::connect_to_port(wparam.0 as u16, lparam.0 != 0);
+            return LRESULT(LINKED);
         }
         UNLOAD => {
             link::unload();
@@ -147,6 +147,16 @@ unsafe fn take_cursor() -> windows::core::Result<()> {
         if REAL.set(real).is_err() {
             return Ok(());
         }
+        retake_cursor()
+    }
+}
+
+/// Undo `return_cursor`. Does nothing before `take_cursor`.
+pub unsafe fn retake_cursor() -> windows::core::Result<()> {
+    if REAL.get().is_none() {
+        return Ok(());
+    }
+    unsafe {
         replace(SET_CURSOR_POS, set_cursor_pos as *const () as usize)?;
         replace(GET_CURSOR_POS, get_cursor_pos as *const () as usize)
     }

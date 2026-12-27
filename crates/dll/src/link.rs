@@ -8,16 +8,17 @@
 //! first step in front of its window procedure, and wait there for the launcher's `LINK`.
 
 use std::ffi::c_void;
-use std::io::{BufWriter, Write};
+use std::io::ErrorKind::{TimedOut, WouldBlock};
+use std::io::{BufWriter, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use libalembic::injector::is_known_client;
-use libalembic::link::{ADDRESS_VARIABLE, LINK, Report, UNLOAD, injecting_event};
+use libalembic::link::{ADDRESS_VARIABLE, LINK, LINKED, Report, UNLOAD, injecting_event};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::FreeLibraryAndExitThread;
 use windows::Win32::System::Threading::{
@@ -37,6 +38,8 @@ use crate::logging::log_message;
 const WINDOW: usize = 0x0083_81A4;
 /// How long the launcher can take no reports before we give up on it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often to check whether the launcher has gone, when there's nothing to report.
+const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// How often to check whether it's safe to unload.
 const UNLOAD_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -47,17 +50,28 @@ const TLS_ROOM: usize = 128;
 pub static MODULE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// Whether we're here for a launcher, and not the desktop app.
 static ATTACHED: AtomicBool = AtomicBool::new(false);
-static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
+static CONNECTION: Mutex<Connection> = Mutex::new(Connection {
+    reports: None,
+    threads: Vec::new(),
+});
 /// The client's window procedure, while `waiting` is in front of it. Otherwise 0.
 static BEHIND: AtomicI32 = AtomicI32::new(0);
 
+#[derive(Default)]
 struct Connection {
-    address: SocketAddr,
-    reports: Sender<Report>,
-    thread: JoinHandle<()>,
+    /// To the thread that sends them. Dropping this ends it, though not at once.
+    reports: Option<Sender<Report>>,
+    /// That thread is the last. Any before it may still be ending.
+    threads: Vec<JoinHandle<()>>,
 }
 
-fn connection() -> MutexGuard<'static, Option<Connection>> {
+impl Connection {
+    fn is_alive(&self) -> bool {
+        self.reports.is_some() && self.threads.last().is_some_and(|last| !last.is_finished())
+    }
+}
+
+fn connection() -> MutexGuard<'static, Connection> {
     CONNECTION.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -176,8 +190,8 @@ unsafe extern "system" fn waiting(
             // If someone is in front of us, we stay. It only means we can't unload.
             unsafe { stop_waiting(window) };
             enable();
-            connect_to_port(wparam.0 as u16);
-            LRESULT(0)
+            connect_to_port(wparam.0 as u16, lparam.0 != 0);
+            LRESULT(LINKED)
         }
         UNLOAD => {
             unload();
@@ -189,19 +203,15 @@ unsafe extern "system" fn waiting(
     }
 }
 
-/// Report to the launcher at this port, instead of any we did until now.
-pub fn connect_to_port(port: u16) {
-    connect((Ipv4Addr::LOCALHOST, port).into());
+/// Report to the launcher at this port, if we have none or it has `replace`.
+pub fn connect_to_port(port: u16, replace: bool) {
+    if replace || !connection().is_alive() {
+        connect((Ipv4Addr::LOCALHOST, port).into());
+    }
 }
 
 fn connect(address: SocketAddr) {
     let mut connection = connection();
-    if let Some(current) = &*connection
-        && current.address == address
-        && !current.thread.is_finished()
-    {
-        return;
-    }
     let (reports, queue) = channel();
     let _ = reports.send(Report::Hello {
         pid: std::process::id(),
@@ -213,13 +223,10 @@ fn connect(address: SocketAddr) {
         }
     });
     match thread {
-        // This ends the thread of any connection before.
         Ok(thread) => {
-            *connection = Some(Connection {
-                address,
-                reports,
-                thread,
-            });
+            connection.reports = Some(reports);
+            connection.threads.retain(|thread| !thread.is_finished());
+            connection.threads.push(thread);
         }
         Err(error) => unsafe { log_message(&format!("Failed to start reporting: {error}")) },
     }
@@ -229,16 +236,29 @@ fn connect(address: SocketAddr) {
 
 /// Queue a report. Does nothing if there's no launcher, or it has gone.
 pub fn report(report: Report) {
-    if let Some(connection) = &*connection() {
-        let _ = connection.reports.send(report);
+    if let Some(reports) = &connection().reports {
+        let _ = reports.send(report);
     }
 }
 
 fn send(address: SocketAddr, reports: Receiver<Report>) -> std::io::Result<()> {
     let stream = TcpStream::connect(address)?;
     stream.set_write_timeout(Some(SEND_TIMEOUT))?;
+    // To hear that the launcher has gone. It never sends anything.
+    stream.set_read_timeout(Some(Duration::from_millis(1)))?;
     let mut stream = BufWriter::new(stream);
-    for report in &reports {
+    loop {
+        let report = match reports.recv_timeout(CHECK_INTERVAL) {
+            Ok(report) => report,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => match stream.get_mut().read(&mut [0]) {
+                Ok(0) => return Ok(()),
+                Err(error) if !matches!(error.kind(), TimedOut | WouldBlock) => {
+                    return Err(error);
+                }
+                _ => continue,
+            },
+        };
         serde_json::to_writer(&mut stream, &report)?;
         stream.write_all(b"\n")?;
         for report in reports.try_iter() {
@@ -247,7 +267,6 @@ fn send(address: SocketAddr, reports: Receiver<Report>) -> std::io::Result<()> {
         }
         stream.flush()?;
     }
-    Ok(())
 }
 
 /// Leave the client as if we'd never been in it. Only on its main thread. Does nothing if
@@ -277,12 +296,9 @@ pub fn unload() {
 /// Unload once nothing can be running our code.
 unsafe extern "system" fn finish(_: *mut c_void) -> u32 {
     // Taken first, so that the main thread doesn't have to wait for it.
-    let connection = connection().take();
-    if let Some(Connection {
-        reports, thread, ..
-    }) = connection
-    {
-        drop(reports);
+    let Connection { reports, threads } = std::mem::take(&mut *connection());
+    drop(reports);
+    for thread in threads {
         let _ = thread.join();
     }
     // Even with nothing of ours running, the main thread can be about to return from it.
