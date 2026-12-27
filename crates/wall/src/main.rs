@@ -362,6 +362,22 @@ impl Wall {
         if !wall.config.read(cx).settings.is_configured {
             wall.open_setup(window, cx);
         }
+        // Testing aid: with WALL_AUTOLAUNCH set, launch the selected account on startup
+        // so a client reaches the world without a GUI click (used for end-to-end runs).
+        if std::env::var_os("WALL_AUTOLAUNCH").is_some() {
+            let i = wall
+                .config
+                .read(cx)
+                .settings
+                .selected_account
+                .unwrap_or(0);
+            if i < wall.accounts.len() {
+                wall.ticked.insert(i);
+                wall.launch();
+            } else {
+                eprintln!("WALL_AUTOLAUNCH: no account at index {i}");
+            }
+        }
         wall
     }
 
