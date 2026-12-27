@@ -5886,10 +5886,12 @@ name = "wall"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "block2 0.6.2",
  "dispatch2",
  "futures",
  "libalembic",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",

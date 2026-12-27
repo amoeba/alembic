@@ -73,12 +73,7 @@ fn announce(
         port: server.port.clone(),
         username: username.clone(),
     };
-    frames.lock().unwrap().insert(
-        pid,
-        Captured {
-            size: WORLD_SIZE,
-        },
-    );
+    frames.lock().unwrap().insert(pid, Captured::blank(WORLD_SIZE));
     let _ = events.unbounded_send(Event::Launched(pid, key));
     let _ = events.unbounded_send(Event::Appeared(pid));
     let characters = ["Archer", "Mage", "Mule", "Old mule"]
