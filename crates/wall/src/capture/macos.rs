@@ -1,6 +1,8 @@
 //! Captures the clients' windows with ScreenCaptureKit, which works while they're
 //! behind other windows. The frames stay on the GPU.
 
+mod title_bar;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -129,6 +131,8 @@ define_class!(
 
 struct Capture {
     window: u32,
+    /// How much of the top of the window to leave out.
+    title_bar: f64,
     stream: Retained<SCStream>,
     output: Retained<Output>,
     health: Health,
@@ -156,7 +160,8 @@ struct Found(Vec<(u32, Retained<SCWindow>)>);
 unsafe impl Send for Found {}
 
 /// Start capturing every client window. Send the PID being played, or None for the
-/// wall, to the returned channel.
+/// wall, to the returned channel. `title_bar` is the height of ours, for windows whose own
+/// we can't work out.
 pub fn start(
     title_bar: f64,
     frames: Frames,
@@ -186,6 +191,10 @@ pub fn start(
                         frames.lock().unwrap().remove(&pid);
                     }
                     for (pid, window) in found {
+                        let title_bar = captures.get(&pid).map_or_else(
+                            || title_bar::height(&window).unwrap_or(title_bar),
+                            |capture| capture.title_bar,
+                        );
                         let frame = unsafe { window.frame() };
                         let size = (frame.size.width, frame.size.height - title_bar);
                         if size.0 < 1.0 || size.1 < 1.0 {
@@ -199,7 +208,7 @@ pub fn start(
                             .size = size;
                         let wanted = (size, playing == Some(pid));
                         if let Some(capture) = captures.get_mut(&pid) {
-                            configure(capture, title_bar, wanted);
+                            configure(capture, wanted);
                         } else if let Some(capture) =
                             open(pid, &window, title_bar, wanted, &frames, &events)
                         {
@@ -224,7 +233,7 @@ pub fn start(
                     autoreleasepool(|_| {
                         for (pid, capture) in &mut captures {
                             let wanted = (capture.configured.0, playing == Some(*pid));
-                            configure(capture, title_bar, wanted);
+                            configure(capture, wanted);
                         }
                     });
                 }
@@ -294,10 +303,10 @@ fn configuration(
     }
 }
 
-fn configure(capture: &mut Capture, title_bar: f64, wanted: ((f64, f64), bool)) {
+fn configure(capture: &mut Capture, wanted: ((f64, f64), bool)) {
     if capture.refused.swap(false, Ordering::Relaxed) || capture.configured != wanted {
         capture.configured = wanted;
-        let configuration = configuration(title_bar, wanted);
+        let configuration = configuration(capture.title_bar, wanted);
         let refused = capture.refused.clone();
         let done = RcBlock::new(move |error: *mut NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
@@ -359,6 +368,7 @@ fn open(
         )));
         Some(Capture {
             window: window.windowID(),
+            title_bar,
             stream,
             output,
             health,
@@ -373,7 +383,11 @@ fn open(
 /// (cheap, it's refcounted) and hands it to gpui's `surface()` element.
 pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {
     use gpui::prelude::*;
-    let frame = frames.lock().unwrap().get(&pid).and_then(|c| c.frame.clone())?;
+    let frame = frames
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .and_then(|c| c.frame.clone())?;
     Some(
         gpui::surface(frame.buffer)
             .object_fit(gpui::ObjectFit::Fill)
