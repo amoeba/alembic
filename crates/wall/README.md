@@ -33,19 +33,13 @@ In each prefix it picks the final (2016) client over older copies, and it uses t
 
 ### The client list
 
-The sidebar lists every account on every server, plus any client that was started elsewhere. Click a running client to play it, or click stopped accounts to pick them and then launch them all, even across servers.
+The sidebar lists every account on every server, plus any client that was started elsewhere. Click a running client to play it, or click stopped accounts to pick them and then launch them all, even across servers. No client starts by itself, and you choose the character in the client.
 
 - **All, Running, Stopped** filter the list.
-- **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health, and shows or hides characters. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
+- **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
 - Click a group's heading to fold it.
 
 This only changes the sidebar: the wall always shows every running client, and the number beside a client is its tile's. Your choices are saved in `wall.json`, next to Alembic's `state.json`.
-
-### Characters
-
-Once a client you launched reaches the login screen, the launcher remembers the characters on that account and lists them under it. Click one to have it logged in whenever you launch the account, and click it again to go back to choosing by hand.
-
-They're saved in `characters.json`, next to Alembic's `state.json`. It's safe to delete.
 
 ### Fake clients
 
@@ -61,7 +55,7 @@ Each one draws the input it gets: a crosshair where it thinks the mouse is, the 
 
 On Linux they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see the messages they get instead. Holding the right button does start mouse look.
 
-Their characters, and how you set up the client list, are remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
+How you set up the client list is remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
 
 ### The test client
 
@@ -96,7 +90,7 @@ On X11, unlike Wayland, mouse look stops at the edge of the screen.
 - **Video:** ScreenCaptureKit captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU. It takes at most 60 frames a second from a client, even on faster displays.
 - **Input:** `cork relay` runs in the same Wine prefix and sends clients window messages, which is where the client gets all of its mouse and keyboard input. Clients don't need to be focused, and nothing is injected for this.
   The status bar shows whether the relay is connected. If it stops, clients keep running but the launcher can't see or control them. It's started again by itself, unless it never got going or stopped within 10 seconds. Then **Restart** in the status bar tries again.
-- **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only. To log in, the launcher clicks the character, waits for the client to say it's selected, then clicks Enter. This works on idle clients.
+- **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only.
 - **Data from the game:** `cork launch --alembic-dll` injects Alembic's DLL, alongside any DLL chosen in Alembic. The DLL connects to a local port that the launcher passes in `ALEMBIC_LINK`, and sends the reports in `libalembic/src/link.rs`. For the final (2016) `acclient.exe` only.
 - **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is.
 

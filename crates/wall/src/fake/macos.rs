@@ -35,7 +35,6 @@ use super::{BROKEN, settings};
 use crate::Event;
 use crate::backend::Backend;
 use crate::capture::{self, Captured, Frame, Frames};
-use crate::login::{self, ENTER};
 use crate::message::*;
 
 const ACTIVE_FRAME: Duration = Duration::from_micros(16_667);
@@ -47,6 +46,11 @@ const WINDOW_TIME: Duration = Duration::from_millis(900);
 
 const LOGIN_SIZE: (f64, f64) = (800.0, 600.0);
 const WORLD_SIZE: (f64, f64) = (1024.0, 768.0);
+/// The login screen's list of characters, and its Enter button.
+const LIST_X: f64 = 122.0;
+const LIST_TOP: f64 = 212.0;
+const LIST_HEIGHT: f64 = 322.0;
+const ENTER: (f64, f64) = (343.0, 392.0);
 const ENTER_RADIUS: f64 = 78.0;
 /// From pressing Enter to being in the world.
 const ENTER_TIME: Duration = Duration::from_millis(1200);
@@ -106,6 +110,23 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
             let _ = launch.send(Command::Launch(accounts));
         }),
     }
+}
+
+/// The characters from top to bottom: by name, then those being deleted.
+fn rows(state: &ClientState) -> Vec<&Character> {
+    let mut rows: Vec<&Character> = state.characters.iter().collect();
+    rows.sort_by(|a, b| (a.deleting, &a.name).cmp(&(b.deleting, &b.name)));
+    rows
+}
+
+fn row_height(state: &ClientState) -> f64 {
+    LIST_HEIGHT / f64::from(state.slots)
+}
+
+/// The middle of a row.
+fn row_center(state: &ClientState, row: usize) -> (f64, f64) {
+    let height = row_height(state);
+    (LIST_X, LIST_TOP + (row as f64 + 0.5) * height)
 }
 
 struct World {
@@ -368,9 +389,9 @@ impl Client {
     fn click_login(&mut self) {
         let (x, y) = self.mouse;
         let state = self.state();
-        for (i, character) in login::rows(&state).into_iter().enumerate() {
-            let (center, middle) = login::row_center(&state, i);
-            if (x - center).abs() < 80.0 && (y - middle).abs() < login::row_height(&state) / 2.0 {
+        for (i, character) in rows(&state).into_iter().enumerate() {
+            let (center, middle) = row_center(&state, i);
+            if (x - center).abs() < 80.0 && (y - middle).abs() < row_height(&state) / 2.0 {
                 self.selected = character.id;
             }
         }
@@ -603,9 +624,9 @@ impl Client {
         canvas.text(&self.name, 60.0, 90.0, 44.0, 0.95);
         canvas.text("Character select", 60.0, 150.0, 20.0, 0.6);
         let state = self.state();
-        let height = login::row_height(&state);
-        for (i, character) in login::rows(&state).into_iter().enumerate() {
-            let (x, y) = login::row_center(&state, i);
+        let height = row_height(&state);
+        for (i, character) in rows(&state).into_iter().enumerate() {
+            let (x, y) = row_center(&state, i);
             let shade = if character.id == self.selected {
                 0.45
             } else {
@@ -826,30 +847,6 @@ mod tests {
             wparam,
             lparam,
         });
-    }
-
-    /// The launcher's login clicks against the fake login screen.
-    #[test]
-    fn logs_in_the_chosen_character() {
-        let mut client = Client::new(1, "Test".into());
-        let mule = client.characters[2].clone();
-        let mut now = Instant::now();
-        let mut login = login::Login::new(mule.clone(), now);
-        for _ in 0..40 {
-            now += login::STEP;
-            client.step(now);
-            match login.step(&client.state(), now) {
-                login::Step::Send(id, wparam, lparam) => send(&mut client, id, wparam, lparam),
-                login::Step::Wait => {}
-                login::Step::Done => {
-                    assert_eq!(client.size, WORLD_SIZE);
-                    assert_eq!(client.state().selected(), Some(&mule));
-                    return;
-                }
-                login::Step::Failed(error) => panic!("{error}"),
-            }
-        }
-        panic!("never got into the world");
     }
 
     #[test]

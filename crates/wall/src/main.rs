@@ -8,7 +8,6 @@ mod fake;
 mod http;
 mod input;
 mod link;
-mod login;
 #[cfg(target_os = "macos")]
 mod menu;
 mod message;
@@ -33,7 +32,7 @@ use gpui::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, Render, SharedString, Window,
     WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
-use libalembic::characters::{AccountKey, ClientState, KnownCharacters, Screen};
+use libalembic::characters::{AccountKey, ClientState, Screen};
 use libalembic::link::{Report, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
@@ -42,7 +41,6 @@ use backend::{Backend, Configure, Launch, Reconnect, Watch};
 use capture::Frames;
 use config::{Config, Sources};
 use input::{Input, Viewport};
-use login::{Login, Step};
 use pages::{ChatLog, Page};
 use sidebar::View;
 use titlebar::Frame;
@@ -54,6 +52,8 @@ const SIDEBAR: f32 = 280.0;
 const GAP: f32 = 12.0;
 const LABEL: f32 = 24.0;
 const ZOOM: Duration = Duration::from_millis(200);
+/// How often to look for changes that nothing tells us about.
+const TICK: Duration = Duration::from_millis(250);
 /// The widest a tile gets, however much room there is. Clients only get big when played.
 /// Three fit side by side in a window of the default size.
 const TILE_WIDTH: f32 = 312.0;
@@ -249,9 +249,6 @@ struct Wall {
     active: bool,
     /// Whether the title bar is pressed, but hasn't been dragged yet.
     grabbed: bool,
-    known: KnownCharacters,
-    /// Clients being logged in.
-    logins: HashMap<u32, Login>,
     playing: Option<u32>,
     /// The client zooming in or out, when that started, and where it started from.
     zoom: Option<(u32, Instant, f32)>,
@@ -266,7 +263,7 @@ struct Wall {
 
 impl Wall {
     fn new(
-        memory: Memory,
+        list: View,
         backend: Backend,
         frames: Frames,
         mut events: UnboundedReceiver<Event>,
@@ -306,12 +303,8 @@ impl Wall {
 
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(login::STEP).await;
+                cx.background_executor().timer(TICK).await;
                 let updated = this.update(cx, |wall, cx| {
-                    if !wall.logins.is_empty() {
-                        wall.step_logins();
-                        cx.notify();
-                    }
                     // Nothing else redraws the status bar once frames stop coming.
                     if wall.playing.is_some() && wall.stats.tick(Instant::now()) {
                         cx.notify();
@@ -372,7 +365,7 @@ impl Wall {
             servers: Vec::new(),
             accounts: Vec::new(),
             ticked: HashSet::new(),
-            view: memory.view,
+            view: list,
             view_open: false,
             frames,
             #[cfg(target_os = "macos")]
@@ -393,8 +386,6 @@ impl Wall {
             looking: HashSet::new(),
             active: window.is_window_active(),
             grabbed: false,
-            known: memory.known,
-            logins: HashMap::new(),
             playing: None,
             zoom: None,
             stats: Stats::default(),
@@ -411,22 +402,6 @@ impl Wall {
         wall.refresh(cx);
         if !wall.config.read(cx).settings.is_configured {
             wall.open_setup(window, cx);
-        }
-        // Testing aid: with WALL_AUTOLAUNCH set, launch the selected account on startup
-        // so a client reaches the world without a GUI click (used for end-to-end runs).
-        if std::env::var_os("WALL_AUTOLAUNCH").is_some() {
-            let i = wall
-                .config
-                .read(cx)
-                .settings
-                .selected_account
-                .unwrap_or(0);
-            if i < wall.accounts.len() {
-                wall.ticked.insert(i);
-                wall.launch();
-            } else {
-                eprintln!("WALL_AUTOLAUNCH: no account at index {i}");
-            }
         }
         wall
     }
@@ -483,7 +458,6 @@ impl Wall {
                 self.clients.remove(&pid);
                 self.keys.remove(&pid);
                 self.states.remove(&pid);
-                self.logins.remove(&pid);
                 self.statuses.remove(&pid);
                 self.chat.remove(pid);
                 self.looking.remove(&pid);
@@ -511,10 +485,6 @@ impl Wall {
                 }
             }
             Event::Launched(pid, key) => {
-                if let Some(character) = self.known.login(&key) {
-                    self.logins
-                        .insert(pid, Login::new(character.clone(), Instant::now()));
-                }
                 // It can have been picked again while it was starting.
                 let (servers, accounts) = (&self.servers, &self.accounts);
                 self.ticked.retain(|i| {
@@ -524,11 +494,9 @@ impl Wall {
                     })
                 });
                 self.keys.insert(pid, key);
-                self.remember(pid);
             }
             Event::State(pid, state) => {
                 self.states.insert(pid, state);
-                self.remember(pid);
             }
             Event::Report(pid, Report::Status(Some(status))) => {
                 self.statuses.insert(pid, status);
@@ -564,38 +532,6 @@ impl Wall {
                 }
             }
             Event::Frame => {}
-        }
-    }
-
-    /// Remember a client's characters. We may learn its account before or after them.
-    fn remember(&mut self, pid: u32) {
-        if let (Some(key), Some(state)) = (self.keys.get(&pid), self.states.get(&pid))
-            && state.screen != Screen::Other
-        {
-            self.known.remember(key, &state.characters);
-        }
-    }
-
-    fn step_logins(&mut self) {
-        let now = Instant::now();
-        let mut failed = None;
-        // Until we hear from a client, it's like one that's starting.
-        let starting = ClientState::default();
-        self.logins.retain(|pid, login| {
-            let state = self.states.get(pid).unwrap_or(&starting);
-            match login.step(state, now) {
-                Step::Send(id, wparam, lparam) => self.input.send(*pid, id, wparam, lparam),
-                Step::Wait => {}
-                Step::Done => return false,
-                Step::Failed(error) => {
-                    failed = Some(error);
-                    return false;
-                }
-            }
-            true
-        });
-        if let Some(error) = failed {
-            self.handle(Event::Failed(error));
         }
     }
 
@@ -699,11 +635,8 @@ impl Wall {
         (self.launch)(accounts);
     }
 
-    /// The character being played, or that it's on its way.
+    /// The character being played.
     fn character(&self, pid: u32) -> Option<String> {
-        if self.logins.contains_key(&pid) {
-            return Some("logging in…".into());
-        }
         let state = self.states.get(&pid)?;
         (state.screen == Screen::World)
             .then(|| state.selected().map(|character| character.name.clone()))?
@@ -1089,12 +1022,6 @@ impl Render for Wall {
     }
 }
 
-/// What the wall remembers, other than Alembic's settings.
-struct Memory {
-    known: KnownCharacters,
-    view: View,
-}
-
 fn sources() -> Sources {
     Sources {
         discover: scanner::discover,
@@ -1178,27 +1105,21 @@ fn bind_shortcuts(cx: &mut App) {
 fn main() -> Result<()> {
     let (sender, events) = unbounded();
     let frames = Frames::default();
-    let (config, memory, backend) = match parse_args(std::env::args().skip(1))? {
+    let (config, list, backend) = match parse_args(std::env::args().skip(1))? {
         Some(Fake { count, setup }) => {
             // Not saved, so fakes never mix with real clients.
-            let memory = Memory {
-                known: KnownCharacters::default(),
-                view: View::default(),
-            };
+            let list = View::default();
             let count = if setup { 0 } else { count };
             if !setup {
                 let _ = sender.unbounded_send(Event::Relay(RelayStatus::Connected));
             }
             let backend = fake::start(count, frames.clone(), sender);
-            (fake::config(!setup), memory, backend)
+            (fake::config(!setup), list, backend)
         }
         None => {
-            let memory = Memory {
-                known: KnownCharacters::load()?,
-                view: View::load(&get_state_dir()?.join("wall.json")),
-            };
+            let list = View::load(&get_state_dir()?.join("wall.json"));
             let backend = Backend::real(platform::title_bar_height(), frames.clone(), sender)?;
-            (Config::load(sources())?, memory, backend)
+            (Config::load(sources())?, list, backend)
         }
     };
 
@@ -1224,7 +1145,7 @@ fn main() -> Result<()> {
             |window, cx| {
                 window.set_window_title("Alembic");
                 let view = platform::native_view(window);
-                cx.new(|cx| Wall::new(memory, backend, frames, events, view, window, cx))
+                cx.new(|cx| Wall::new(list, backend, frames, events, view, window, cx))
             },
         )
         .expect("couldn't open the main window");
@@ -1288,13 +1209,10 @@ mod tests {
             }),
             reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
         };
-        let memory = Memory {
-            known: KnownCharacters::default(),
-            view: View::default(),
-        };
+        let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;
-            Wall::new(memory, backend, Frames::default(), events, None, window, cx)
+            Wall::new(list, backend, Frames::default(), events, None, window, cx)
         });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
@@ -1404,7 +1322,7 @@ mod tests {
             finish_zoom(wall);
             watched
         });
-        cx.executor().advance_clock(login::STEP);
+        cx.executor().advance_clock(TICK);
         cx.run_until_parked();
         assert_eq!(*watched.borrow(), [None]);
     }
@@ -1420,7 +1338,7 @@ mod tests {
             cx.notify();
             watched
         });
-        cx.executor().advance_clock(login::STEP);
+        cx.executor().advance_clock(TICK);
         cx.run_until_parked();
         assert_eq!(*watched.borrow(), [Some(2)]);
     }

@@ -227,13 +227,12 @@ impl Render for Wizard {
 mod tests {
     use futures::channel::mpsc::unbounded;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use libalembic::characters::KnownCharacters;
 
     use super::*;
     use crate::backend::Backend;
     use crate::capture::Frames;
     use crate::sidebar::View;
-    use crate::{Memory, Wall, fake, menu};
+    use crate::{Wall, fake, menu};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector);
@@ -255,13 +254,17 @@ mod tests {
             configure: Box::new(|_| {}),
             reconnect: Box::new(|| {}),
         };
-        let memory = Memory {
-            known: KnownCharacters::default(),
-            view: View::default(),
-        };
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;
-            Wall::new(memory, backend, Frames::default(), events, None, window, cx)
+            Wall::new(
+                View::default(),
+                backend,
+                Frames::default(),
+                events,
+                None,
+                window,
+                cx,
+            )
         });
         cx.run_until_parked();
         (wall, config, cx)
