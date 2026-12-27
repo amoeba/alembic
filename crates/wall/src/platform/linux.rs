@@ -4,7 +4,11 @@
 
 use gpui::{App, Window};
 
-/// There's no native handle to watch for raw input yet.
+/// The shortcuts to show in the status bar.
+pub const PLAYING_HINT: &str = "Ctrl+Alt+E wall   Ctrl+Alt+[ ] switch";
+pub const WALL_HINT: &str = "Ctrl+Alt+1–9 play";
+
+/// Input is watched through the window itself.
 pub type NativeView = ();
 
 pub fn native_view(_window: &Window) -> Option<NativeView> {

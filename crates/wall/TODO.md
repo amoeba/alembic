@@ -56,6 +56,17 @@ it could zoom back in to the last client.
       Find a proper fix.
 - [ ] Alembic has no app icon.
 
+### Known limits on X11
+
+Found by review, and not reproduced. None of these affect Wayland.
+
+- [ ] A modifier tapped around a click can reach the game before the click, because we only
+      hear about keys there, not mouse buttons (`Raw::Button`).
+- [ ] A key that a window manager grabs and then replays is taken for a repeat, so the game
+      doesn't get the press.
+- [ ] With an XIM input method, keys that it's slow to pass on, or keeps, can make the game
+      lose a key press or get another one instead.
+
 ### Test with the screen unlocked
 
 - [ ] Launching a client while playing another one. Clients now open in the background when

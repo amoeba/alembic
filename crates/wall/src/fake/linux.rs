@@ -1,7 +1,7 @@
 //! The Linux fake clients. Phase 1 stub: it announces a handful of clients so
 //! the wall shows populated-but-blank tiles (name, characters and vitals, no
-//! live picture yet). It doesn't simulate input or drawing; that waits for the
-//! real XComposite capture path.
+//! live picture yet). Set WALL_LOG to see the messages they get. The only one they
+//! act on is the right button, for mouse look.
 
 use std::sync::mpsc;
 
@@ -14,7 +14,7 @@ use super::settings;
 use crate::Event;
 use crate::backend::Backend;
 use crate::capture::{Captured, Frames};
-use crate::message::Message;
+use crate::message::{Message, WM_RBUTTONDOWN, WM_RBUTTONUP};
 
 /// The size a client's tile pretends to be, in its own pixels.
 const WORLD_SIZE: (f64, f64) = (1024.0, 768.0);
@@ -114,10 +114,26 @@ fn run(
     mut next_pid: u32,
 ) {
     let (servers, _) = settings();
+    let log = std::env::var_os("WALL_LOG").is_some();
     while let Ok(command) = commands.recv() {
         match command {
             Command::Watch(_) => {}
-            Command::Message(_) => {}
+            Command::Message(message) => {
+                if log {
+                    let Message {
+                        pid,
+                        id,
+                        wparam,
+                        lparam,
+                    } = message;
+                    eprintln!("{pid} got {id:#x} {wparam:#x} {lparam:#x}");
+                }
+                // Turn by dragging with the right button, as in the game.
+                if let WM_RBUTTONDOWN | WM_RBUTTONUP = message.id {
+                    let look = Report::MouseLook(message.id == WM_RBUTTONDOWN);
+                    let _ = events.unbounded_send(Event::Report(message.pid, look));
+                }
+            }
             Command::Launch(accounts) => {
                 for (server, account) in accounts {
                     next_pid += 40;

@@ -45,11 +45,16 @@ gpui_platform = { package = "xgpui-platform", version = "8.0.0", features = ["x1
 # Zero-copy GPU frames into gpui windows (Vulkan opaque-fd + timeline semaphore).
 xgpui-gpu-interop = { version = "0.9.0", features = ["wgpu"] }
 # XComposite capture of X11/Xwayland client windows, pure-Rust X protocol.
-x11rb = { version = "0.13", features = ["composite", "damage", "dri3", "xfixes"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "composite", "damage", "dri3", "xfixes", "xkb"] }
 # Raw multi-plane dma-buf import (AMD tiled+DCC modifiers), matching the ash the
 # re-exported wgpu-hal uses so vk:: types line up across the FFI boundary.
 ash = { version = "0.38", default-features = false }
 libc = "0.2"
+# Raw keys and mouse look, which gpui leaves out. The same versions as gpui's, whose
+# connection this shares.
+wayland-client = "0.31"
+xkbcommon = { version = "0.8", features = ["x11"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 [dev-dependencies]
 gpui = { package = "xgpui", version = "9.0.1", features = ["test-support"] }
