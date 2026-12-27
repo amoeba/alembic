@@ -146,5 +146,19 @@ Notable facts learned:
 
 Both big risks are now retired. **Remaining engineering (known-feasible, not yet done):** the zero-copy GPU path — DRI3 `BufferFromPixmap` → dma-buf fd → Vulkan external-memory import → feed an `xgpui-gpu-interop` slot — instead of the CPU `GetImage` readback this spike uses. Then: occlusion behavior under Xwayland (the ~1 Hz throttle — may force the gamescope fallback), multi-window, and the actual `wall` `Backend` port.
 
+## 5c. Linux build prerequisites (system packages)
+
+Beyond the Rust toolchain (rustup; needs a recent stable — edition 2024, built with 1.100), building `wall` on Linux needs these **Debian/Ubuntu** dev packages, which supply the unversioned `.so` symlinks the linker wants (xgpui's X11/Wayland windowing links `libxkbcommon`):
+
+```sh
+sudo apt install libxkbcommon-dev libxkbcommon-x11-dev
+```
+
+Already present on a typical desktop (and on this machine): `libx11-dev`, `libxcb1-dev`, `libssl-dev`. **Runtime** (GPU path) needs the Vulkan loader + a driver — `libvulkan1` + `mesa-vulkan-drivers` (RADV for AMD) — already installed here.
+
+**Deliberately NOT required** (don't install these — we use pure-Rust bindings): `libwayland-dev`, `libxcomposite-dev` / `libxdamage-dev` / `libxfixes-dev` (the capture spike speaks the X protocol directly via `x11rb`), and `libvulkan-dev` (`ash` dlopens `libvulkan.so.1` at runtime; wgpu needs no Vulkan headers). The build was confirmed to link with only the two `xkbcommon` packages added.
+
+Sandbox-only notes (not real system deps, irrelevant to a normal build): under the Sesh sandbox, `~/.cargo` is mounted read-only so builds here redirect `CARGO_HOME` to a writable dir; and GUI runs point at the Wayland/Xwayland socket explicitly (`WAYLAND_DISPLAY=wayland-0` / `DISPLAY=:0` with the mutter Xwayland xauth).
+
 ## 6. Sources
 Full source URLs are in the research threads behind this record (XComposite protocol & OBS `xcomposite-input.c`; Xwayland throttling bugs on KWin/Mutter; xdg-desktop-portal ScreenCast docs & `ext-image-copy-capture`; gamescope capture/streaming & headless bug #1984; gpui `surface.rs` macOS gate, blade-graphics README, `xgpui-gpu-interop` docs; `gpui-video-player`). Re-request the threads for the link list when writing up any spike.
