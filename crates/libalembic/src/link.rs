@@ -2,6 +2,7 @@
 //!
 //! The launcher listens on a local address and passes it to the client in
 //! `ADDRESS_VARIABLE`. The DLL connects to it and sends one `Report` per line, as JSON.
+//! The launcher sends `Command`s back the same way.
 //!
 //! Clients outlive launchers. So cork's relay, which every launcher starts anew, keeps
 //! sending `LINK` to the clients it finds, and a DLL whose launcher has gone connects to
@@ -31,11 +32,40 @@ pub fn injecting_event(pid: u32) -> String {
     format!("AlembicInjecting-{pid}")
 }
 
+/// The type of the server's message that has a tell in it.
+pub const TELL: u32 = 0x2bd;
+
+/// The longest line the launcher can have a client type. The game's own limit isn't known.
+pub const LONGEST_LINE: usize = 250;
+
+/// Whether the game takes this line of chat for a command. It would say others out loud.
+pub fn is_command(line: &str) -> bool {
+    line.starts_with(['@', '/'])
+        && line.trim().len() > 1
+        && line.chars().count() <= LONGEST_LINE
+        && !line.contains(char::is_control)
+}
+
+/// What the launcher tells the DLL.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+    /// Do what typing this into the chat window does. Only for lines that `is_command`
+    /// allows, and only while a character is in the world. Otherwise nothing happens.
+    /// There's no answer, as the game doesn't say whether it worked, except in chat.
+    Type(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Report {
     /// Always first: the client's (Windows) process ID.
-    Hello { pid: u32 },
+    Hello {
+        pid: u32,
+        /// Whether it takes `Command`s. Clients can still have a DLL from before it did.
+        #[serde(default)]
+        commands: bool,
+    },
     /// A line of text in the chat window, with the client's number for what kind it is.
     Chat { kind: u32, text: String },
     /// None when no character is in the world, and until the first of these is sent.
@@ -44,6 +74,9 @@ pub enum Report {
     /// Whether moving the mouse turns the camera instead of moving the pointer. Sent
     /// when it changes, and false at first. Meanwhile, the client needs `MOUSE_MOVED`.
     MouseLook(bool),
+    /// A whole message from the server, starting with its type. Only the types that the
+    /// launcher has a use for, which is `TELL`.
+    Message(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -112,11 +145,29 @@ mod tests {
         let json = r#"{"chat":{"kind":3,"text":"a\nb"}}"#;
         assert_eq!(serde_json::to_string(&chat).unwrap(), json);
         assert_eq!(serde_json::from_str::<Report>(json).unwrap(), chat);
+        // From a DLL that doesn't take commands.
+        let hello = Report::Hello {
+            pid: 32,
+            commands: false,
+        };
+        let old = r#"{"hello":{"pid":32}}"#;
+        assert_eq!(serde_json::from_str::<Report>(old).unwrap(), hello);
         let status = Report::Status(None);
         assert_eq!(
             serde_json::to_string(&status).unwrap(),
             r#"{"status":null}"#
         );
+    }
+
+    #[test]
+    fn only_commands_are_typed() {
+        for line in ["@lifestone", "/tell Bob, hi"] {
+            assert!(is_command(line), "{line}");
+        }
+        let long = format!("@tell Bob, {}", "a".repeat(LONGEST_LINE));
+        for line in ["", "@", "/ ", "lifestone", " @lifestone", "@a\n@b", &long] {
+            assert!(!is_command(line), "{line}");
+        }
     }
 
     #[test]

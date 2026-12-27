@@ -43,9 +43,9 @@ It ignores the game's other arguments.
 
 ## Injecting
 
-`examples/hooked.rs` is another stand-in, with nothing to look at. It has functions at the addresses that Alembic's DLL hooks in the game, and calls them as the game does, so the DLL works in it. It says something in chat every frame, and is in mouse look every other second.
+`examples/hooked.rs` is another stand-in, with nothing to look at. It has functions at the addresses that Alembic's DLL hooks in the game, and calls them as the game does, so the DLL works in it. It says something in chat every frame, and is in mouse look every other second. When it's made to type a command, it says so in chat and gets it back as a tell.
 
-`injection.py` uses it to put the DLL into a running client and take it out again many times, with the real relay. Use a **32-bit prefix** of its own, as a 64-bit one has something else at those addresses:
+`injection.py` uses it to put the DLL into a running client and take it out again many times, with the real relay. It also has it type commands. Use a **32-bit prefix** of its own, as a 64-bit one has something else at those addresses:
 
 ```sh
 cargo build --target i686-pc-windows-gnu -p cork -p dll -p testclient --bins --lib --example hooked

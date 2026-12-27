@@ -1,12 +1,14 @@
 //! Reports to a launcher. See `libalembic::link`.
 //!
 //! The hooks run on the game's main thread, so they only queue reports. A thread of
-//! our own sends them. Nothing here may panic, as that would take the game down.
+//! our own sends them, and queues the launcher's commands for the main thread. Nothing
+//! here may panic, as that would take the game down.
 //!
 //! We're either in the client from the start, before its main thread runs, or injected
 //! into one that's running. Then only its main thread can safely change its code, so we
 //! first step in front of its window procedure, and wait there for the launcher's `LINK`.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::ErrorKind::{TimedOut, WouldBlock};
 use std::io::{BufWriter, Read, Write};
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use libalembic::injector::is_known_client;
-use libalembic::link::{ADDRESS_VARIABLE, LINK, LINKED, Report, UNLOAD, injecting_event};
+use libalembic::link::{ADDRESS_VARIABLE, Command, LINK, LINKED, Report, UNLOAD, injecting_event};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::FreeLibraryAndExitThread;
 use windows::Win32::System::Threading::{
@@ -39,8 +41,13 @@ use crate::logging::log_message;
 const WINDOW: usize = 0x0083_81A4;
 /// How long the launcher can take no reports before we give up on it.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-/// How often to check whether the launcher has gone, when there's nothing to report.
-const CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// How often to check for commands, and whether the launcher has gone, when there's
+/// nothing to report.
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// How much of a command to wait for the end of, and how many commands. A launcher that
+/// sends more has gone wrong.
+const LONGEST_COMMAND: usize = 0x10000;
+const MOST_COMMANDS: usize = 100;
 /// How often to check whether it's safe to unload.
 const UNLOAD_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -55,6 +62,8 @@ static CONNECTION: Mutex<Connection> = Mutex::new(Connection {
     reports: None,
     threads: Vec::new(),
 });
+/// From the launcher, for the main thread.
+static COMMANDS: Mutex<VecDeque<Command>> = Mutex::new(VecDeque::new());
 /// The client's window procedure, while `waiting` is in front of it. Otherwise 0.
 static BEHIND: AtomicI32 = AtomicI32::new(0);
 
@@ -229,6 +238,7 @@ fn connect(address: SocketAddr) {
     let (reports, queue) = channel();
     let _ = reports.send(Report::Hello {
         pid: std::process::id(),
+        commands: true,
     });
     // If we're being loaded, it won't run until DllMain returns.
     let thread = std::thread::Builder::new().spawn(move || {
@@ -255,31 +265,66 @@ pub fn report(report: Report) {
     }
 }
 
+/// What the launcher wants done next, if anything.
+pub fn next_command() -> Option<Command> {
+    commands().pop_front()
+}
+
+fn commands() -> MutexGuard<'static, VecDeque<Command>> {
+    COMMANDS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Queue the commands that have come, and keep the start of one that hasn't all come yet
+/// in `unread`. Returns whether the launcher is still there.
+fn receive(stream: &mut TcpStream, unread: &mut Vec<u8>) -> std::io::Result<bool> {
+    let mut bytes = [0; 1024];
+    match stream.read(&mut bytes) {
+        Ok(0) => return Ok(false),
+        Ok(count) => unread.extend(&bytes[..count]),
+        Err(error) if matches!(error.kind(), TimedOut | WouldBlock) => return Ok(true),
+        Err(error) => return Err(error),
+    }
+    while let Some(end) = unread.iter().position(|byte| *byte == b'\n') {
+        let line: Vec<u8> = unread.drain(..=end).collect();
+        match serde_json::from_slice(&line) {
+            Ok(command) => {
+                let mut commands = commands();
+                if commands.len() < MOST_COMMANDS {
+                    commands.push_back(command);
+                }
+            }
+            // It can be from a newer launcher. What it says can be private.
+            Err(_) => unsafe { log_message("Ignoring a command we don't know") },
+        }
+    }
+    if unread.len() > LONGEST_COMMAND {
+        return Err(std::io::Error::other("a command is too long"));
+    }
+    Ok(true)
+}
+
 fn send(address: SocketAddr, reports: Receiver<Report>) -> std::io::Result<()> {
     let stream = TcpStream::connect(address)?;
     stream.set_write_timeout(Some(SEND_TIMEOUT))?;
-    // To hear that the launcher has gone. It never sends anything.
+    // Reading only looks for what's there.
     stream.set_read_timeout(Some(Duration::from_millis(1)))?;
     let mut stream = BufWriter::new(stream);
+    let mut unread = Vec::new();
     loop {
-        let report = match reports.recv_timeout(CHECK_INTERVAL) {
-            Ok(report) => report,
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => match stream.get_mut().read(&mut [0]) {
-                Ok(0) => return Ok(()),
-                Err(error) if !matches!(error.kind(), TimedOut | WouldBlock) => {
-                    return Err(error);
+        match reports.recv_timeout(CHECK_INTERVAL) {
+            Ok(report) => {
+                for report in std::iter::once(report).chain(reports.try_iter()) {
+                    serde_json::to_writer(&mut stream, &report)?;
+                    stream.write_all(b"\n")?;
                 }
-                _ => continue,
-            },
-        };
-        serde_json::to_writer(&mut stream, &report)?;
-        stream.write_all(b"\n")?;
-        for report in reports.try_iter() {
-            serde_json::to_writer(&mut stream, &report)?;
-            stream.write_all(b"\n")?;
+                stream.flush()?;
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => {}
         }
-        stream.flush()?;
+        if !receive(stream.get_mut(), &mut unread)? {
+            return Ok(());
+        }
     }
 }
 

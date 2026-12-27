@@ -1,19 +1,26 @@
 //! What the wall can show other than the clients' pictures: everyone's vitals, and
 //! everyone's chat. Both come from Alembic's DLL.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use gpui::{
-    AnyElement, Context, IntoElement, ListAlignment, ListState, SharedString, div, list,
+    AnyElement, Context, IntoElement, ListAlignment, ListState, SharedString, Window, div, list,
     prelude::*, px, relative, rgb,
 };
-use libalembic::link::Vital;
+use libalembic::link::{LONGEST_LINE, Vital, is_command};
 
 use crate::wine::RelayStatus;
 use crate::{Client, Wall, ui};
 
 /// How many lines of chat to keep for each client.
 const LINES: usize = 1000;
+/// What to call the ways to travel, and the game's commands for them.
+const RECALLS: [(&str, &str); 4] = [
+    ("Lifestone", "@lifestone"),
+    ("Marketplace", "@marketplace"),
+    ("House", "@house recall"),
+    ("Hometown", "@allegiance hometown"),
+];
 const HEALTH: u32 = 0xd9534f;
 const STAMINA: u32 = 0xd9a441;
 const MANA: u32 = 0x4a86e8;
@@ -36,6 +43,8 @@ pub struct ChatLog {
     lines: VecDeque<Line>,
     /// Only show this client's.
     only: Option<u32>,
+    /// The last player to send each client a tell.
+    tellers: BTreeMap<u32, String>,
     /// Has to be told of every change to the lines shown.
     list: ListState,
 }
@@ -45,6 +54,7 @@ impl Default for ChatLog {
         Self {
             lines: VecDeque::new(),
             only: None,
+            tellers: BTreeMap::new(),
             // Stays at the newest line, unless scrolled up.
             list: ListState::new(0, ListAlignment::Bottom, px(200.0)),
         }
@@ -67,6 +77,11 @@ impl ChatLog {
         }
     }
 
+    /// A client got a tell from this player.
+    pub fn told(&mut self, pid: u32, name: String) {
+        self.tellers.insert(pid, name);
+    }
+
     #[cfg(test)]
     pub fn has(&self, pid: u32) -> bool {
         self.lines.iter().any(|line| line.pid == pid)
@@ -74,6 +89,7 @@ impl ChatLog {
 
     /// Forget a client, whose PID could be another's next time.
     pub fn remove(&mut self, pid: u32) {
+        self.tellers.remove(&pid);
         // One by one, to keep our place in the lines that stay.
         for i in (0..self.lines.len()).rev() {
             if self.lines[i].pid == pid {
@@ -265,8 +281,7 @@ impl Wall {
             ui::pill(("chat-of", only.unwrap_or(0) as usize), self.chat.only == only)
                 .child(label)
                 .on_click(cx.listener(move |wall, _, _, cx| {
-                    wall.chat.show_only(only);
-                    cx.notify();
+                    wall.show_chat_of(only, cx);
                 }))
         });
         let lines = if self.chat.shown().next().is_none() {
@@ -295,7 +310,118 @@ impl Wall {
                     .children(choices),
             )
             .child(div().flex_1().min_h_0().child(lines))
+            .children(self.typing_bar(cx))
             .into_any_element()
+    }
+
+    /// Another character may be next, who shouldn't answer for this one.
+    pub fn forget_teller(&mut self, pid: u32) {
+        self.chat.tellers.remove(&pid);
+        self.drop_draft |= self.chat.only == Some(pid);
+    }
+
+    fn show_chat_of(&mut self, only: Option<u32>, cx: &mut Context<Self>) {
+        if self.chat.only != only {
+            self.chat.show_only(only);
+            // It was for another client.
+            self.line.update(cx, |line, cx| line.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether there's a client to type into, and a place to do it.
+    pub fn can_type(&self) -> bool {
+        self.page == Page::Chat && self.playing.is_none() && self.chat.only.is_some()
+    }
+
+    /// Type a command into a client. Returns whether it could be.
+    fn type_into(&mut self, pid: u32, line: &str) -> bool {
+        let client = self.clients.get(&pid);
+        let error = if !is_command(line) {
+            format!(
+                "Commands start with @ or /, and have up to {LONGEST_LINE} characters. \
+                 To talk to everyone nearby, use @say"
+            )
+        } else if client.is_none_or(|client| client.links.is_empty()) {
+            format!("{}: doesn't have Alembic's DLL", self.name(pid))
+        } else if client.is_none_or(|client| client.status.is_none()) {
+            format!("{}: isn't in the world", self.name(pid))
+        } else if let Err(error) = (self.type_line)(pid, line.into()) {
+            format!("{}: {error:#}", self.name(pid))
+        } else {
+            self.error = None;
+            return true;
+        };
+        self.error = Some(error.into());
+        false
+    }
+
+    /// Type what's in the text field into the client picked.
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
+        let line = self.line.read(cx).text().trim().to_string();
+        if let Some(pid) = self.chat.only
+            && !line.is_empty()
+            && self.type_into(pid, &line)
+        {
+            self.line.update(cx, |line, cx| line.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Get ready to answer the last player who sent this client a tell.
+    fn reply(&mut self, pid: u32, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_chat_of(Some(pid), cx);
+        self.line.update(cx, |line, cx| {
+            line.set_text(&format!("@tell {name}, "), cx);
+            line.focus(window, cx);
+        });
+    }
+
+    /// Players to answer, and if a client is picked, recalls and somewhere to type.
+    fn typing_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let tellers = self.chat.tellers.iter();
+        let replies: Vec<_> = tellers
+            .filter(|(pid, _)| self.chat.shows(**pid))
+            .map(|(pid, name)| {
+                let (pid, name) = (*pid, name.clone());
+                let label = match self.chat.only {
+                    Some(_) => format!("Reply to {name}"),
+                    None => format!("{}: reply to {name}", self.numbered_name(pid)),
+                };
+                ui::pill(("reply", pid as usize), false)
+                    .child(label)
+                    .on_click(cx.listener(move |wall, _, window, cx| {
+                        wall.reply(pid, &name, window, cx);
+                    }))
+            })
+            .collect();
+        if self.chat.only.is_none() && replies.is_empty() {
+            return None;
+        }
+        let recalls = self.chat.only.into_iter().flat_map(|pid| {
+            RECALLS.iter().enumerate().map(move |(i, recall)| (pid, i, recall))
+        });
+        let recalls = recalls.map(|(pid, i, (label, command))| {
+            ui::pill(("recall", i), false)
+                .child(*label)
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    wall.type_into(pid, command);
+                    cx.notify();
+                }))
+        });
+        let pills = div().flex().flex_wrap().gap_1().children(recalls);
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .border_t_1()
+                .border_color(rgb(ui::BORDER))
+                .child(pills.children(replies))
+                .when(self.chat.only.is_some(), |bar| bar.child(self.line.clone())),
+        )
     }
 
     fn chat_line(&self, i: usize) -> AnyElement {
