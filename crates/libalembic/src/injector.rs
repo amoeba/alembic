@@ -298,6 +298,18 @@ pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
     Ok(())
 }
 
+/// It didn't load the DLL in time, but still could.
+#[derive(Debug)]
+pub struct LoadTimeout;
+
+impl std::fmt::Display for LoadTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The client is taking too long to load the DLL")
+    }
+}
+
+impl std::error::Error for LoadTimeout {}
+
 /// How long a process gets to load a DLL, in milliseconds.
 const LOAD_TIME: u32 = 60_000;
 
@@ -402,7 +414,7 @@ pub fn inject_into_process(
     if waited != WAIT_OBJECT_0 {
         // The thread may still read it.
         std::mem::forget(guard);
-        anyhow::bail!("The client didn't load the DLL in time");
+        return Err(LoadTimeout.into());
     }
 
     // Get the exit code (which is the base address of the loaded DLL)

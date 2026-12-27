@@ -1,7 +1,6 @@
 //! What the window needs from the outside world, so that it can be faked.
 
 use std::cell::{OnceCell, RefCell};
-use std::net::SocketAddr;
 use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
@@ -10,7 +9,7 @@ use libalembic::settings::{Account, ClientConfigType, ServerInfo};
 
 use crate::Event;
 use crate::capture::{self, Frames};
-use crate::link;
+use crate::link::{self, Links};
 use crate::message::Message;
 use crate::wine::{self, Relay, RelayStatus};
 
@@ -38,16 +37,16 @@ pub struct Backend {
     pub inject: Inject,
 }
 
-/// The game client in use, and the relay in its Wine prefix.
-#[derive(Default)]
+/// The game client in use, and what connects us to the ones in its Wine prefix.
 struct Current {
+    links: Links,
     client: Option<WineClientConfig>,
     relay: Option<Relay>,
 }
 
 impl Current {
     /// Replace the relay, if there is one.
-    fn connect(&mut self, address: SocketAddr, events: &UnboundedSender<Event>) {
+    fn connect(&mut self, events: &UnboundedSender<Event>) {
         self.relay = None;
         let tell = |status| {
             let _ = events.unbounded_send(Event::Relay(status));
@@ -57,7 +56,7 @@ impl Current {
         };
         // Before it starts, since it reports the rest itself.
         tell(RelayStatus::Starting);
-        match Relay::start(client, address, events.clone()) {
+        match Relay::start(client, self.links.address, events.clone()) {
             Ok(relay) => self.relay = Some(relay),
             Err(error) => {
                 tell(RelayStatus::Stopped);
@@ -74,9 +73,11 @@ impl Backend {
         frames: Frames,
         events: UnboundedSender<Event>,
     ) -> anyhow::Result<Self> {
-        let links = link::listen(events.clone())?;
-        let address = links.address;
-        let current = Rc::new(RefCell::new(Current::default()));
+        let current = Rc::new(RefCell::new(Current {
+            links: link::listen(events.clone())?,
+            client: None,
+            relay: None,
+        }));
         let capture = OnceCell::new();
         Ok(Self {
             send: Box::new({
@@ -106,9 +107,10 @@ impl Backend {
                     };
                     // We may have given up on it, but we wouldn't see the clients.
                     if !current.relay.as_ref().is_some_and(Relay::is_running) {
-                        current.connect(address, &events);
+                        current.connect(&events);
                     }
-                    wine::launch(client, address, accounts, events.clone());
+                    let (address, live) = (current.links.address, current.links.live.clone());
+                    wine::launch(client, address, live, accounts, events.clone());
                 }
             }),
             inject: Box::new({
@@ -126,7 +128,7 @@ impl Backend {
                     if let Some(relay) = &current.relay {
                         relay.end_if_stuck();
                     }
-                    current.connect(address, &events);
+                    current.connect(&events);
                 }
             }),
             configure: Box::new(move |client| {
@@ -141,10 +143,16 @@ impl Backend {
                 if changed {
                     // The old relay's clients are out of reach now.
                     let _ = events.unbounded_send(Event::Disconnected { retrying: false });
-                    // PIDs are only unique within a prefix.
-                    links.close();
+                    // PIDs are only unique within a prefix, so don't mix the old clients
+                    // with the new. Nothing more comes from the ones before.
+                    match link::listen(events.clone()) {
+                        Ok(links) => current.links = links,
+                        Err(error) => {
+                            let _ = events.unbounded_send(Event::Failed(format!("{error:#}")));
+                        }
+                    }
                     let _ = events.unbounded_send(Event::ClientChanged);
-                    current.connect(address, &events);
+                    current.connect(&events);
                 }
             }),
         })

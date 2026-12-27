@@ -1,11 +1,11 @@
 //! Puts Alembic's DLL into running clients, and takes it out again.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use libalembic::injector::{inject_into_process, is_known_client};
+use libalembic::injector::{LoadTimeout, inject_into_process, is_known_client};
 use libalembic::link::{LINK, LINKED, UNLOAD, injecting_event};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HMODULE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
@@ -34,6 +34,9 @@ static TURNS: LazyLock<Mutex<HashMap<u32, Arc<Mutex<()>>>>> = LazyLock::new(Defa
 
 struct Handle(HANDLE);
 
+// Handles are only numbers, and any thread can use them.
+unsafe impl Send for Handle {}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
@@ -56,6 +59,10 @@ fn turn(pid: u32) -> Arc<Mutex<()>> {
 pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
     let turn = turn(pid);
     let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    ensure!(
+        !loading().contains(&pid),
+        "The client is still loading alembic.dll"
+    );
     let process = open(pid)?;
     let load = !is_loaded(&process)?;
     if load {
@@ -65,15 +72,15 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
         // Tells the DLL why it's there.
         let name = HSTRING::from(injecting_event(pid));
         let injecting = Handle(unsafe { CreateEventW(None, true, false, &name) }?);
-        let result = inject_into_process(process.0, path, None);
-        if result.is_err() {
-            // It could still load later.
-            std::mem::forget(injecting);
+        if let Err(error) = inject_into_process(process.0, path, None) {
+            if error.is::<LoadTimeout>() {
+                wait_for_load(pid, process, injecting);
+            }
+            return Err(error);
         }
-        result?;
     }
     let mut answer = 0;
-    unsafe {
+    let answered = unsafe {
         SendMessageTimeoutW(
             window,
             LINK,
@@ -84,6 +91,10 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
             Some(&mut answer),
         )
     };
+    if answered.0 == 0 {
+        // The relay keeps telling it our port, so it can still link later.
+        bail!("The client is busy or has closed. If it's busy, it reports once it isn't");
+    }
     if answer as isize == LINKED {
         return Ok(());
     }
@@ -99,6 +110,31 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
     )
 }
 
+/// Until a slow client has loaded the DLL or closed, keep the event that tells the DLL why
+/// it's there, and don't load another.
+fn wait_for_load(pid: u32, process: Handle, injecting: Handle) {
+    loading().insert(pid);
+    std::thread::spawn(move || {
+        let injecting = injecting;
+        while !has_closed(&process) && !is_loaded(&process).unwrap_or(false) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // It's listed a moment before it has started.
+        std::thread::sleep(Duration::from_secs(5));
+        drop(injecting);
+        loading().remove(&pid);
+    });
+}
+
+fn loading() -> MutexGuard<'static, HashSet<u32>> {
+    static LOADING: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
+    LOADING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn has_closed(process: &Handle) -> bool {
+    unsafe { WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
+}
+
 /// Take the DLL out of a client.
 pub fn eject(pid: u32, window: HWND) -> Result<()> {
     let turn = turn(pid);
@@ -110,8 +146,7 @@ fn remove(process: &Handle, window: HWND) -> Result<()> {
     let started = Instant::now();
     // Listing them can fail while the list changes.
     while is_loaded(process).unwrap_or(true) {
-        if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
-            // It has closed.
+        if has_closed(process) {
             break;
         }
         ensure!(

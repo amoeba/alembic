@@ -62,6 +62,7 @@ pub static Hook_WindowProc: Hook<fn_WindowProc> = Lazy::new(|| {
 /// The client only has one, for as long as it runs.
 static MANAGER: AtomicPtr<InputManager> = AtomicPtr::new(std::ptr::null_mut());
 static MOUSE_LOOK: AtomicBool = AtomicBool::new(false);
+static REPEAT: AtomicBool = AtomicBool::new(false);
 /// Whether the last input came from the launcher. Which window is in front doesn't tell:
 /// under Wine, the client's can still seem to be when another Mac app is.
 static REMOTE: AtomicBool = AtomicBool::new(false);
@@ -69,9 +70,9 @@ static REMOTE: AtomicBool = AtomicBool::new(false);
 /// launcher doesn't hear about mouse look.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
-/// Report mouse look again if it's on, as there's a new launcher to tell.
+/// Report mouse look again, as there's a new launcher to tell.
 pub fn repeat() {
-    MOUSE_LOOK.store(false, Ordering::Relaxed);
+    REPEAT.store(true, Ordering::Relaxed);
 }
 
 extern "thiscall" fn Hook_UseTime_Impl(This: *mut InputManager) {
@@ -84,7 +85,8 @@ extern "thiscall" fn Hook_UseTime_Impl(This: *mut InputManager) {
     }
     original(&Hook_UseTime).call(This);
     let mouse_look = unsafe { (*This).mouse_look } != 0 && TAKEN.load(Ordering::Relaxed);
-    if MOUSE_LOOK.swap(mouse_look, Ordering::Relaxed) != mouse_look {
+    let changed = MOUSE_LOOK.swap(mouse_look, Ordering::Relaxed) != mouse_look;
+    if REPEAT.swap(false, Ordering::Relaxed) || changed {
         link::report(Report::MouseLook(mouse_look));
     }
 }

@@ -220,10 +220,12 @@ fn parse_state(line: &str) -> Option<Event> {
     ))
 }
 
-/// Launch a client for each account, one after another. They report to `address`.
+/// Launch a client for each account, one after another, until `live` is false. They report
+/// to `address`.
 pub fn launch(
     client: WineClientConfig,
     address: SocketAddr,
+    live: Arc<AtomicBool>,
     accounts: Vec<(ServerInfo, Account)>,
     events: UnboundedSender<Event>,
 ) {
@@ -232,11 +234,16 @@ pub fn launch(
             if i > 0 {
                 std::thread::sleep(LAUNCH_INTERVAL);
             }
+            if !live.load(Ordering::SeqCst) {
+                return;
+            }
             let event = match launch_one(&client, address, server, account) {
                 Ok(pid) => Event::Launched(pid, AccountKey::new(server, account)),
                 Err(error) => Event::Failed(format!("{}: {error:#}", account.username)),
             };
-            let _ = events.unbounded_send(event);
+            if live.load(Ordering::SeqCst) {
+                let _ = events.unbounded_send(event);
+            }
         }
     });
 }

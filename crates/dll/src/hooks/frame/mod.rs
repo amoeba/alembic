@@ -56,7 +56,7 @@ fn report_status(last: &mut Option<Last>) {
         return;
     }
     let status = unsafe { game::status() };
-    if last.as_ref().and_then(|last| last.status.as_ref()) != status.as_ref() {
+    if last.as_ref().map(|last| &last.status) != Some(&status) {
         link::report(Report::Status(status.clone()));
     }
     *last = Some(Last {

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::net::{Shutdown, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -11,16 +12,20 @@ use libalembic::link::Report;
 
 use crate::Event;
 
-/// The clients that report to us.
+/// Where clients report to. Once this is dropped, nothing more comes from them.
 pub struct Links {
-    /// Where, to give to clients.
+    /// To give to clients.
     pub address: SocketAddr,
+    /// Whether this hasn't been dropped yet.
+    pub live: Arc<AtomicBool>,
     open: Arc<Mutex<HashMap<usize, TcpStream>>>,
 }
 
-impl Links {
-    /// Hang up on every client. They can still connect again.
-    pub fn close(&self) {
+impl Drop for Links {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::SeqCst);
+        // The listener only notices when someone connects.
+        let _ = TcpStream::connect(self.address);
         for client in self.open.lock().unwrap().values() {
             let _ = client.shutdown(Shutdown::Both);
         }
@@ -29,22 +34,29 @@ impl Links {
 
 /// Start listening.
 pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
+    // Different every time, as old clients may still try an old listener's.
+    static NEXT_LINK: AtomicUsize = AtomicUsize::new(0);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .context("Failed to listen for clients' reports")?;
-    let address = listener.local_addr()?;
-    let open = Arc::new(Mutex::new(HashMap::new()));
     let links = Links {
-        address,
-        open: open.clone(),
+        address: listener.local_addr()?,
+        live: Arc::new(AtomicBool::new(true)),
+        open: Arc::default(),
     };
+    let (live, open) = (links.live.clone(), links.open.clone());
     std::thread::spawn(move || {
-        for (link, client) in listener.incoming().flatten().enumerate() {
-            let (events, open) = (events.clone(), open.clone());
+        for client in listener.incoming().flatten() {
+            let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
             if let Ok(client) = client.try_clone() {
                 open.lock().unwrap().insert(link, client);
             }
+            // After that, so that dropping `Links` hangs up on this one or stops it here.
+            if !live.load(Ordering::SeqCst) {
+                return;
+            }
+            let (events, live, open) = (events.clone(), live.clone(), open.clone());
             std::thread::spawn(move || {
-                pass_on(link, client, &events);
+                pass_on(link, client, &events, &live);
                 open.lock().unwrap().remove(&link);
             });
         }
@@ -54,20 +66,23 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
 
 /// Pass on a client's reports until it disconnects, or sends something that isn't one, and
 /// then say that there won't be more.
-fn pass_on(link: usize, client: TcpStream, events: &UnboundedSender<Event>) {
+fn pass_on(link: usize, client: TcpStream, events: &UnboundedSender<Event>, live: &AtomicBool) {
+    let send = |event| {
+        if live.load(Ordering::SeqCst) {
+            let _ = events.unbounded_send(event);
+        }
+    };
     let mut reports = BufReader::new(client)
         .lines()
         .map_while(|line| serde_json::from_str(&line.ok()?).ok());
     let Some(Report::Hello { pid }) = reports.next() else {
         return;
     };
-    let _ = events.unbounded_send(Event::ReportsStarted(pid, link));
+    send(Event::ReportsStarted(pid, link));
     for report in reports {
-        if events.unbounded_send(Event::Report(pid, report)).is_err() {
-            return;
-        }
+        send(Event::Report(pid, report));
     }
-    let _ = events.unbounded_send(Event::ReportsEnded(pid, link));
+    send(Event::ReportsEnded(pid, link));
 }
 
 #[cfg(test)]
@@ -90,23 +105,31 @@ mod tests {
 
         let mut events = futures::executor::block_on_stream(events.take(3));
         let hello = events.next();
-        assert!(matches!(hello, Some(Event::ReportsStarted(32, 0))));
+        assert!(matches!(hello, Some(Event::ReportsStarted(32, _))));
         let Some(Event::Report(32, Report::Chat { kind: 5, text })) = events.next() else {
             panic!("not the chat");
         };
         assert_eq!(text, "Hi");
-        assert!(matches!(events.next(), Some(Event::ReportsEnded(32, 0))));
+        assert!(matches!(events.next(), Some(Event::ReportsEnded(32, _))));
     }
 
     #[test]
-    fn hangs_up() {
+    fn hears_nothing_once_dropped() {
         let (sender, events) = unbounded();
         let links = listen(sender).unwrap();
-        let mut client = TcpStream::connect(links.address).unwrap();
-        writeln!(client, r#"{{"hello":{{"pid":32}}}}"#).unwrap();
+        let address = links.address;
+        let hello = r#"{"hello":{"pid":32}}"#;
+        let mut client = TcpStream::connect(address).unwrap();
+        writeln!(client, "{hello}").unwrap();
         let mut events = futures::executor::block_on_stream(events);
-        assert!(matches!(events.next(), Some(Event::ReportsStarted(32, 0))));
-        links.close();
-        assert!(matches!(events.next(), Some(Event::ReportsEnded(32, 0))));
+        assert!(matches!(events.next(), Some(Event::ReportsStarted(32, _))));
+        drop(links);
+        // It hangs up, and nobody can connect again.
+        assert_eq!(std::io::Read::read(&mut client, &mut [0]).unwrap_or(0), 0);
+        if let Ok(mut late) = TcpStream::connect(address) {
+            let _ = writeln!(late, "{hello}");
+        }
+        // This ends once every thread has.
+        assert!(events.next().is_none());
     }
 }
