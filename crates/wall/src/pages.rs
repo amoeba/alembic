@@ -187,7 +187,7 @@ impl Wall {
                     div()
                         .debug_selector(move || format!("vital-bars-{pid}"))
                         .flex_1()
-                        .min_w(px(270.0))
+                        .min_w(px(350.0))
                         .max_w(px(480.0))
                         .flex()
                         .gap_4()
@@ -221,6 +221,8 @@ impl Wall {
         // We can have chat from clients that we've lost touch with.
         let mut pids: BTreeSet<u32> = self.clients.clone();
         pids.extend(self.chat.lines.iter().map(|line| line.pid));
+        // The one picked may have nothing to say, and then there has to be a way to see that.
+        pids.extend(self.chat.only);
         let choices = std::iter::once(None).chain(pids.into_iter().map(Some));
         let choices = choices.map(|only| {
             let label = only.map_or("Everyone".into(), |pid| self.numbered_name(pid));

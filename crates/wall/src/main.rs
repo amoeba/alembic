@@ -1591,6 +1591,14 @@ mod tests {
         // Losing the relay doesn't lose the chat.
         tell(cx, Event::Disconnected { retrying: false });
         assert!(cx.debug_bounds("chat-of-1").is_some());
+        // Nor the way to see that a silent client is the one picked.
+        wall.update(cx, |wall, _| wall.handle(Event::Appeared(3)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        click(cx, "chat-of-3");
+        tell(cx, Event::Disconnected { retrying: false });
+        assert!(cx.debug_bounds("chat-of-3").is_some());
+        click(cx, "chat-of-1");
         // But a client closing does, even with no relay to say so.
         tell(cx, Event::ReportsEnded(1));
         assert!(cx.debug_bounds("chat-of-1").is_none());
