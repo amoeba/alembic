@@ -425,9 +425,9 @@ fn bind(
     let imported = import_dmabuf(&engine.device, &buf).context("import dma-buf")?;
     let src_view = imported.create_view(&Default::default());
 
-    // The pixmap can be larger than the window: under mutter it has been seen a
-    // constant 100x174 bigger, as if it belonged to the frame window around the
-    // client. So find whose pixmap it is by size, and crop to the client in it.
+    // The pixmap can belong to a larger window around the client, like mutter's frame
+    // with its shadow and title bar. So find whose it is by size, and crop to the
+    // client in it.
     // (`title_bar_height()` is 0 on Linux, so the client area is the whole window.)
     let content = enclosing[0].inner;
     let owner = pixmap_owner(&enclosing, (buf.width, buf.height));
@@ -489,11 +489,18 @@ fn find_windows_inner() -> Result<Vec<(u32, XWindow)>> {
         };
         if let Ok(attrs) = conn.get_window_attributes(w)?.reply() {
             if attrs.map_state == x11rb::protocol::xproto::MapState::VIEWABLE {
-                out.push((pid, w));
+                keep_innermost(&mut out, pid, w);
             }
         }
     }
     Ok(out)
+}
+
+/// Note a client's window, given ancestors first. Mutter's frame windows copy the title
+/// of the client they're around, so the innermost window is the client itself.
+fn keep_innermost(found: &mut Vec<(u32, XWindow)>, pid: u32, window: XWindow) {
+    found.retain(|(other, _)| *other != pid);
+    found.push((pid, window));
 }
 
 /// The client-area size: window geometry minus the title bar. `None` if degenerate.
@@ -990,6 +997,15 @@ mod tests {
         assert_eq!(taps(1024, 640), [2, 1]);
         assert_eq!(taps(2560, 640), [4, 1]);
         assert_eq!(taps(10000, 100), [MAX_TAPS, 1]);
+    }
+
+    #[test]
+    fn captures_the_client_and_not_its_frame() {
+        let mut found = Vec::new();
+        for (pid, window) in [(7, 0xf1), (8, 0xf2), (8, 0xc2), (7, 0xc1)] {
+            keep_innermost(&mut found, pid, window);
+        }
+        assert_eq!(found, [(8, 0xc2), (7, 0xc1)]);
     }
 
     #[test]
