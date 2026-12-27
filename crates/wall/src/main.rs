@@ -219,10 +219,6 @@ impl Stats {
     }
 }
 
-/// How long we can lose touch with a client and still know that the same character is in the
-/// world. Leaving and entering as another takes longer.
-const SAME_CHARACTER: Duration = Duration::from_secs(5);
-
 /// Everything we know about a client, from the relay, its launch and Alembic's DLL. Any
 /// of them can be the first to tell us about it.
 #[derive(Default)]
@@ -241,9 +237,6 @@ struct Client {
     /// The connections from Alembic's DLL in it. There can be another for a moment when it
     /// connects again, and they can start and end in any order.
     links: HashSet<usize>,
-    /// When the last of them ended with a character in the world, who may still be, though we
-    /// don't hear of them leaving. None once we know, or it's been too long.
-    links_ended: Option<Instant>,
     /// Whether the DLL is on its way in or out.
     injecting: bool,
 }
@@ -350,9 +343,6 @@ impl Wall {
                         cx.notify();
                     }
                     if wall.relay.0 == RelayStatus::Starting && wall.can_restart_relay() {
-                        cx.notify();
-                    }
-                    if wall.expire_characters() {
                         cx.notify();
                     }
                     #[cfg(target_os = "linux")]
@@ -487,7 +477,6 @@ impl Wall {
     }
 
     fn handle(&mut self, event: Event) {
-        self.expire_characters();
         if self.log && !matches!(event, Event::Frame) {
             eprintln!("{event:?}");
         }
@@ -559,15 +548,21 @@ impl Wall {
                 self.client(pid).account = Some(key);
             }
             Event::State(pid, state) => {
+                // Alembic's DLL says so too, but can miss it while it's not connected.
+                let playing = |state: &ClientState| {
+                    (state.screen == Screen::World).then_some(state.selected)
+                };
+                let before = self.client(pid).state.as_ref().and_then(playing);
+                if before.is_some() && before != playing(&state) {
+                    self.forget_teller(pid);
+                }
                 self.client(pid).state = Some(state);
             }
             Event::Report(pid, Report::Status(status)) => {
-                let client = self.client(pid);
-                client.status = status;
-                client.links_ended = None;
-                if client.status.is_none() {
+                if status.is_none() {
                     self.forget_teller(pid);
                 }
+                self.client(pid).status = status;
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
                 self.chat.add(pid, &text);
@@ -594,12 +589,10 @@ impl Wall {
                 if !client.links.is_empty() {
                     return;
                 }
-                // It often connects again right away, with the same character. So what's being
-                // typed stays for a moment, to be sent then.
-                if client.status.take().is_some() {
-                    client.links_ended = Some(Instant::now());
-                }
-                (client.looking, client.injecting) = (false, false);
+                // What's being typed stays, as it often connects again right away. The relay
+                // says if the character leaves.
+                (client.status, client.looking) = (None, false);
+                client.injecting = false;
                 if !client.open {
                     self.forget_teller(pid);
                     self.chat.remove(pid);
@@ -635,21 +628,6 @@ impl Wall {
             }
             Event::Frame => {}
         }
-    }
-
-    /// Forget what was for characters who may have left while we'd lost touch. This has to be
-    /// as soon as that's so, to spare what's typed later. Returns whether there were any.
-    fn expire_characters(&mut self) -> bool {
-        let expired = |client: &Client| {
-            client.links_ended.is_some_and(|ended| ended.elapsed() > SAME_CHARACTER)
-        };
-        let clients = self.clients.iter().filter(|(_, client)| expired(client));
-        let clients: Vec<_> = clients.map(|(pid, _)| *pid).collect();
-        for pid in &clients {
-            self.client(*pid).links_ended = None;
-            self.forget_teller(*pid);
-        }
-        !clients.is_empty()
     }
 
     /// What we know about a client, from now on if it's news to us.
@@ -1898,33 +1876,29 @@ mod tests {
         assert_eq!(text(cx), "@tell Bob, hey");
         assert!(cx.debug_bounds("reply-1").is_some());
 
-        // Losing it again before it says who's there doesn't give it more time.
-        let ended = |cx: &mut VisualTestContext| {
-            wall.read_with(cx, |wall, _| wall.clients[&1].links_ended)
+        // The relay still says who's in the world.
+        let playing = |selected| {
+            let screen = Screen::World;
+            Event::State(1, ClientState { screen, selected, ..Default::default() })
         };
-        handle(cx, vec![Event::ReportsEnded(1, 1)]);
-        let first = ended(cx);
-        assert!(first.is_some());
-        handle(cx, vec![Event::ReportsStarted(1, 2), Event::ReportsEnded(1, 2)]);
-        assert_eq!(ended(cx), first);
-
-        // After a while it could be another character.
-        wall.update(cx, |wall, _| {
-            let ended = &mut wall.clients.get_mut(&1).unwrap().links_ended;
-            *ended = ended.unwrap().checked_sub(SAME_CHARACTER * 2);
-        });
-        cx.executor().advance_clock(TICK);
-        cx.run_until_parked();
+        handle(cx, vec![playing(Some(7)), Event::ReportsEnded(1, 1), playing(Some(7))]);
+        assert_eq!(text(cx), "@tell Bob, hey");
+        // Another character shouldn't answer for this one.
+        handle(cx, vec![Event::State(1, ClientState::default())]);
         assert_eq!(text(cx), "");
         assert!(cx.debug_bounds("reply-1").is_none());
 
-        // What's new since then stays.
+        // It can be behind the DLL, but what's new stays.
         cx.simulate_input("@loc");
         let message = tell::tests::tell("Ann", 0x5000_0002, "Hi");
         let told = Event::Report(1, Report::Message(message));
-        handle(cx, vec![Event::ReportsStarted(1, 3), told, in_world()]);
+        handle(cx, vec![Event::ReportsStarted(1, 2), told, in_world(), playing(Some(8))]);
         assert_eq!(text(cx), "@loc");
         assert!(cx.debug_bounds("reply-1").is_some());
+        // We can miss the login screen if the relay was down.
+        handle(cx, vec![playing(Some(9))]);
+        assert_eq!(text(cx), "");
+        assert!(cx.debug_bounds("reply-1").is_none());
     }
 
     #[gpui::test]
