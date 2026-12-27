@@ -1,0 +1,21 @@
+[package]
+name = "wall-dri3-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike: zero-copy X11 DRI3 dma-buf capture of a live window into a gpui window via xgpui-gpu-interop"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+gpui_platform = { version = "8.0.0", package = "xgpui-platform", features = ["x11", "wayland"] }
+xgpui = "9.0.1"
+xgpui-gpu-interop = { version = "0.9.0", features = ["wgpu"] }
+x11rb = { version = "0.13", features = ["composite", "damage", "dri3", "xfixes"] }
+# Same ash the re-exported wgpu-hal uses, so vk:: types match across the FFI
+# boundary for our raw multi-plane dma-buf import.
+ash = { version = "0.38", default-features = false }
+libc = "0.2"
+
+# Own workspace + lockfile, like crates/wall and the other spikes.
+[workspace]
