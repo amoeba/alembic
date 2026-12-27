@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use super::Running;
+use super::{Hook, Running, original};
 use crate::link;
 use crate::logging::log_message;
 
@@ -49,14 +49,14 @@ type fn_UseTime = extern "thiscall" fn(This: *mut InputManager);
 /// manager, so ours has to be handled here.
 type fn_WindowProc = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
-pub static Hook_UseTime: Lazy<GenericDetour<fn_UseTime>> = Lazy::new(|| {
+pub static Hook_UseTime: Hook<fn_UseTime> = Lazy::new(|| {
     let ori: fn_UseTime = unsafe { transmute(USE_TIME) };
-    unsafe { GenericDetour::new(ori, Hook_UseTime_Impl).unwrap() }
+    unsafe { GenericDetour::new(ori, Hook_UseTime_Impl) }
 });
 
-pub static Hook_WindowProc: Lazy<GenericDetour<fn_WindowProc>> = Lazy::new(|| {
+pub static Hook_WindowProc: Hook<fn_WindowProc> = Lazy::new(|| {
     let ori: fn_WindowProc = unsafe { transmute(WINDOW_PROC) };
-    unsafe { GenericDetour::new(ori, Hook_WindowProc_Impl).unwrap() }
+    unsafe { GenericDetour::new(ori, Hook_WindowProc_Impl) }
 });
 
 /// The client only has one, for as long as it runs.
@@ -82,7 +82,7 @@ extern "thiscall" fn Hook_UseTime_Impl(This: *mut InputManager) {
             Err(error) => unsafe { log_message(&format!("Failed to hook the mouse: {error}")) },
         }
     }
-    Hook_UseTime.call(This);
+    original(&Hook_UseTime).call(This);
     let mouse_look = unsafe { (*This).mouse_look } != 0 && TAKEN.load(Ordering::Relaxed);
     if MOUSE_LOOK.swap(mouse_look, Ordering::Relaxed) != mouse_look {
         link::report(Report::MouseLook(mouse_look));
@@ -113,7 +113,7 @@ extern "system" fn Hook_WindowProc_Impl(
         REMOTE.store(sent, Ordering::Relaxed);
     }
     if message != MOUSE_MOVED {
-        return Hook_WindowProc.call(window, message, wparam, lparam);
+        return original(&Hook_WindowProc).call(window, message, wparam, lparam);
     }
     let manager = MANAGER.load(Ordering::Relaxed);
     // There can be several of these between frames, so they have to add up. The

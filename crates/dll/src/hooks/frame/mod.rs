@@ -9,7 +9,7 @@ use libalembic::link::{Report, Status};
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 
-use super::Running;
+use super::{Hook, Running, original};
 use crate::{game, link};
 
 const INTERVAL: Duration = Duration::from_millis(250);
@@ -19,9 +19,9 @@ pub const USE_TIME: usize = 0x0041_1FA0;
 /// `bool Client::UseTime()`
 type fn_UseTime = extern "thiscall" fn(This: *mut c_void) -> bool;
 
-pub static Hook_UseTime: Lazy<GenericDetour<fn_UseTime>> = Lazy::new(|| {
+pub static Hook_UseTime: Hook<fn_UseTime> = Lazy::new(|| {
     let ori: fn_UseTime = unsafe { std::mem::transmute(USE_TIME) };
-    unsafe { GenericDetour::new(ori, Hook_UseTime_Impl).unwrap() }
+    unsafe { GenericDetour::new(ori, Hook_UseTime_Impl) }
 });
 
 struct Last {
@@ -40,7 +40,7 @@ pub fn repeat() {
 
 extern "thiscall" fn Hook_UseTime_Impl(This: *mut c_void) -> bool {
     let _running = Running::new();
-    let result = Hook_UseTime.call(This);
+    let result = original(&Hook_UseTime).call(This);
     // The game can run its loop from within itself, such as while showing a dialog.
     if let Ok(mut last) = LAST.try_lock() {
         report_status(&mut last);

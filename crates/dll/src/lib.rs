@@ -40,7 +40,7 @@ pub(crate) use windows::Win32::{
 
 fn on_attach() -> Result<(), anyhow::Error> {
     // A launcher that wants reports gets them instead of the desktop app.
-    if link::attach() {
+    if link::attach()? {
         return Ok(());
     }
 
@@ -50,7 +50,7 @@ fn on_attach() -> Result<(), anyhow::Error> {
     unsafe { crate::hooks::net::Hook_Network_RecvFrom.enable().unwrap() }
     unsafe { crate::hooks::net::Hook_Network_SendTo.enable().unwrap() }
     unsafe {
-        crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr
+        crate::hooks::original(&crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr)
             .enable()
             .unwrap()
     }
@@ -68,7 +68,7 @@ fn on_detach() -> anyhow::Result<()> {
     unsafe { crate::hooks::net::Hook_Network_RecvFrom.disable().unwrap() }
     unsafe { crate::hooks::net::Hook_Network_SendTo.disable().unwrap() }
     unsafe {
-        crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr
+        crate::hooks::original(&crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr)
             .disable()
             .unwrap()
     }
@@ -102,7 +102,13 @@ unsafe extern "system" fn DllMain(module: HANDLE, reason: u32, _reserved: *mut c
                 log_message("DllMain: DLL_PROCESS_ATTACH, initializing hooks");
                 match on_attach() {
                     Ok(_) => log_message("on_attach succeeded"),
-                    Err(error) => log_message(&format!("on_attach failed: {error}")),
+                    Err(error) => {
+                        log_message(&format!("on_attach failed: {error}"));
+                        if link::attached() {
+                            // There's nothing of ours in the client, so don't stay.
+                            return 0;
+                        }
+                    }
                 }
             }
             DLL_PROCESS_DETACH => {

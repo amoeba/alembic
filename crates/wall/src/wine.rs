@@ -5,6 +5,7 @@ mod log;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -253,12 +254,15 @@ fn launch_one(
         .args(["--account", &account.username])
         .args(["--password", &account.password]);
     // Clients work without our DLL. They just don't report anything.
-    if find_cork()?.with_file_name("alembic.dll").exists() {
+    let ours = find_cork()?.with_file_name("alembic.dll").exists();
+    if ours {
         command
             .arg("--alembic-dll")
             .env(ADDRESS_VARIABLE, address.to_string());
     }
-    if let Some(dll) = client.selected_dll.and_then(|i| client.dlls.get(i)) {
+    let dll = client.selected_dll.and_then(|i| client.dlls.get(i));
+    // An installed copy of ours would only be in its way.
+    if let Some(dll) = dll.filter(|dll| !(ours && is_alembics(&dll.dll_path))) {
         command.arg("--dll").arg(&dll.dll_path);
         if let Some(function) = &dll.startup_function {
             command.arg("--function").arg(function);
@@ -266,6 +270,13 @@ fn launch_one(
     }
     let log = LaunchLog::create(&log::folder()?, &account.password);
     run_launch(command, log)
+}
+
+/// Whether this is Alembic's DLL, by its path in Windows.
+fn is_alembics(dll: &Path) -> bool {
+    let path = dll.to_string_lossy();
+    let name = path.rsplit(['\\', '/']).next();
+    name.is_some_and(|name| name.eq_ignore_ascii_case("alembic.dll"))
 }
 
 /// Run cork until it says which PID the client got. From then on, everything cork, Wine
@@ -521,6 +532,13 @@ mod tests {
         let (_relay, events) = run_relay("exit 1");
         let first = futures::executor::block_on_stream(events).next();
         assert!(matches!(first, Some(Event::Disconnected { retrying: false })));
+    }
+
+    #[test]
+    fn knows_our_dll_by_name() {
+        assert!(is_alembics(Path::new(r"C:\Alembic\Alembic.dll")));
+        assert!(is_alembics(Path::new("/opt/alembic.dll")));
+        assert!(!is_alembics(Path::new(r"C:\Decal 3.0\Inject.dll")));
     }
 
     #[test]

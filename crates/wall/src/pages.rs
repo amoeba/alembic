@@ -207,7 +207,7 @@ impl Wall {
                         .flex_none()
                         .text_xs()
                         .text_color(rgb(ui::MUTED))
-                        .child(if client.linked {
+                        .child(if client.link.is_some() {
                             "Not in the world"
                         } else {
                             "Doesn't have Alembic's DLL"
@@ -233,7 +233,7 @@ impl Wall {
 
     /// Puts Alembic's DLL into a running client, or takes it out.
     fn dll_button(&self, pid: u32, client: &Client, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = match (client.injecting, client.linked) {
+        let label = match (client.injecting, client.link.is_some()) {
             (true, true) => "Ejecting…",
             (true, false) => "Injecting…",
             (false, true) => "Eject",
@@ -242,6 +242,7 @@ impl Wall {
         ui::pill(("dll-of", pid as usize), false)
             .w(px(70.0))
             .text_center()
+            .when(client.injecting, |pill| pill.opacity(0.5))
             .child(label)
             .on_click(cx.listener(move |wall, _, _, cx| {
                 // The rest of the row plays the client.

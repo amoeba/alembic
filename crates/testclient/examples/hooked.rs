@@ -49,7 +49,8 @@ mod game {
     const SPARE: usize = 0x0041_2800;
     const JUMP: u8 = 0xe9;
 
-    /// A message to hook a function too if WPARAM isn't 0, or undo that.
+    /// A message to hook a function too if WPARAM isn't 0, or undo that. If Alembic's DLL
+    /// isn't here, it makes the function too short to hook instead.
     const HOOK_TOO: u32 = WM_APP;
 
     const FRAME: Duration = Duration::from_millis(16);
@@ -163,7 +164,13 @@ mod game {
                 return;
             }
             let code = *target;
-            if code[0] != JUMP || before.is_some() {
+            if before.is_some() {
+                return;
+            }
+            *before = Some(code);
+            if code[0] != JUMP {
+                const RETURN: u8 = 0xc3;
+                (*target)[0] = RETURN;
                 return;
             }
             // Jump to a jump to where it jumped.
@@ -171,7 +178,6 @@ mod game {
             let to = (CLIENT_USE_TIME + 5).wrapping_add(offset as usize);
             *(SPARE as *mut [u8; 5]) = jump(SPARE, to);
             *target = jump(CLIENT_USE_TIME, SPARE);
-            *before = Some(code);
         }
     }
 

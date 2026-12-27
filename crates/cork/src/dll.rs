@@ -69,7 +69,8 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
     };
     ensure!(
         answer as isize == LINKED,
-        "alembic.dll is in it, but didn't answer. It may be too old, or there for the desktop app"
+        "alembic.dll is in it, but isn't working. It may be too old, there for the desktop app, \
+         or kept out by another DLL"
     );
     Ok(())
 }
@@ -79,13 +80,15 @@ pub fn eject(pid: u32, window: HWND) -> Result<()> {
     let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
     let process = open(pid)?;
     let started = Instant::now();
-    let _ = unsafe { SendNotifyMessageW(window, UNLOAD, WPARAM(0), LPARAM(0)) };
     while is_loaded(&process)? {
+        // Each time, as there can be more than one, from different folders. The last to
+        // come has to leave first.
+        let _ = unsafe { SendNotifyMessageW(window, UNLOAD, WPARAM(0), LPARAM(0)) };
         ensure!(
             started.elapsed() < UNLOAD_TIME,
             "alembic.dll didn't unload. It may be too old to, or in use by another DLL"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
 }

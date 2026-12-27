@@ -104,6 +104,14 @@ first = Launcher()
 wait(lambda: first.said("client"), "starting")
 pid = first.said("client")[0].split()[1]
 
+first.send(f"{pid} {HOOK_TOO} 1 0")
+first.send(f"inject {pid}")
+wait(lambda: first.said("failed"), "failing to hook")
+first.send(f"eject {pid}")
+first.send(f"{pid} {HOOK_TOO} 0 0")
+first.lines.clear()
+print("Survived a function that can't be hooked")
+
 for _ in range(rounds):
     first.inject(pid)
     first.eject(pid)

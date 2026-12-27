@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use anyhow::Context;
 use libalembic::injector::is_known_client;
 use libalembic::link::{ADDRESS_VARIABLE, LINK, LINKED, Report, UNLOAD, injecting_event};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
@@ -27,7 +28,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcA, GWLP_WNDPROC, GetWindowLongA, IsWindow, SMTO_NORMAL, SendMessageTimeoutA,
-    SetWindowLongA, WM_NULL,
+    SetWindowLongA, WM_NULL, WNDPROC,
 };
 use windows::core::HSTRING;
 
@@ -92,12 +93,13 @@ pub fn has_room() -> bool {
     room
 }
 
-/// Start reporting, if a launcher asked for it. Returns whether one did.
-pub fn attach() -> bool {
+/// Start reporting, if a launcher asked for it. Returns whether one did. If this fails,
+/// nothing of ours is in the client.
+pub fn attach() -> anyhow::Result<bool> {
     let address = std::env::var(ADDRESS_VARIABLE).ok();
     let injected = is_being_injected();
     if address.is_none() && !injected {
-        return false;
+        return Ok(false);
     }
     ATTACHED.store(true, Ordering::Relaxed);
 
@@ -105,21 +107,20 @@ pub fn attach() -> bool {
     let known = is_known_client(unsafe { GetCurrentProcess() });
     if injected {
         // The address is from when the client started, so it may be out of date.
-        match window().filter(|_| known) {
-            Some(window) => unsafe { wait(window) },
-            None => unsafe { log_message("Injected into an unknown client: doing nothing") },
-        }
-        return true;
+        anyhow::ensure!(known, "unknown acclient.exe build");
+        let window = window().context("the client has no window yet")?;
+        unsafe { wait(window) };
+        return Ok(true);
     }
     if let Some(address) = address.and_then(|address| address.parse().ok()) {
         connect(address);
     }
     if known {
-        enable();
+        let _ = enable();
     } else {
         unsafe { log_message("Unknown acclient.exe build: reporting nothing") };
     }
-    true
+    Ok(true)
 }
 
 pub fn attached() -> bool {
@@ -137,10 +138,13 @@ fn is_being_injected() -> bool {
     }
 }
 
-fn enable() {
-    if let Err(error) = unsafe { hooks::enable() } {
+/// Returns whether it worked.
+fn enable() -> bool {
+    let result = unsafe { hooks::enable() };
+    if let Err(error) = &result {
         unsafe { log_message(&format!("Failed to hook the client: {error}")) };
     }
+    result.is_ok()
 }
 
 /// The client's window. Only for the build we know.
@@ -187,9 +191,12 @@ unsafe extern "system" fn waiting(
     let behind = BEHIND.load(Ordering::SeqCst);
     match message {
         LINK => {
+            if !enable() {
+                // Still waiting, to be told to leave.
+                return LRESULT(0);
+            }
             // If someone is in front of us, we stay. It only means we can't unload.
             unsafe { stop_waiting(window) };
-            enable();
             connect_to_port(wparam.0 as u16, lparam.0 != 0);
             LRESULT(LINKED)
         }
@@ -198,7 +205,13 @@ unsafe extern "system" fn waiting(
             LRESULT(0)
         }
         _ => unsafe {
-            CallWindowProcA(std::mem::transmute(behind), window, message, wparam, lparam)
+            CallWindowProcA(
+                std::mem::transmute::<i32, WNDPROC>(behind),
+                window,
+                message,
+                wparam,
+                lparam,
+            )
         },
     }
 }

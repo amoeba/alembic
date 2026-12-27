@@ -163,8 +163,7 @@ impl World {
                 if !client.appeared {
                     client.appeared = true;
                     let _ = self.events.unbounded_send(Event::Appeared(client.pid));
-                    let hello = Report::Hello { pid: client.pid };
-                    let _ = self.events.unbounded_send(Event::Report(client.pid, hello));
+                    let _ = self.events.unbounded_send(Event::ReportsStarted(client.pid, 0));
                 }
                 client.step(now);
                 let state = client.state();

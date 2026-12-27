@@ -15,9 +15,9 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<SocketAddr> {
         .context("Failed to listen for clients' reports")?;
     let address = listener.local_addr()?;
     std::thread::spawn(move || {
-        for client in listener.incoming().flatten() {
+        for (link, client) in listener.incoming().flatten().enumerate() {
             let events = events.clone();
-            std::thread::spawn(move || pass_on(client, &events));
+            std::thread::spawn(move || pass_on(link, client, &events));
         }
     });
     Ok(address)
@@ -25,20 +25,20 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<SocketAddr> {
 
 /// Pass on a client's reports until it disconnects, or sends something that isn't one, and
 /// then say that there won't be more.
-fn pass_on(client: TcpStream, events: &UnboundedSender<Event>) {
+fn pass_on(link: usize, client: TcpStream, events: &UnboundedSender<Event>) {
     let mut reports = BufReader::new(client)
         .lines()
         .map_while(|line| serde_json::from_str(&line.ok()?).ok());
-    let Some(hello @ Report::Hello { pid }) = reports.next() else {
+    let Some(Report::Hello { pid }) = reports.next() else {
         return;
     };
-    let _ = events.unbounded_send(Event::Report(pid, hello));
+    let _ = events.unbounded_send(Event::ReportsStarted(pid, link));
     for report in reports {
         if events.unbounded_send(Event::Report(pid, report)).is_err() {
             return;
         }
     }
-    let _ = events.unbounded_send(Event::ReportsEnded(pid));
+    let _ = events.unbounded_send(Event::ReportsEnded(pid, link));
 }
 
 #[cfg(test)]
@@ -61,11 +61,11 @@ mod tests {
 
         let mut events = futures::executor::block_on_stream(events.take(3));
         let hello = events.next();
-        assert!(matches!(hello, Some(Event::Report(32, Report::Hello { .. }))));
+        assert!(matches!(hello, Some(Event::ReportsStarted(32, 0))));
         let Some(Event::Report(32, Report::Chat { kind: 5, text })) = events.next() else {
             panic!("not the chat");
         };
         assert_eq!(text, "Hi");
-        assert!(matches!(events.next(), Some(Event::ReportsEnded(32))));
+        assert!(matches!(events.next(), Some(Event::ReportsEnded(32, 0))));
     }
 }

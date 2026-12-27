@@ -12,7 +12,6 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::client_config::{LaunchCommand, WineClientConfig};
 use libalembic::community::CommunityServer;
-use libalembic::link::Report;
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
@@ -39,9 +38,9 @@ pub use linux::start;
 fn inject(events: UnboundedSender<Event>) -> Inject {
     Box::new(move |pid, inject| {
         let _ = events.unbounded_send(if inject {
-            Event::Report(pid, Report::Hello { pid })
+            Event::ReportsStarted(pid, 0)
         } else {
-            Event::ReportsEnded(pid)
+            Event::ReportsEnded(pid, 0)
         });
     })
 }
