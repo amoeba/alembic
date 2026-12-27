@@ -70,6 +70,8 @@ Their characters, and how you set up the client list, are remembered only until 
 | `⌘L`            | Launch the accounts you've picked           |
 | `⌘,`            | Settings                                    |
 
+The **All Clients** button also goes back to the wall. It's in the title bar on Linux, and in the status bar on macOS.
+
 These and the usual macOS shortcuts are in the menu bar. The game gets every key without `⌘` while you play.
 
 **Alembic → Check for Updates…** compares this version with the releases on GitHub, betas included. It only checks when you ask.

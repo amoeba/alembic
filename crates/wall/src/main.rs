@@ -17,6 +17,7 @@ mod settings;
 mod setup;
 mod sidebar;
 mod text_field;
+mod titlebar;
 mod ui;
 mod wine;
 mod wizard;
@@ -29,7 +30,8 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, Render, SharedString, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb, rgba, size,
+    WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, relative, rgb,
+    rgba, size,
 };
 use libalembic::characters::{AccountKey, ClientState, KnownCharacters, Screen};
 use libalembic::link::{Report, Status, Vital};
@@ -42,6 +44,7 @@ use config::{Config, Sources};
 use input::{Input, Viewport};
 use login::{Login, Step};
 use sidebar::View;
+use titlebar::Frame;
 use wizard::Wizard;
 
 const STATUS_BAR: f32 = 28.0;
@@ -233,6 +236,8 @@ struct Wall {
     looking: HashSet<u32>,
     /// Whether our window is the one in use.
     active: bool,
+    /// Whether the title bar is pressed, but hasn't been dragged yet.
+    grabbed: bool,
     known: KnownCharacters,
     /// Clients being logged in.
     logins: HashMap<u32, Login>,
@@ -314,6 +319,13 @@ impl Wall {
             wall.look();
         })
         .detach();
+        // The desktop's choice of title bar buttons can come after the window.
+        let wall = cx.weak_entity();
+        window
+            .observe_button_layout_changed(move |_, cx| {
+                let _ = wall.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
         // Closing the window drops us before the app quits.
         cx.on_release(|wall, _| wall.stop()).detach();
         cx.on_app_quit(|wall, _| {
@@ -349,6 +361,7 @@ impl Wall {
             chat: HashMap::new(),
             looking: HashSet::new(),
             active: window.is_window_active(),
+            grabbed: false,
             known: memory.known,
             logins: HashMap::new(),
             playing: None,
@@ -701,7 +714,7 @@ impl Wall {
         frames.get(&pid).map_or((800.0, 600.0), |c| c.size)
     }
 
-    fn status_bar(&self) -> impl IntoElement + use<> {
+    fn status_bar(&self, frame: Frame, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let status = match (self.playing, self.stats.describe()) {
             (Some(pid), Some(stats)) => format!("{}  ·  {stats}", self.name(pid)),
             (Some(pid), None) => self.name(pid).to_string(),
@@ -743,7 +756,19 @@ impl Wall {
                     .clone()
                     .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error)),
             )
-            .child(div().flex_none().text_color(rgb(0x8b919c)).child(hint))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .text_color(rgb(0x8b919c))
+                    // It belongs in the title bar, but that isn't always ours.
+                    .when(!frame.is_drawn() && self.playing.is_some(), |right| {
+                        right.child(self.expose_button(cx))
+                    })
+                    .child(hint),
+            )
     }
 }
 
@@ -752,24 +777,26 @@ impl Render for Wall {
         if self.log {
             eprintln!("render {} clients", self.clients.len());
         }
+        let frame = Frame::new(window);
         if let Some(wizard) = &self.setup {
-            return div()
+            let content = div()
                 .size_full()
                 .text_color(rgb(ui::TEXT))
                 .child(wizard.clone())
                 .into_any_element();
+            return self.framed(frame, content, window, cx);
         }
-        let viewport = window.viewport_size();
-        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        // Everything is laid out from the top left of this.
+        let content = frame.content();
         let full = Rect {
             x: 0.0,
             y: 0.0,
-            w: width,
-            h: height - STATUS_BAR,
+            w: content.w,
+            h: content.h - STATUS_BAR,
         };
         let area = Rect {
             x: SIDEBAR,
-            w: width - SIDEBAR,
+            w: content.w - SIDEBAR,
             ..full
         };
 
@@ -792,8 +819,8 @@ impl Render for Wall {
             let at = from.unwrap_or(target).towards(target, zoomed);
             if self.playing == Some(pid) {
                 self.input.set_viewport(Viewport {
-                    x: at.x.into(),
-                    y: at.y.into(),
+                    x: (content.x + at.x).into(),
+                    y: (content.y + at.y).into(),
                     width: at.w.into(),
                     height: at.h.into(),
                     client,
@@ -808,10 +835,10 @@ impl Render for Wall {
                     eprintln!("{pid}: {stats}");
                 }
             }
-            self.picture(pid, at)
+            self.picture(pid, at).debug_selector(|| "played".into())
         });
 
-        div()
+        let content = div()
             .track_focus(&self.focus)
             .key_context("Wall")
             .on_action(cx.listener(|wall, _: &ShowWall, _, cx| {
@@ -932,8 +959,9 @@ impl Render for Wall {
                 )
             })
             .children(front)
-            .child(self.status_bar())
-            .into_any_element()
+            .child(self.status_bar(frame, cx))
+            .into_any_element();
+        self.framed(frame, content, window, cx)
     }
 }
 
@@ -1029,6 +1057,9 @@ fn main() -> Result<()> {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // On Linux, a title bar of our own has room for the button back to the
+                // wall. macOS ignores this and keeps its native one.
+                window_decorations: Some(WindowDecorations::Client),
                 // Playing should never be held back by a power-saving frame limit.
                 inactive_frame_interval: None,
                 low_power_frame_interval: None,
@@ -1060,7 +1091,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Decorations, Modifiers, TestAppContext, Tiling, VisualTestContext};
 
     use super::*;
     use crate::message::*;
@@ -1166,6 +1197,83 @@ mod tests {
         let mut expected: Vec<_> = messages.iter().map(|id| format!("{id:#x}")).collect();
         expected.push("stop".into());
         assert_eq!(*log.borrow(), expected);
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector);
+        let bounds = bounds.unwrap_or_else(|| panic!("{selector} isn't shown"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Leave the window's frame to us, as GNOME does.
+    fn decorate(cx: &mut VisualTestContext) {
+        let decorations = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        let window = cx.window_handle();
+        cx.simulate_window_decorations_change(window, decorations);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn title_bar_goes_back_to_the_wall(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        assert!(cx.debug_bounds("title-bar").is_some());
+        click(cx, "expose");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        // It's still there on the wall, but does nothing.
+        click(cx, "expose");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+    }
+
+    #[gpui::test]
+    fn native_title_bars_leave_the_button_to_the_status_bar(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("title-bar").is_none());
+        assert!(cx.debug_bounds("close").is_none());
+        click(cx, "expose");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("expose").is_none());
+    }
+
+    #[gpui::test]
+    fn title_bar_closes_the_window(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        drop(wall);
+        decorate(cx);
+        click(cx, "close");
+        assert_let_go(&log);
+    }
+
+    /// Clicks in the client would be off by the height of the title bar otherwise.
+    #[gpui::test]
+    fn input_goes_where_the_client_is_drawn(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        for decorated in [false, true] {
+            if decorated {
+                decorate(cx);
+            }
+            // Cut the zoom short.
+            wall.update(cx, |wall, cx| {
+                wall.zoom = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let drawn = cx.debug_bounds("played").unwrap();
+            let viewport = wall.read_with(cx, |wall, _| wall.input.viewport());
+            let close = |a: gpui::Pixels, b: f64| (f64::from(a) - b).abs() < 1.0;
+            assert!(close(drawn.origin.x, viewport.x), "{decorated}");
+            assert!(close(drawn.origin.y, viewport.y), "{decorated}");
+            assert!(close(drawn.size.width, viewport.width), "{decorated}");
+            assert!(close(drawn.size.height, viewport.height), "{decorated}");
+        }
     }
 
     #[test]
