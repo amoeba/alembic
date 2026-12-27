@@ -241,8 +241,8 @@ struct Client {
     /// The connections from Alembic's DLL in it. There can be another for a moment when it
     /// connects again, and they can start and end in any order.
     links: HashSet<usize>,
-    /// When the last of them ended. Until it connects again, we don't hear of a character
-    /// leaving.
+    /// When the last of them ended with a character in the world, who may still be, though we
+    /// don't hear of them leaving. None once we know, or it's been too long.
     links_ended: Option<Instant>,
     /// Whether the DLL is on its way in or out.
     injecting: bool,
@@ -350,6 +350,9 @@ impl Wall {
                         cx.notify();
                     }
                     if wall.relay.0 == RelayStatus::Starting && wall.can_restart_relay() {
+                        cx.notify();
+                    }
+                    if wall.expire_characters() {
                         cx.notify();
                     }
                     #[cfg(target_os = "linux")]
@@ -484,6 +487,7 @@ impl Wall {
     }
 
     fn handle(&mut self, event: Event) {
+        self.expire_characters();
         if self.log && !matches!(event, Event::Frame) {
             eprintln!("{event:?}");
         }
@@ -560,9 +564,8 @@ impl Wall {
             Event::Report(pid, Report::Status(status)) => {
                 let client = self.client(pid);
                 client.status = status;
-                let ended = client.links_ended.take();
-                let unheard = ended.is_some_and(|ended| ended.elapsed() > SAME_CHARACTER);
-                if client.status.is_none() || unheard {
+                client.links_ended = None;
+                if client.status.is_none() {
                     self.forget_teller(pid);
                 }
             }
@@ -591,11 +594,12 @@ impl Wall {
                 if !client.links.is_empty() {
                     return;
                 }
-                (client.status, client.looking) = (None, false);
-                client.injecting = false;
                 // It often connects again right away, with the same character. So what's being
-                // typed stays, to be sent then.
-                client.links_ended = Some(Instant::now());
+                // typed stays for a moment, to be sent then.
+                if client.status.take().is_some() {
+                    client.links_ended = Some(Instant::now());
+                }
+                (client.looking, client.injecting) = (false, false);
                 if !client.open {
                     self.forget_teller(pid);
                     self.chat.remove(pid);
@@ -631,6 +635,21 @@ impl Wall {
             }
             Event::Frame => {}
         }
+    }
+
+    /// Forget what was for characters who may have left while we'd lost touch. This has to be
+    /// as soon as that's so, to spare what's typed later. Returns whether there were any.
+    fn expire_characters(&mut self) -> bool {
+        let expired = |client: &Client| {
+            client.links_ended.is_some_and(|ended| ended.elapsed() > SAME_CHARACTER)
+        };
+        let clients = self.clients.iter().filter(|(_, client)| expired(client));
+        let clients: Vec<_> = clients.map(|(pid, _)| *pid).collect();
+        for pid in &clients {
+            self.client(*pid).links_ended = None;
+            self.forget_teller(*pid);
+        }
+        !clients.is_empty()
     }
 
     /// What we know about a client, from now on if it's news to us.
@@ -1862,34 +1881,50 @@ mod tests {
         click(cx, "chat-of-1");
         click(cx, "reply-1");
         cx.simulate_input("hey");
-        // As when a line can't be sent.
-        let reconnect = |cx: &mut VisualTestContext, link, away| {
+        let handle = |cx: &mut VisualTestContext, events: Vec<Event>| {
             wall.update(cx, |wall, cx| {
-                wall.handle(Event::ReportsEnded(1, link));
-                let ended = &mut wall.clients.get_mut(&1).unwrap().links_ended;
-                *ended = ended.and_then(|ended| ended.checked_sub(away));
-                cx.notify();
-            });
-            cx.run_until_parked();
-            wall.read_with(cx, |wall, cx| {
-                assert_eq!(wall.line.read(cx).text(), "@tell Bob, hey");
-            });
-            wall.update(cx, |wall, cx| {
-                wall.handle(Event::ReportsStarted(1, link + 1));
-                wall.handle(in_world());
+                events.into_iter().for_each(|event| wall.handle(event));
                 cx.notify();
             });
             cx.run_until_parked();
         };
-        reconnect(cx, 0, Duration::ZERO);
+        let text = |cx: &mut VisualTestContext| {
+            wall.read_with(cx, |wall, cx| wall.line.read(cx).text().to_string())
+        };
+        // As when a line can't be sent.
+        handle(cx, vec![Event::ReportsEnded(1, 0)]);
+        assert_eq!(text(cx), "@tell Bob, hey");
+        handle(cx, vec![Event::ReportsStarted(1, 1), in_world()]);
+        assert_eq!(text(cx), "@tell Bob, hey");
         assert!(cx.debug_bounds("reply-1").is_some());
-        wall.read_with(cx, |wall, cx| {
-            assert_eq!(wall.line.read(cx).text(), "@tell Bob, hey");
+
+        // Losing it again before it says who's there doesn't give it more time.
+        let ended = |cx: &mut VisualTestContext| {
+            wall.read_with(cx, |wall, _| wall.clients[&1].links_ended)
+        };
+        handle(cx, vec![Event::ReportsEnded(1, 1)]);
+        let first = ended(cx);
+        assert!(first.is_some());
+        handle(cx, vec![Event::ReportsStarted(1, 2), Event::ReportsEnded(1, 2)]);
+        assert_eq!(ended(cx), first);
+
+        // After a while it could be another character.
+        wall.update(cx, |wall, _| {
+            let ended = &mut wall.clients.get_mut(&1).unwrap().links_ended;
+            *ended = ended.unwrap().checked_sub(SAME_CHARACTER * 2);
         });
-        // By now it could be another character.
-        reconnect(cx, 1, SAME_CHARACTER * 2);
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert_eq!(text(cx), "");
         assert!(cx.debug_bounds("reply-1").is_none());
-        wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
+
+        // What's new since then stays.
+        cx.simulate_input("@loc");
+        let message = tell::tests::tell("Ann", 0x5000_0002, "Hi");
+        let told = Event::Report(1, Report::Message(message));
+        handle(cx, vec![Event::ReportsStarted(1, 3), told, in_world()]);
+        assert_eq!(text(cx), "@loc");
+        assert!(cx.debug_bounds("reply-1").is_some());
     }
 
     #[gpui::test]
