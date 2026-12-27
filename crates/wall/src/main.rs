@@ -219,6 +219,10 @@ impl Stats {
     }
 }
 
+/// How long we can lose touch with a client and still know that the same character is in the
+/// world. Leaving and entering as another takes longer.
+const SAME_CHARACTER: Duration = Duration::from_secs(5);
+
 /// Everything we know about a client, from the relay, its launch and Alembic's DLL. Any
 /// of them can be the first to tell us about it.
 #[derive(Default)]
@@ -237,6 +241,9 @@ struct Client {
     /// The connections from Alembic's DLL in it. There can be another for a moment when it
     /// connects again, and they can start and end in any order.
     links: HashSet<usize>,
+    /// When the last of them ended. Until it connects again, we don't hear of a character
+    /// leaving.
+    links_ended: Option<Instant>,
     /// Whether the DLL is on its way in or out.
     injecting: bool,
 }
@@ -551,10 +558,13 @@ impl Wall {
                 self.client(pid).state = Some(state);
             }
             Event::Report(pid, Report::Status(status)) => {
-                if status.is_none() {
+                let client = self.client(pid);
+                client.status = status;
+                let ended = client.links_ended.take();
+                let unheard = ended.is_some_and(|ended| ended.elapsed() > SAME_CHARACTER);
+                if client.status.is_none() || unheard {
                     self.forget_teller(pid);
                 }
-                self.client(pid).status = status;
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
                 self.chat.add(pid, &text);
@@ -583,7 +593,11 @@ impl Wall {
                 }
                 (client.status, client.looking) = (None, false);
                 client.injecting = false;
+                // It often connects again right away, with the same character. So what's being
+                // typed stays, to be sent then.
+                client.links_ended = Some(Instant::now());
                 if !client.open {
+                    self.forget_teller(pid);
                     self.chat.remove(pid);
                     // Without a relay, it could also have moved to another launcher. Then
                     // the next relay knows, and we still know whose it is.
@@ -591,7 +605,6 @@ impl Wall {
                         self.clients.remove(&pid);
                     }
                 }
-                self.forget_teller(pid);
                 self.look();
             }
             Event::InjectDone(pid) => {
@@ -1830,6 +1843,51 @@ mod tests {
             cx.notify();
         });
         enter_world(cx, 1);
+        assert!(cx.debug_bounds("reply-1").is_none());
+        wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
+    }
+
+    #[gpui::test]
+    fn losing_touch_for_a_moment_keeps_what_is_typed(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        let in_world = || Event::Report(1, Report::Status(Some(Status::default())));
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::ReportsStarted(1, 0));
+            wall.handle(in_world());
+            let message = tell::tests::tell("Bob", 0x5000_0001, "Hi");
+            wall.handle(Event::Report(1, Report::Message(message)));
+        });
+        click(cx, "chat-tab");
+        click(cx, "chat-of-1");
+        click(cx, "reply-1");
+        cx.simulate_input("hey");
+        // As when a line can't be sent.
+        let reconnect = |cx: &mut VisualTestContext, link, away| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(Event::ReportsEnded(1, link));
+                let ended = &mut wall.clients.get_mut(&1).unwrap().links_ended;
+                *ended = ended.and_then(|ended| ended.checked_sub(away));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            wall.read_with(cx, |wall, cx| {
+                assert_eq!(wall.line.read(cx).text(), "@tell Bob, hey");
+            });
+            wall.update(cx, |wall, cx| {
+                wall.handle(Event::ReportsStarted(1, link + 1));
+                wall.handle(in_world());
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        reconnect(cx, 0, Duration::ZERO);
+        assert!(cx.debug_bounds("reply-1").is_some());
+        wall.read_with(cx, |wall, cx| {
+            assert_eq!(wall.line.read(cx).text(), "@tell Bob, hey");
+        });
+        // By now it could be another character.
+        reconnect(cx, 1, SAME_CHARACTER * 2);
         assert!(cx.debug_bounds("reply-1").is_none());
         wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
     }

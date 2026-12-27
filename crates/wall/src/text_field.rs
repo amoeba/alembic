@@ -4,8 +4,8 @@
 //! support input methods, so it's for things like names and addresses.
 
 use gpui::{
-    ClipboardItem, Context, EventEmitter, FocusHandle, KeyDownEvent, Render, SharedString, Window,
-    actions, div, prelude::*, px, rgb,
+    ClipboardItem, Context, EventEmitter, FocusHandle, KeyDownEvent, Render, ScrollHandle,
+    SharedString, Window, actions, div, prelude::*, px, rgb,
 };
 
 use crate::ui::{ACCENT, BORDER, CHOSEN, MUTED};
@@ -25,6 +25,8 @@ pub struct TextField {
     all_selected: bool,
     placeholder: SharedString,
     secret: bool,
+    /// Keeps the cursor in sight when the text doesn't fit.
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<Submitted> for TextField {}
@@ -38,6 +40,7 @@ impl TextField {
             all_selected: false,
             placeholder: placeholder.into(),
             secret: false,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -156,6 +159,22 @@ impl Render for TextField {
             }
         };
         let (before, after) = self.text.split_at(self.cursor);
+        let part = |text| {
+            div()
+                .flex_none()
+                .when(self.all_selected, |part| part.bg(rgb(CHOSEN)))
+                .child(shown(text))
+        };
+        // It takes no room, so that text doesn't move around it.
+        let cursor = div()
+            .debug_selector(|| "cursor".into())
+            .flex_none()
+            .w(px(1.0))
+            .mr(px(-1.0))
+            .h(px(16.0))
+            .when(focused && !self.all_selected, |cursor| cursor.bg(rgb(ACCENT)));
+        // The cursor is the second child.
+        self.scroll.scroll_to_item(1);
         div()
             .id("field")
             .track_focus(&self.focus)
@@ -201,37 +220,63 @@ impl Render for TextField {
             .cursor_text()
             .child(
                 div()
+                    .id("text")
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .when(self.all_selected, |text| text.bg(rgb(CHOSEN)))
-                    .child(shown(before))
-                    .when(focused && !self.all_selected, |text| {
-                        // It takes no room, so that text doesn't move around it.
-                        let cursor = div().absolute().w(px(1.0)).h(px(16.0)).bg(rgb(ACCENT));
-                        text.child(div().relative().h(px(16.0)).child(cursor))
-                    })
-                    .child(shown(after)),
+                    .overflow_x_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(part(before))
+                    .child(cursor)
+                    .child(part(after))
+                    .when(self.text.is_empty(), |text| {
+                        text.child(
+                            div()
+                                .flex_none()
+                                .pl(px(2.0))
+                                .text_color(rgb(MUTED))
+                                .child(self.placeholder.clone()),
+                        )
+                    }),
             )
-            .when(self.text.is_empty(), |field| {
-                field.child(
-                    div()
-                        .pl(px(2.0))
-                        .text_color(rgb(MUTED))
-                        .child(self.placeholder.clone()),
-                )
-            })
     }
 }
 
-// These edits are driven by the macOS menu bar's key bindings (menu::init), which
-// don't exist on Linux yet.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, size};
 
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::menu;
 
+    #[gpui::test]
+    fn keeps_the_cursor_in_sight(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let field = TextField::new("", cx);
+            field.focus(window, cx);
+            field
+        });
+        cx.simulate_resize(size(px(200.0), px(100.0)));
+        let cursor = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds("cursor").unwrap();
+            assert!(bounds.left() >= px(0.0) && bounds.right() <= px(200.0), "{bounds:?}");
+            bounds.left()
+        };
+        let start = cursor(cx);
+        cx.simulate_input(&"long ".repeat(40));
+        assert!(cursor(cx) > px(150.0));
+        cx.simulate_keystrokes("home");
+        assert_eq!(cursor(cx), start);
+        cx.simulate_keystrokes("end");
+        assert!(cursor(cx) > px(150.0));
+    }
+
+    // These edits are driven by the macOS menu bar's key bindings (menu::init), which
+    // don't exist on Linux yet.
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn edits_text(cx: &mut TestAppContext) {
         cx.update(menu::init);
