@@ -16,6 +16,7 @@ mod platform;
 mod settings;
 mod setup;
 mod sidebar;
+mod tell;
 mod text_field;
 mod titlebar;
 mod ui;
@@ -37,12 +38,13 @@ use libalembic::link::{Report, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
-use backend::{Backend, Configure, Inject, Launch, Reconnect, Watch};
+use backend::{Backend, Configure, Inject, Launch, Reconnect, TypeLine, Watch};
 use capture::Frames;
 use config::{Config, Sources};
 use input::{Input, Viewport};
 use pages::{ChatLog, Page};
 use sidebar::View;
+use text_field::{Submitted, TextField};
 use titlebar::Frame;
 use wine::RelayStatus;
 use wizard::Wizard;
@@ -259,6 +261,7 @@ struct Wall {
     configure: Configure,
     reconnect: Reconnect,
     inject: Inject,
+    type_line: TypeLine,
     /// Keeps held keys from repeating shortcuts while the window is open.
     #[cfg(target_os = "linux")]
     _shortcuts: Option<gpui::Subscription>,
@@ -269,6 +272,10 @@ struct Wall {
     /// By PID. The wall shows the ones that are open, in this order.
     clients: BTreeMap<u32, Client>,
     chat: ChatLog,
+    /// Where to type commands for the client picked on the chat page.
+    line: Entity<TextField>,
+    /// Whether what's typed there was for a character who has left.
+    drop_draft: bool,
     /// What's shown while no client is being played.
     page: Page,
     /// Whether our window is the one in use.
@@ -385,6 +392,9 @@ impl Wall {
         focus.focus(window, cx);
         let config = Config::shared(cx);
         cx.observe(&config, |wall, _, cx| wall.refresh(cx)).detach();
+        let line = cx.new(|cx| TextField::new("A command, like @tell Bob, hello", cx));
+        cx.subscribe(&line, |wall, _, _: &Submitted, cx| wall.submit(cx))
+            .detach();
         let mut wall = Self {
             config,
             setup: None,
@@ -404,8 +414,11 @@ impl Wall {
             configure: backend.configure,
             reconnect: backend.reconnect,
             inject: backend.inject,
+            type_line: backend.type_line,
             clients: BTreeMap::new(),
             chat: ChatLog::default(),
+            line,
+            drop_draft: false,
             page: Page::default(),
             active: window.is_window_active(),
             grabbed: false,
@@ -497,6 +510,11 @@ impl Wall {
                     // Only it would have said that this failed.
                     client.injecting = false;
                 }
+                // Without Alembic's DLL either, nothing says if their characters leave.
+                let unwatched = self.clients.iter().filter(|(_, client)| client.links.is_empty());
+                for pid in unwatched.map(|(pid, _)| *pid).collect::<Vec<_>>() {
+                    self.forget_teller(pid);
+                }
                 if retrying {
                     (self.reconnect)();
                 } else {
@@ -535,13 +553,30 @@ impl Wall {
                 self.client(pid).account = Some(key);
             }
             Event::State(pid, state) => {
+                // Alembic's DLL says if a character leaves too, but not while it's not connected.
+                let playing = |state: &ClientState| {
+                    (state.screen == Screen::World).then_some(state.selected)
+                };
+                let before = self.client(pid).state.as_ref().and_then(playing);
+                if before.is_some() && before != playing(&state) {
+                    self.forget_teller(pid);
+                }
                 self.client(pid).state = Some(state);
             }
             Event::Report(pid, Report::Status(status)) => {
+                if status.is_none() {
+                    self.forget_teller(pid);
+                }
                 self.client(pid).status = status;
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
                 self.chat.add(pid, &text);
+            }
+            Event::Report(pid, Report::Message(message)) => {
+                // What it says is in chat too.
+                if let Some(name) = tell::sender(&message) {
+                    self.chat.told(pid, name);
+                }
             }
             Event::Report(pid, Report::MouseLook(on)) => {
                 self.client(pid).looking = on;
@@ -561,7 +596,14 @@ impl Wall {
                 }
                 (client.status, client.looking) = (None, false);
                 client.injecting = false;
-                if !client.open {
+                // It often connects again right away, so what's being typed stays, if the relay
+                // will say when the character leaves.
+                let in_world = |state: &ClientState| state.screen == Screen::World;
+                let (open, watched) = (client.open, client.state.as_ref().is_some_and(in_world));
+                if !open || !watched {
+                    self.forget_teller(pid);
+                }
+                if !open {
                     self.chat.remove(pid);
                     // Without a relay, it could also have moved to another launcher. Then
                     // the next relay knows, and we still know whose it is.
@@ -916,6 +958,13 @@ impl Render for Wall {
                 .child(wizard.clone())
                 .into_any_element();
             return self.framed(frame, content, window, cx);
+        }
+        if std::mem::take(&mut self.drop_draft) {
+            self.line.update(cx, |line, cx| line.set_text("", cx));
+        }
+        // Once it's out of sight, the client played or our shortcuts need the keys.
+        if !self.can_type() && self.line.read(cx).is_focused(window) {
+            self.focus.focus(window, cx);
         }
         // Everything is laid out from the top left of this.
         let content = frame.content();
@@ -1299,6 +1348,7 @@ mod tests {
             }),
             reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
             inject: Box::new(|_, _| {}),
+            type_line: Box::new(|_, _| Ok(())),
         };
         let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {
@@ -1704,6 +1754,175 @@ mod tests {
         wall.read_with(cx, |wall, _| {
             assert_eq!((wall.playing, wall.page), (None, Page::Clients))
         });
+    }
+
+    #[gpui::test]
+    fn commands_are_typed_into_the_client_picked(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let lines = typed.clone();
+        wall.update(cx, |wall, _| {
+            wall.type_line = Box::new(move |pid, line| {
+                anyhow::ensure!(!line.contains("lost"), "can't be reached");
+                lines.borrow_mut().push((pid, line));
+                Ok(())
+            });
+            wall.handle(Event::Appeared(2));
+            wall.handle(Event::ReportsStarted(1, 0));
+            wall.handle(Event::ReportsStarted(2, 1));
+        });
+        let enter_world = |cx: &mut VisualTestContext, pid| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(Event::Report(pid, Report::Status(Some(Status::default()))));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        click(cx, "chat-tab");
+        // There has to be a client to type into.
+        assert!(cx.debug_bounds("recall-0").is_none());
+        click(cx, "chat-of-2");
+        click(cx, "recall-0");
+        wall.read_with(cx, |wall, _| {
+            let error = wall.error.as_deref().unwrap();
+            assert!(error.contains("isn't in the world"), "{error}");
+        });
+        enter_world(cx, 2);
+        click(cx, "recall-0");
+        assert_eq!(*typed.borrow(), [(2, "@lifestone".to_string())]);
+        wall.read_with(cx, |wall, _| assert!(wall.error.is_none()));
+        typed.borrow_mut().clear();
+
+        // Answering a tell picks who got it, from anywhere on the page.
+        enter_world(cx, 1);
+        click(cx, "chat-of-0");
+        wall.update(cx, |wall, cx| {
+            let creature = tell::tests::tell("Crier", 0x7000_0001, "Hi");
+            for message in [tell::tests::tell("Bob", 0x5000_0001, "Hi"), creature] {
+                wall.handle(Event::Report(1, Report::Message(message)));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "reply-1");
+        cx.simulate_input("hey");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*typed.borrow(), [(1, "@tell Bob, hey".to_string())]);
+        // The game would say this out loud. It stays, to be corrected.
+        cx.simulate_input("lifestone");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed.borrow().len(), 1);
+        wall.read_with(cx, |wall, cx| {
+            assert!(wall.error.is_some());
+            assert_eq!(wall.line.read(cx).text(), "lifestone");
+        });
+        // So does what couldn't be sent.
+        wall.update(cx, |wall, cx| wall.line.update(cx, |line, cx| line.set_text("", cx)));
+        cx.simulate_input("@lost");
+        cx.simulate_keystrokes("enter");
+        wall.read_with(cx, |wall, cx| {
+            assert_eq!(wall.error.as_deref(), Some("Client 1: can't be reached"));
+            assert_eq!(wall.line.read(cx).text(), "@lost");
+        });
+        // It isn't for another client.
+        click(cx, "chat-of-2");
+        wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
+
+        // Leaving gives the keys back.
+        let typing = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| wall.read(cx).line.read(cx).is_focused(window))
+        };
+        click(cx, "chat-of-1");
+        click(cx, "reply-1");
+        assert!(typing(cx));
+        click(cx, "vitals-tab");
+        assert!(!typing(cx));
+        cx.dispatch_action(ShowWall);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Clients));
+
+        // The next character doesn't answer for this one.
+        click(cx, "chat-tab");
+        click(cx, "reply-1");
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(1, Report::Status(None)));
+            cx.notify();
+        });
+        enter_world(cx, 1);
+        assert!(cx.debug_bounds("reply-1").is_none());
+        wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
+    }
+
+    #[gpui::test]
+    fn losing_touch_for_a_moment_keeps_what_is_typed(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        let in_world = || Event::Report(1, Report::Status(Some(Status::default())));
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::ReportsStarted(1, 0));
+            wall.handle(in_world());
+            let message = tell::tests::tell("Bob", 0x5000_0001, "Hi");
+            wall.handle(Event::Report(1, Report::Message(message)));
+        });
+        click(cx, "chat-tab");
+        click(cx, "chat-of-1");
+        click(cx, "reply-1");
+        cx.simulate_input("hey");
+        let handle = |cx: &mut VisualTestContext, events: Vec<Event>| {
+            wall.update(cx, |wall, cx| {
+                events.into_iter().for_each(|event| wall.handle(event));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let text = |cx: &mut VisualTestContext| {
+            wall.read_with(cx, |wall, cx| wall.line.read(cx).text().to_string())
+        };
+        // The relay says who's in the world too.
+        let playing = |selected| {
+            let screen = Screen::World;
+            Event::State(1, ClientState { screen, selected, ..Default::default() })
+        };
+        handle(cx, vec![playing(Some(7))]);
+        // As when a line can't be sent.
+        handle(cx, vec![Event::ReportsEnded(1, 0)]);
+        assert_eq!(text(cx), "@tell Bob, hey");
+        handle(cx, vec![Event::ReportsStarted(1, 1), in_world()]);
+        assert_eq!(text(cx), "@tell Bob, hey");
+        assert!(cx.debug_bounds("reply-1").is_some());
+
+        handle(cx, vec![Event::ReportsEnded(1, 1), playing(Some(7))]);
+        assert_eq!(text(cx), "@tell Bob, hey");
+        // Another character shouldn't answer for this one.
+        handle(cx, vec![Event::State(1, ClientState::default())]);
+        assert_eq!(text(cx), "");
+        assert!(cx.debug_bounds("reply-1").is_none());
+
+        // It can be behind the DLL, but what's new stays.
+        cx.simulate_input("@loc");
+        let message = tell::tests::tell("Ann", 0x5000_0002, "Hi");
+        let told = Event::Report(1, Report::Message(message));
+        handle(cx, vec![Event::ReportsStarted(1, 2), told, in_world(), playing(Some(8))]);
+        assert_eq!(text(cx), "@loc");
+        assert!(cx.debug_bounds("reply-1").is_some());
+        // Without the relay, the DLL still says if the character leaves.
+        let down = || Event::Disconnected { retrying: true };
+        let up = |selected| vec![Event::Appeared(1), playing(Some(selected)), Event::Scanned];
+        handle(cx, vec![down()]);
+        handle(cx, up(9));
+        assert_eq!(text(cx), "@loc");
+        assert!(cx.debug_bounds("reply-1").is_some());
+        // Without either, nothing does.
+        handle(cx, vec![Event::ReportsEnded(1, 2)]);
+        assert_eq!(text(cx), "@loc");
+        handle(cx, vec![down()]);
+        assert_eq!(text(cx), "");
+        // Nor if the relay can't see who it is.
+        cx.simulate_input("@age");
+        handle(cx, vec![Event::Appeared(1), Event::ReportsStarted(1, 3), in_world()]);
+        assert_eq!(text(cx), "@age");
+        handle(cx, vec![Event::ReportsEnded(1, 3)]);
+        assert_eq!(text(cx), "");
     }
 
     #[gpui::test]

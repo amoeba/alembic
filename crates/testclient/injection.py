@@ -25,6 +25,8 @@ class Launcher:
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.reports = Counter()
+        self.typed = []
+        self.tells = []
         self.links = 0
         self.open_links = 0
         self.lines = []
@@ -61,12 +63,24 @@ class Launcher:
         self.links += 1
         self.open_links += 1
         for line in lines:
-            self.reports[next(iter(json.loads(line)))] += 1
+            kind, report = next(iter(json.loads(line).items()))
+            self.reports[kind] += 1
+            if kind == "chat" and "yped" in report["text"]:
+                self.typed.append(report["text"])
+            if kind == "message":
+                self.tells.append(bytes(report))
         self.open_links -= 1
 
     def send(self, line):
         self.relay.stdin.write(f"{line}\n")
         self.relay.stdin.flush()
+
+    def type(self, *lines):
+        commands = "".join(json.dumps({"type": line}) + "\n" for line in lines)
+        # In two parts, as the DLL can get them.
+        self.sockets[-1].sendall(commands[:5].encode())
+        time.sleep(0.3)
+        self.sockets[-1].sendall(commands[5:].encode())
 
     def close(self):
         self.relay.stdin.close()
@@ -119,6 +133,15 @@ first.inject(pid)
 wait(lambda: first.reports["mouse_look"] > 0, "mouse look")
 assert not first.said("failed") and not first.said("gone"), first.lines
 print(f"Injected and ejected {rounds} times")
+
+lines = ["@lifestone", "/tell Bob, hi"]
+first.sockets[-1].sendall(b'{"dance":1}\n')
+first.type("lifestone", lines[0], "@a\n@b", lines[1])
+wait(lambda: len(first.typed) >= 2 and len(first.tells) >= 2, "typing")
+time.sleep(0.5)
+assert first.typed == [f"Typed {line}" for line in lines], first.typed
+assert len(first.tells) == 2 and lines[1].encode() in first.tells[1], first.tells
+print("Typed commands, and nothing else, and got tells")
 
 first.send(f"{pid} {HOOK_TOO} 1 0")
 first.send(f"eject {pid}")

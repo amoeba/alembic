@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod frame;
 pub mod input;
+pub mod message;
 pub mod net;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,17 +46,18 @@ impl Drop for Running {
 }
 
 /// The functions that `enable` hooks.
-const TARGETS: [usize; 4] = [
+const TARGETS: [usize; 5] = [
     chat::ADD_TEXT_TO_SCROLL,
     frame::USE_TIME,
     input::USE_TIME,
     input::WINDOW_PROC,
+    message::PROCESS_MESSAGE,
 ];
 
 /// How the hooked functions begin while our hooks are in place.
-static HOOKED: Mutex<Option<[[u8; 5]; 4]>> = Mutex::new(None);
+static HOOKED: Mutex<Option<[[u8; 5]; TARGETS.len()]>> = Mutex::new(None);
 
-unsafe fn code() -> [[u8; 5]; 4] {
+unsafe fn code() -> [[u8; 5]; TARGETS.len()] {
     TARGETS.map(|target| unsafe { (target as *const [u8; 5]).read_volatile() })
 }
 
@@ -93,6 +95,7 @@ unsafe fn switch(on: bool) -> Result<(), String> {
             one(&frame::Hook_UseTime, on),
             one(&input::Hook_UseTime, on),
             one(&input::Hook_WindowProc, on),
+            one(&message::Hook_ProcessMessage, on),
         ]
     };
     results.into_iter().collect()

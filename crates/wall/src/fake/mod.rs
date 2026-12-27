@@ -12,11 +12,12 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::client_config::{LaunchCommand, WineClientConfig};
 use libalembic::community::CommunityServer;
+use libalembic::link::Report;
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
 use crate::Event;
-use crate::backend::Inject;
+use crate::backend::{Inject, TypeLine};
 use crate::config::{Config, Sources};
 
 /// The account that never launches.
@@ -42,6 +43,15 @@ fn inject(events: UnboundedSender<Event>) -> Inject {
         } else {
             Event::ReportsEnded(pid, 0)
         });
+    })
+}
+
+/// Pretend to type into a client, which only says so.
+fn type_line(events: UnboundedSender<Event>) -> TypeLine {
+    Box::new(move |pid, line| {
+        let text = format!("You typed: {line}");
+        let _ = events.unbounded_send(Event::Report(pid, Report::Chat { kind: 0, text }));
+        Ok(())
     })
 }
 
