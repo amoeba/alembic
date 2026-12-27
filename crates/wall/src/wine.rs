@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -28,8 +28,8 @@ const LAUNCH_INTERVAL: Duration = Duration::from_secs(3);
 const ERROR_TIME: Duration = Duration::from_secs(1);
 /// How long to wait for the relay to take its last messages.
 const FLUSH_TIME: Duration = Duration::from_millis(500);
-/// A relay that stops sooner than this isn't worth replacing, since the next one
-/// probably would too.
+/// A relay that stops sooner than this after it was ready, or never was, isn't worth
+/// replacing, since the next one probably would stop too.
 const RELAY_WORKED: Duration = Duration::from_secs(10);
 
 /// What we say when we give up on the relay.
@@ -57,12 +57,22 @@ pub struct Relay {
     /// Whether we meant it to stop.
     stopping: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    child: Arc<Mutex<Child>>,
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Relaxed);
         self.messages = None;
+        if !self.ready.load(Ordering::Relaxed) {
+            // It may be stuck, and not notice that we're gone. If this is locked, it's
+            // exiting already.
+            if let Ok(mut child) = self.child.try_lock() {
+                let _ = child.kill();
+            }
+            return;
+        }
         // We may be about to quit, which would end the thread that writes them.
         let _ = self.written.recv_timeout(FLUSH_TIME);
     }
@@ -80,8 +90,13 @@ impl Relay {
     }
 
     pub fn start(client: &WineClientConfig, events: UnboundedSender<Event>) -> Result<Self> {
-        let mut child = cork_command(client)?
-            .arg("relay")
+        let mut command = cork_command(client)?;
+        command.arg("relay");
+        Self::run(command, events)
+    }
+
+    fn run(mut command: Command, events: UnboundedSender<Event>) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -91,8 +106,10 @@ impl Relay {
 
         let stopping = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(child));
         let (stopped, has_exited) = (stopping.clone(), exited.clone());
-        let started = Instant::now();
+        let (is_ready, running) = (ready.clone(), child.clone());
 
         // The relay exits once this thread ends and closes its stdin.
         let (sender, messages) = mpsc::channel::<Message>();
@@ -115,9 +132,14 @@ impl Relay {
         });
 
         std::thread::spawn(move || {
+            let mut worked_since = None;
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line.trim() == "ready" && !stopped.load(Ordering::Relaxed) {
-                    let _ = events.unbounded_send(Event::Relay(RelayStatus::Connected));
+                if line.trim() == "ready" {
+                    worked_since = Some(Instant::now());
+                    is_ready.store(true, Ordering::Relaxed);
+                    if !stopped.load(Ordering::Relaxed) {
+                        let _ = events.unbounded_send(Event::Relay(RelayStatus::Connected));
+                    }
                 }
                 let event = match line.trim().split_once(' ') {
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
@@ -132,10 +154,10 @@ impl Relay {
                     let _ = events.unbounded_send(event);
                 }
             }
-            let _ = child.wait();
+            let _ = running.lock().unwrap().wait();
             has_exited.store(true, Ordering::Relaxed);
             if !stopped.load(Ordering::Relaxed) {
-                let retrying = started.elapsed() >= RELAY_WORKED;
+                let retrying = worked_since.is_some_and(|since| since.elapsed() >= RELAY_WORKED);
                 let _ = events.unbounded_send(Event::Disconnected { retrying });
                 if !retrying {
                     let _ = events.unbounded_send(Event::Failed(RELAY_STOPPED.into()));
@@ -148,6 +170,8 @@ impl Relay {
             written,
             stopping,
             exited,
+            ready,
+            child,
         })
     }
 }
@@ -432,6 +456,43 @@ mod tests {
         let end = "crashing\n-- client 32 closed its output, so it has probably exited \
                    (status unknown) --\n-- cork's own status: exit status: 0 --\n";
         assert!(text.ends_with(end), "{text}");
+    }
+
+    fn run_relay(script: &str) -> (Relay, futures::channel::mpsc::UnboundedReceiver<Event>) {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let (sender, events) = futures::channel::mpsc::unbounded();
+        (Relay::run(command, sender).unwrap(), events)
+    }
+
+    #[test]
+    fn says_how_the_relay_is_doing() {
+        let (_relay, events) = run_relay("echo ready; echo client 7");
+        let events: Vec<Event> = futures::executor::block_on_stream(events).collect();
+        assert!(matches!(
+            events[..],
+            [
+                Event::Relay(RelayStatus::Connected),
+                Event::Appeared(7),
+                Event::Disconnected { retrying: false },
+                Event::Failed(_),
+            ]
+        ));
+        // However long it took, it never worked.
+        let (_relay, events) = run_relay("exit 1");
+        let first = futures::executor::block_on_stream(events).next();
+        assert!(matches!(first, Some(Event::Disconnected { retrying: false })));
+    }
+
+    #[test]
+    fn replacing_a_stuck_relay_kills_it() {
+        let (relay, events) = run_relay("exec sleep 60");
+        let (exited, started) = (relay.exited.clone(), Instant::now());
+        drop(relay);
+        // We asked for this, so it's not news. This ends once the relay has.
+        assert_eq!(futures::executor::block_on_stream(events).count(), 0);
+        assert!(exited.load(Ordering::Relaxed));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
