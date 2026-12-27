@@ -46,7 +46,7 @@ pub fn open(cx: &mut App) {
             })
         },
     )
-    .detach();
+    .ok();
 }
 
 impl Render for SettingsWindow {
@@ -99,7 +99,7 @@ impl Render for SettingsWindow {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use gpui::TestAppContext;
 

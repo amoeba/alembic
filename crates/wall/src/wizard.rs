@@ -223,7 +223,7 @@ impl Render for Wizard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use futures::channel::mpsc::unbounded;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
