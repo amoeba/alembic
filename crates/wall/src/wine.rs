@@ -5,6 +5,7 @@ mod log;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -19,6 +20,7 @@ use libalembic::link::ADDRESS_VARIABLE;
 use libalembic::settings::{Account, ServerInfo};
 
 use crate::Event;
+use crate::link::Live;
 use crate::message::Message;
 use log::LaunchLog;
 
@@ -51,8 +53,8 @@ pub enum RelayStatus {
 /// Cork's relay, which passes messages to clients. See its relay.rs. It exits when this
 /// is dropped, after passing on everything it was sent.
 pub struct Relay {
-    /// Always here until this is dropped.
-    messages: Option<mpsc::Sender<Message>>,
+    /// Lines for its stdin. Always here until this is dropped.
+    messages: Option<mpsc::Sender<String>>,
     /// Disconnects once every message has been written.
     written: mpsc::Receiver<()>,
     /// Whether we meant it to stop.
@@ -90,14 +92,38 @@ impl Relay {
     }
 
     pub fn send(&self, message: Message) {
+        let Message {
+            pid,
+            id,
+            wparam,
+            lparam,
+        } = message;
+        // The client is 32-bit, and so is the relay's signed LPARAM.
+        self.write(format!("{pid} {id} {wparam} {}\n", lparam as i32));
+    }
+
+    /// Put Alembic's DLL into a client, or take it out. The relay says if that fails.
+    pub fn inject(&self, pid: u32, inject: bool) {
+        let word = if inject { "inject" } else { "eject" };
+        self.write(format!("{word} {pid}\n"));
+    }
+
+    fn write(&self, line: String) {
         if let Some(messages) = &self.messages {
-            let _ = messages.send(message);
+            let _ = messages.send(line);
         }
     }
 
-    pub fn start(client: &WineClientConfig, events: UnboundedSender<Event>) -> Result<Self> {
+    /// Clients that have Alembic's DLL will report to `address`.
+    pub fn start(
+        client: &WineClientConfig,
+        address: SocketAddr,
+        events: UnboundedSender<Event>,
+    ) -> Result<Self> {
         let mut command = cork_command(client)?;
-        command.arg("relay");
+        command
+            .arg("relay")
+            .env(ADDRESS_VARIABLE, address.to_string());
         Self::run(command, events)
     }
 
@@ -119,19 +145,11 @@ impl Relay {
         let is_ready = ready.clone();
 
         // The relay exits once this thread ends and closes its stdin.
-        let (sender, messages) = mpsc::channel::<Message>();
+        let (sender, messages) = mpsc::channel::<String>();
         let (writing, written) = mpsc::channel();
         std::thread::spawn(move || {
             let _writing: mpsc::Sender<()> = writing;
-            for message in messages {
-                let Message {
-                    pid,
-                    id,
-                    wparam,
-                    lparam,
-                } = message;
-                // The client is 32-bit, and so is the relay's signed LPARAM.
-                let line = format!("{pid} {id} {wparam} {}\n", lparam as i32);
+            for line in messages {
                 if stdin.write_all(line.as_bytes()).is_err() {
                     return;
                 }
@@ -144,7 +162,7 @@ impl Relay {
                 // Older versions of cork only say something once there's a client.
                 let word = line.split_whitespace().next();
                 if worked_since.is_none()
-                    && matches!(word, Some("ready" | "client" | "gone" | "state"))
+                    && matches!(word, Some("ready" | "scanned" | "client" | "gone" | "state"))
                 {
                     worked_since = Some(Instant::now());
                     is_ready.store(true, Ordering::Relaxed);
@@ -153,9 +171,12 @@ impl Relay {
                     }
                 }
                 let event = match line.trim().split_once(' ') {
+                    None if line.trim() == "scanned" => Some(Event::Scanned),
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
                     Some(("state", state)) => parse_state(state),
+                    Some(("done", pid)) => pid.parse().ok().map(Event::InjectDone),
+                    Some(("failed", failure)) => parse_failure(failure),
                     _ => None,
                 };
                 // Once we've moved on, its clients aren't ours any more.
@@ -187,6 +208,11 @@ impl Relay {
     }
 }
 
+fn parse_failure(line: &str) -> Option<Event> {
+    let (pid, error) = line.split_once(' ')?;
+    Some(Event::InjectFailed(pid.parse().ok()?, error.into()))
+}
+
 fn parse_state(line: &str) -> Option<Event> {
     let (pid, state) = line.split_once(' ')?;
     Some(Event::State(
@@ -195,10 +221,12 @@ fn parse_state(line: &str) -> Option<Event> {
     ))
 }
 
-/// Launch a client for each account, one after another. They report to `address`.
+/// Launch a client for each account, one after another, until it isn't `live`. They report
+/// to `address`.
 pub fn launch(
     client: WineClientConfig,
     address: SocketAddr,
+    live: Live,
     accounts: Vec<(ServerInfo, Account)>,
     events: UnboundedSender<Event>,
 ) {
@@ -207,11 +235,14 @@ pub fn launch(
             if i > 0 {
                 std::thread::sleep(LAUNCH_INTERVAL);
             }
+            if !live.get() {
+                return;
+            }
             let event = match launch_one(&client, address, server, account) {
                 Ok(pid) => Event::Launched(pid, AccountKey::new(server, account)),
                 Err(error) => Event::Failed(format!("{}: {error:#}", account.username)),
             };
-            let _ = events.unbounded_send(event);
+            live.send(&events, event);
         }
     });
 }
@@ -230,12 +261,15 @@ fn launch_one(
         .args(["--account", &account.username])
         .args(["--password", &account.password]);
     // Clients work without our DLL. They just don't report anything.
-    if find_cork()?.with_file_name("alembic.dll").exists() {
+    let ours = find_cork()?.with_file_name("alembic.dll").exists();
+    if ours {
         command
             .arg("--alembic-dll")
             .env(ADDRESS_VARIABLE, address.to_string());
     }
-    if let Some(dll) = client.selected_dll.and_then(|i| client.dlls.get(i)) {
+    let dll = client.selected_dll.and_then(|i| client.dlls.get(i));
+    // An installed copy of ours would only be in its way.
+    if let Some(dll) = dll.filter(|dll| !(ours && is_alembics(&dll.dll_path))) {
         command.arg("--dll").arg(&dll.dll_path);
         if let Some(function) = &dll.startup_function {
             command.arg("--function").arg(function);
@@ -243,6 +277,13 @@ fn launch_one(
     }
     let log = LaunchLog::create(&log::folder()?, &account.password);
     run_launch(command, log)
+}
+
+/// Whether this is Alembic's DLL, by its path in Windows.
+fn is_alembics(dll: &Path) -> bool {
+    let path = dll.to_string_lossy();
+    let name = path.rsplit(['\\', '/']).next();
+    name.is_some_and(|name| name.eq_ignore_ascii_case("alembic.dll"))
 }
 
 /// Run cork until it says which PID the client got. From then on, everything cork, Wine
@@ -478,6 +519,9 @@ mod tests {
 
     #[test]
     fn says_how_the_relay_is_doing() {
+        let (_relay, events) = run_relay("echo ready; echo scanned");
+        let second = futures::executor::block_on_stream(events).nth(1);
+        assert!(matches!(second, Some(Event::Scanned)));
         for script in ["echo ready; echo client 7", "echo client 7"] {
             let (_relay, events) = run_relay(script);
             let events: Vec<Event> = futures::executor::block_on_stream(events).collect();
@@ -495,6 +539,27 @@ mod tests {
         let (_relay, events) = run_relay("exit 1");
         let first = futures::executor::block_on_stream(events).next();
         assert!(matches!(first, Some(Event::Disconnected { retrying: false })));
+    }
+
+    #[test]
+    fn knows_our_dll_by_name() {
+        assert!(is_alembics(Path::new(r"C:\Alembic\Alembic.dll")));
+        assert!(is_alembics(Path::new("/opt/alembic.dll")));
+        assert!(!is_alembics(Path::new(r"C:\Decal 3.0\Inject.dll")));
+    }
+
+    #[test]
+    fn asks_the_relay_to_inject() {
+        // Fails whatever it's asked for.
+        let script = "echo ready; while read word pid; do echo failed $pid no $word; done";
+        let (relay, events) = run_relay(script);
+        relay.inject(7, true);
+        relay.inject(8, false);
+        let events: Vec<Event> = futures::executor::block_on_stream(events).take(3).collect();
+        let [_, Event::InjectFailed(7, inject), Event::InjectFailed(8, eject)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!([inject, eject], ["no inject", "no eject"]);
     }
 
     #[test]

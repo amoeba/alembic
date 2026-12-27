@@ -253,6 +253,7 @@ mod tests {
             launch: Box::new(|_| {}),
             configure: Box::new(|_| {}),
             reconnect: Box::new(|| {}),
+            inject: Box::new(|_, _| {}),
         };
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;

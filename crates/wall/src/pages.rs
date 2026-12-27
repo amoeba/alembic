@@ -9,7 +9,8 @@ use gpui::{
 };
 use libalembic::link::Vital;
 
-use crate::{Wall, ui};
+use crate::wine::RelayStatus;
+use crate::{Client, Wall, ui};
 
 /// How many lines of chat to keep for each client.
 const LINES: usize = 1000;
@@ -64,6 +65,11 @@ impl ChatLog {
             let end = self.list.item_count();
             self.list.splice(end..end, 1);
         }
+    }
+
+    #[cfg(test)]
+    pub fn has(&self, pid: u32) -> bool {
+        self.lines.iter().any(|line| line.pid == pid)
     }
 
     /// Forget a client, whose PID could be another's next time.
@@ -137,18 +143,19 @@ impl Wall {
 
     /// The number of a client's tile, and its name.
     fn numbered_name(&self, pid: u32) -> String {
-        let i = self.clients.iter().position(|p| *p == pid);
+        let i = self.open_clients().position(|p| p == pid);
         let number = i.map(|i| format!("{}  ", i + 1)).unwrap_or_default();
         format!("{number}{}", self.name(pid))
     }
 
     /// Every client's health, stamina and mana, and where it is. Click one to play it.
     pub fn vitals_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.clients.is_empty() {
+        if self.open_clients().next().is_none() {
             return empty("No clients running.");
         }
-        let rows = self.clients.iter().map(|pid| {
-            let pid = *pid;
+        let rows = self.open_clients().map(|pid| {
+            let client = &self.clients[&pid];
+            let status = client.status.as_ref();
             let row = div()
                 .id(("vitals", pid as usize))
                 .debug_selector(move || format!("vitals-{pid}"))
@@ -174,7 +181,7 @@ impl Wall {
                         .flex_1()
                         .min_w(px(180.0))
                         .child(div().text_sm().truncate().child(self.numbered_name(pid)))
-                        .children(self.statuses.get(&pid).map(|status| {
+                        .children(status.map(|status| {
                             let place = status.place.map(|place| place.to_string());
                             div()
                                 .text_xs()
@@ -182,7 +189,7 @@ impl Wall {
                                 .child(place.unwrap_or_else(|| "Indoors".into()))
                         })),
                 );
-            match self.statuses.get(&pid) {
+            let row = match status {
                 Some(status) => row.child(
                     div()
                         .debug_selector(move || format!("vital-bars-{pid}"))
@@ -200,9 +207,17 @@ impl Wall {
                         .flex_none()
                         .text_xs()
                         .text_color(rgb(ui::MUTED))
-                        .child("Not in the world, or not launched from here"),
+                        .child(if !client.links.is_empty() {
+                            "Not in the world"
+                        } else {
+                            "Doesn't have Alembic's DLL"
+                        }),
                 ),
-            }
+            };
+            // The relay is what does it.
+            row.when(self.relay.0 == RelayStatus::Connected, |row| {
+                row.child(self.dll_button(pid, client, cx))
+            })
         });
         div()
             .id("vitals")
@@ -216,10 +231,31 @@ impl Wall {
             .into_any_element()
     }
 
+    /// Puts Alembic's DLL into a running client, or takes it out.
+    fn dll_button(&self, pid: u32, client: &Client, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match (client.injecting, !client.links.is_empty()) {
+            (true, true) => "Ejecting…",
+            (true, false) => "Injecting…",
+            (false, true) => "Eject",
+            (false, false) => "Inject",
+        };
+        ui::pill(("dll-of", pid as usize), false)
+            .w(px(70.0))
+            .text_center()
+            .when(client.injecting, |pill| pill.opacity(0.5))
+            .child(label)
+            .on_click(cx.listener(move |wall, _, _, cx| {
+                // The rest of the row plays the client.
+                cx.stop_propagation();
+                wall.toggle_dll(pid);
+                cx.notify();
+            }))
+    }
+
     /// What every client's chat window says, or only one's.
     pub fn chat_page(&self, cx: &mut Context<Self>) -> AnyElement {
         // We can have chat from clients that we've lost touch with.
-        let mut pids: BTreeSet<u32> = self.clients.clone();
+        let mut pids: BTreeSet<u32> = self.open_clients().collect();
         pids.extend(self.chat.lines.iter().map(|line| line.pid));
         // The one picked may have nothing to say, and then there has to be a way to see that.
         pids.extend(self.chat.only);
@@ -234,7 +270,7 @@ impl Wall {
                 }))
         });
         let lines = if self.chat.shown().next().is_none() {
-            empty("No chat yet. It comes from clients launched from here.")
+            empty("No chat yet. It comes from clients that have Alembic's DLL.")
         } else {
             list(
                 self.chat.list.clone(),

@@ -9,7 +9,7 @@ use libalembic::settings::{Account, ClientConfigType, ServerInfo};
 
 use crate::Event;
 use crate::capture::{self, Frames};
-use crate::link;
+use crate::link::{self, Links};
 use crate::message::Message;
 use crate::wine::{self, Relay, RelayStatus};
 
@@ -18,6 +18,7 @@ pub type Watch = Box<dyn Fn(Option<u32>)>;
 pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>)>;
 pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
 pub type Reconnect = Box<dyn Fn()>;
+pub type Inject = Box<dyn Fn(u32, bool)>;
 
 /// Besides these, a backend fills in `Frames` and reports `Event`s.
 pub struct Backend {
@@ -31,11 +32,14 @@ pub struct Backend {
     pub configure: Configure,
     /// Get back in touch with the clients after `Event::Disconnected`, with a new relay.
     pub reconnect: Reconnect,
+    /// Put Alembic's DLL into a running client, or take it out if false. It reports once
+    /// it's in, and stops before it's out.
+    pub inject: Inject,
 }
 
-/// The game client in use, and the relay in its Wine prefix.
-#[derive(Default)]
+/// The game client in use, and what connects us to the ones in its Wine prefix.
 struct Current {
+    links: Links,
     client: Option<WineClientConfig>,
     relay: Option<Relay>,
 }
@@ -52,7 +56,7 @@ impl Current {
         };
         // Before it starts, since it reports the rest itself.
         tell(RelayStatus::Starting);
-        match Relay::start(client, events.clone()) {
+        match Relay::start(client, self.links.address, events.clone()) {
             Ok(relay) => self.relay = Some(relay),
             Err(error) => {
                 tell(RelayStatus::Stopped);
@@ -69,8 +73,11 @@ impl Backend {
         frames: Frames,
         events: UnboundedSender<Event>,
     ) -> anyhow::Result<Self> {
-        let address = link::listen(events.clone())?;
-        let current = Rc::new(RefCell::new(Current::default()));
+        let current = Rc::new(RefCell::new(Current {
+            links: link::listen(events.clone())?,
+            client: None,
+            relay: None,
+        }));
         let capture = OnceCell::new();
         Ok(Self {
             send: Box::new({
@@ -102,7 +109,16 @@ impl Backend {
                     if !current.relay.as_ref().is_some_and(Relay::is_running) {
                         current.connect(&events);
                     }
-                    wine::launch(client, address, accounts, events.clone());
+                    let (address, live) = (current.links.address, current.links.live.clone());
+                    wine::launch(client, address, live, accounts, events.clone());
+                }
+            }),
+            inject: Box::new({
+                let current = current.clone();
+                move |pid, inject| {
+                    if let Some(relay) = &current.borrow().relay {
+                        relay.inject(pid, inject);
+                    }
                 }
             }),
             reconnect: Box::new({
@@ -125,8 +141,18 @@ impl Backend {
                 let changed = current.client.as_ref().map(command) != client.map(command);
                 current.client = client.cloned();
                 if changed {
-                    // The old relay's clients are out of reach now.
+                    // The old relay's clients are out of reach now. PIDs are only unique
+                    // within a prefix, so nothing more may come from them.
+                    current.relay = None;
+                    current.links.close();
                     let _ = events.unbounded_send(Event::Disconnected { retrying: false });
+                    match link::listen(events.clone()) {
+                        Ok(links) => current.links = links,
+                        Err(error) => {
+                            let _ = events.unbounded_send(Event::Failed(format!("{error:#}")));
+                        }
+                    }
+                    let _ = events.unbounded_send(Event::ClientChanged);
                     current.connect(&events);
                 }
             }),

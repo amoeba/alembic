@@ -7,80 +7,149 @@
 //! Reads one message per line from stdin, until it closes:
 //!
 //!     <pid> <message> <wparam> <lparam>
+//!     inject <pid>
+//!     eject <pid>
 //!
 //! and writes to stdout once it's running, as client windows come and go, and as what
 //! they're doing changes, with a `ClientState` as JSON:
 //!
 //!     ready
+//!     scanned
 //!     client <pid>
 //!     gone <pid>
 //!     state <pid> <json>
+//!     done <pid>
+//!     failed <pid> <why it couldn't be injected or ejected>
+//!
+//! Each `inject` and `eject` gets a `done` or `failed`.
+//!
+//! `scanned` comes once, after every client that was running already.
+//!
+//! If `ALEMBIC_LINK` has the address of a launcher, Alembic's DLL in every client that
+//! isn't reporting to another is told to report to it. Injecting needs that too. See `libalembic::link`.
 //!
 //! PIDs are Windows ones. Each client window is retitled to end in `#<pid>`, so
 //! that the program can tell which window on the host belongs to which client.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::net::SocketAddr;
 use std::sync::{LazyLock, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use libalembic::characters::ClientState;
+use libalembic::link::ADDRESS_VARIABLE;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SendNotifyMessageW, SetWindowTextW,
 };
 use windows::core::{BOOL, HSTRING};
 
+use crate::dll;
+
 const TITLE: &str = "Asheron's Call";
 
 /// Client windows by PID. Handles are kept as integers so they can cross threads.
 static CLIENTS: LazyLock<Mutex<HashMap<u32, isize>>> = LazyLock::new(Default::default);
 
+#[derive(Debug, PartialEq)]
+enum Command {
+    Send(u32, u32, usize, isize),
+    Inject(u32),
+    Eject(u32),
+}
+
 pub fn run() -> Result<()> {
+    let link = std::env::var(ADDRESS_VARIABLE).ok();
+    let link = link.and_then(|address| address.parse::<SocketAddr>().ok());
+    let port = link.map(|address| address.port());
+
     let mut out = std::io::stdout();
     writeln!(out, "ready")?;
     out.flush()?;
 
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let mut states = HashMap::new();
+        let mut scanned = false;
         loop {
             // Stdout closing means the program has gone, and stdin will follow.
-            if watch_clients(&mut states).is_err() {
+            if watch_clients(&mut states, port).is_err() {
                 return;
+            }
+            if !scanned {
+                scanned = true;
+                let mut out = std::io::stdout().lock();
+                if writeln!(out, "scanned").and_then(|()| out.flush()).is_err() {
+                    return;
+                }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     });
 
+    let mut changes: Vec<JoinHandle<()>> = Vec::new();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         match parse(&line) {
-            Some((pid, message, wparam, lparam)) => {
-                let window = CLIENTS.lock().unwrap().get(&pid).copied();
-                if let Some(window) = window {
+            Some(Command::Send(pid, message, wparam, lparam)) => {
+                if let Some(window) = window(pid) {
                     // Not PostMessage: the client's message loop would translate a
                     // posted key into a character using the real keyboard's shift
                     // state. Sent messages skip that, and don't wait for the client.
                     let _ = unsafe {
-                        SendNotifyMessageW(
-                            HWND(window as *mut _),
-                            message,
-                            WPARAM(wparam),
-                            LPARAM(lparam),
-                        )
+                        SendNotifyMessageW(window, message, WPARAM(wparam), LPARAM(lparam))
                     };
                 }
             }
+            // These take a while, and input can't wait for them.
+            Some(Command::Inject(pid)) => changes.push(change(pid, move |window| {
+                let port = port.context("There's no launcher to report to")?;
+                dll::inject(pid, window, port)
+            })),
+            Some(Command::Eject(pid)) => {
+                changes.push(change(pid, move |window| dll::eject(pid, window)));
+            }
             None => eprintln!("Relay: ignoring bad line: {line:?}"),
         }
+        changes.retain(|change| !change.is_finished());
     }
+    // While the DLL loads, it needs us to say what for.
+    for change in changes {
+        let _ = change.join();
+    }
+    dll::finish_loading();
     Ok(())
 }
 
-fn parse(line: &str) -> Option<(u32, u32, usize, isize)> {
+fn window(pid: u32) -> Option<HWND> {
+    let window = CLIENTS.lock().unwrap().get(&pid).copied();
+    window.map(|window| HWND(window as *mut _))
+}
+
+/// Do something to a client on a thread of its own, and say how that went.
+fn change(pid: u32, change: impl FnOnce(HWND) -> Result<()> + Send + 'static) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let result = window(pid).context("It has closed").and_then(change);
+        let line = match result {
+            Ok(()) => format!("done {pid}"),
+            Err(error) => format!("failed {pid} {error:#}").replace('\n', " "),
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+    })
+}
+
+fn parse(line: &str) -> Option<Command> {
+    if let Some(pid) = line.strip_prefix("inject ") {
+        return pid.trim().parse().ok().map(Command::Inject);
+    }
+    if let Some(pid) = line.strip_prefix("eject ") {
+        return pid.trim().parse().ok().map(Command::Eject);
+    }
     let mut parts = line.split_ascii_whitespace();
-    let parsed = (
+    let parsed = Command::Send(
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
@@ -89,8 +158,9 @@ fn parse(line: &str) -> Option<(u32, u32, usize, isize)> {
     parts.next().is_none().then_some(parsed)
 }
 
-/// Update `CLIENTS` and `states`, report what changed, and tag new clients' titles.
-fn watch_clients(states: &mut HashMap<u32, ClientState>) -> std::io::Result<()> {
+/// Update `CLIENTS` and `states`, report what changed, tag new clients' titles, and have
+/// their DLL report to this port.
+fn watch_clients(states: &mut HashMap<u32, ClientState>, port: Option<u16>) -> std::io::Result<()> {
     let mut found: HashMap<u32, isize> = HashMap::new();
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut _ as isize)) };
 
@@ -103,6 +173,12 @@ fn watch_clients(states: &mut HashMap<u32, ClientState>) -> std::io::Result<()> 
         let title = HSTRING::from(format!("{TITLE} #{pid}"));
         let _ = unsafe { SetWindowTextW(HWND(*window as *mut _), &title) };
         writeln!(out, "client {pid}")?;
+    }
+
+    if let Some(port) = port {
+        for window in found.values() {
+            dll::link(HWND(*window as *mut _), port);
+        }
     }
 
     states.retain(|pid, _| found.contains_key(pid));
@@ -134,13 +210,19 @@ unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{Command, parse};
 
     #[test]
     fn parses_messages() {
-        assert_eq!(parse("32 512 1 -65535"), Some((32, 512, 1, -65535)));
+        assert_eq!(
+            parse("32 512 1 -65535"),
+            Some(Command::Send(32, 512, 1, -65535))
+        );
         assert_eq!(parse("32 512 1"), None);
         assert_eq!(parse("32 512 1 2 3"), None);
         assert_eq!(parse("x 512 1 2"), None);
+        assert_eq!(parse("inject 32"), Some(Command::Inject(32)));
+        assert_eq!(parse("eject 32"), Some(Command::Eject(32)));
+        assert_eq!(parse("eject"), None);
     }
 }

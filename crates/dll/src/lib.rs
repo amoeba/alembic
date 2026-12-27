@@ -21,7 +21,7 @@ mod link;
 mod logging;
 mod runtime;
 
-use std::{ffi::c_void, thread, time::Duration};
+use std::{ffi::c_void, sync::atomic::Ordering, thread, time::Duration};
 
 use channel::ensure_channel;
 use client::{ensure_client, shutdown_client};
@@ -40,7 +40,7 @@ pub(crate) use windows::Win32::{
 
 fn on_attach() -> Result<(), anyhow::Error> {
     // A launcher that wants reports gets them instead of the desktop app.
-    if link::attach() {
+    if link::attach()? {
         return Ok(());
     }
 
@@ -50,7 +50,7 @@ fn on_attach() -> Result<(), anyhow::Error> {
     unsafe { crate::hooks::net::Hook_Network_RecvFrom.enable().unwrap() }
     unsafe { crate::hooks::net::Hook_Network_SendTo.enable().unwrap() }
     unsafe {
-        crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr
+        crate::hooks::original(&crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr)
             .enable()
             .unwrap()
     }
@@ -59,7 +59,8 @@ fn on_attach() -> Result<(), anyhow::Error> {
 }
 
 fn on_detach() -> anyhow::Result<()> {
-    // The game is exiting, and has already stopped the thread that sends reports.
+    // Either the game is exiting, and has already stopped the thread that sends reports,
+    // or `link::unload` has cleaned up.
     if link::attached() {
         return Ok(());
     }
@@ -67,7 +68,7 @@ fn on_detach() -> anyhow::Result<()> {
     unsafe { crate::hooks::net::Hook_Network_RecvFrom.disable().unwrap() }
     unsafe { crate::hooks::net::Hook_Network_SendTo.disable().unwrap() }
     unsafe {
-        crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr
+        crate::hooks::original(&crate::hooks::chat::Hook_AddTextToScroll_ushort_ptr_ptr)
             .disable()
             .unwrap()
     }
@@ -89,14 +90,25 @@ fn on_detach() -> anyhow::Result<()> {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "system" fn DllMain(_hinst: HANDLE, reason: u32, _reserved: *mut c_void) -> i32 {
+unsafe extern "system" fn DllMain(module: HANDLE, reason: u32, _reserved: *mut c_void) -> i32 {
     unsafe {
         match reason {
             DLL_PROCESS_ATTACH => {
+                link::MODULE.store(module.0, Ordering::Relaxed);
+                if !link::has_room() {
+                    log_message("Not loading: the client is running out of TLS slots");
+                    return 0;
+                }
                 log_message("DllMain: DLL_PROCESS_ATTACH, initializing hooks");
                 match on_attach() {
                     Ok(_) => log_message("on_attach succeeded"),
-                    Err(error) => log_message(&format!("on_attach failed: {error}")),
+                    Err(error) => {
+                        log_message(&format!("on_attach failed: {error}"));
+                        if link::attached() {
+                            // There's nothing of ours in the client, so don't stay.
+                            return 0;
+                        }
+                    }
                 }
             }
             DLL_PROCESS_DETACH => {

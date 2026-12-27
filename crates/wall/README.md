@@ -82,7 +82,15 @@ On X11, unlike Wayland, mouse look stops at the edge of the screen.
 
 ### Vitals, coordinates and chat
 
-**Vitals** lists every character's health, stamina and mana, and its coordinates while it's outdoors. Click one to play it. **Chat** has the last 1000 lines from every client's chat window, or only one client's. A client's chat is forgotten when it closes. These come from Alembic's DLL, so only clients started from the launcher have them, and only if `alembic.dll` was built.
+**Vitals** lists every character's health, stamina and mana, and its coordinates while it's outdoors. Click one to play it. **Chat** has the last 1000 lines from every client's chat window, or only one client's. A client's chat is forgotten when it closes. These come from Alembic's DLL, which clients started from the launcher have if `alembic.dll` was built.
+
+**Eject** on the Vitals page takes the DLL out of a running client, which carries on without it, and **Inject** puts it in, even into a client that was started elsewhere. So you can rebuild the DLL and try it without restarting the client:
+
+```sh
+cargo build --target i686-pc-windows-gnu -p dll
+```
+
+Ejecting fails if another DLL has since hooked the same functions, and changes nothing then.
 
 ## How it works
 
@@ -91,7 +99,8 @@ On X11, unlike Wayland, mouse look stops at the edge of the screen.
 - **Input:** `cork relay` runs in the same Wine prefix and sends clients window messages, which is where the client gets all of its mouse and keyboard input. Clients don't need to be focused, and nothing is injected for this.
   The status bar shows whether the relay is connected. If it stops, clients keep running but the launcher can't see or control them. It's started again by itself, unless it never got going or stopped within 10 seconds. Then **Restart** in the status bar tries again.
 - **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only.
-- **Data from the game:** `cork launch --alembic-dll` injects Alembic's DLL, alongside any DLL chosen in Alembic. The DLL connects to a local port that the launcher passes in `ALEMBIC_LINK`, and sends the reports in `libalembic/src/link.rs`. For the final (2016) `acclient.exe` only.
+- **Data from the game:** `cork launch --alembic-dll` injects Alembic's DLL, alongside any DLL chosen in Alembic. The DLL connects to a local port that the launcher passes in `ALEMBIC_LINK`, and sends the reports in `libalembic/src/link.rs`. Clients outlive the launcher, so when it starts again, its relay tells the DLL in each of them the new port. A DLL that another launcher is using stays with that one until you click **Inject**. For the final (2016) `acclient.exe` only.
+- **Injecting into a running client:** only the client's main thread can safely change its code. So the DLL first steps in front of the window procedure, and adds its hooks when the relay's message gets there. To leave, it removes them from the main thread too, and unloads once nothing can be running its code. Each time takes a few of the client's 1088 TLS slots for good, so after about 150 times in the same client the DLL refuses to load.
 - **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is.
 
 Client windows have to stay open behind the launcher. Minimizing one stops its picture.

@@ -298,6 +298,24 @@ pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
     Ok(())
 }
 
+/// It didn't load the DLL in time, but still could.
+#[derive(Debug)]
+pub struct LoadTimeout {
+    /// A handle to the thread that's loading it, for the caller to close.
+    pub thread: isize,
+}
+
+impl std::fmt::Display for LoadTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The client is taking too long to load the DLL")
+    }
+}
+
+impl std::error::Error for LoadTimeout {}
+
+/// How long a process gets to load a DLL, in milliseconds.
+const LOAD_TIME: u32 = 60_000;
+
 /// Inject a DLL into an existing process
 ///
 /// # Arguments
@@ -337,7 +355,7 @@ pub fn inject_into_process(
     }
 
     // Ensure we free the memory even if subsequent operations fail
-    let _guard = MemoryGuard {
+    let guard = MemoryGuard {
         process_handle,
         address: alloc_mem_address,
         size: dll_path_size,
@@ -392,11 +410,16 @@ pub fn inject_into_process(
     .context("CreateRemoteThread failed")?;
 
     // Ensure we close the thread handle
-    let _thread_guard = HandleGuard(remote_thread_handle);
+    let thread_guard = HandleGuard(remote_thread_handle);
 
-    // Wait for the remote thread to complete
-    unsafe {
-        WaitForSingleObject(remote_thread_handle, INFINITE);
+    // A client that's running can be stuck, and then this never ends.
+    let waited = unsafe { WaitForSingleObject(remote_thread_handle, LOAD_TIME) };
+    if waited != WAIT_OBJECT_0 {
+        // The thread may still read it.
+        std::mem::forget(guard);
+        let thread = remote_thread_handle.0 as isize;
+        std::mem::forget(thread_guard);
+        return Err(LoadTimeout { thread }.into());
     }
 
     // Get the exit code (which is the base address of the loaded DLL)
