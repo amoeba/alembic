@@ -1,7 +1,8 @@
 //! Puts Alembic's DLL into running clients, and takes it out again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +13,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW};
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+    CreateEventW, INFINITE, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
     WaitForSingleObject,
 };
@@ -59,10 +60,7 @@ fn turn(pid: u32) -> Arc<Mutex<()>> {
 pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
     let turn = turn(pid);
     let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-    ensure!(
-        !loading().contains(&pid),
-        "The client is still loading alembic.dll"
-    );
+    ensure!(!is_loading(pid), "The client is still loading alembic.dll");
     let process = open(pid)?;
     let load = !is_loaded(&process)?;
     if load {
@@ -73,8 +71,8 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
         let name = HSTRING::from(injecting_event(pid));
         let injecting = Handle(unsafe { CreateEventW(None, true, false, &name) }?);
         if let Err(error) = inject_into_process(process.0, path, None) {
-            if error.is::<LoadTimeout>() {
-                wait_for_load(pid, process, injecting);
+            if let Some(LoadTimeout { thread }) = error.downcast_ref() {
+                wait_for_load(pid, Handle(HANDLE(*thread as *mut _)), injecting);
             }
             return Err(error);
         }
@@ -110,24 +108,34 @@ pub fn inject(pid: u32, window: HWND, port: u16) -> Result<()> {
     )
 }
 
-/// Until a slow client has loaded the DLL or closed, keep the event that tells the DLL why
-/// it's there, and don't load another.
-fn wait_for_load(pid: u32, process: Handle, injecting: Handle) {
-    loading().insert(pid);
-    std::thread::spawn(move || {
-        let injecting = injecting;
-        while !has_closed(&process) && !is_loaded(&process).unwrap_or(false) {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        // It's listed a moment before it has started.
-        std::thread::sleep(Duration::from_secs(5));
-        drop(injecting);
-        loading().remove(&pid);
+/// Until this thread of a slow client has loaded the DLL, or failed to, keep the event that
+/// tells the DLL why it's there, and don't load another.
+fn wait_for_load(pid: u32, thread: Handle, injecting: Handle) {
+    let wait = std::thread::spawn(move || {
+        // All of it, and not only what's in it.
+        let (thread, _injecting) = (&thread, &injecting);
+        // It also ends if the client closes.
+        unsafe { WaitForSingleObject(thread.0, INFINITE) };
     });
+    loading().insert(pid, wait);
 }
 
-fn loading() -> MutexGuard<'static, HashSet<u32>> {
-    static LOADING: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
+fn is_loading(pid: u32) -> bool {
+    let mut loading = loading();
+    loading.retain(|_, wait| !wait.is_finished());
+    loading.contains_key(&pid)
+}
+
+/// Wait for every client that's still loading the DLL.
+pub fn finish_loading() {
+    let waits = std::mem::take(&mut *loading());
+    for wait in waits.into_values() {
+        let _ = wait.join();
+    }
+}
+
+fn loading() -> MutexGuard<'static, HashMap<u32, JoinHandle<()>>> {
+    static LOADING: LazyLock<Mutex<HashMap<u32, JoinHandle<()>>>> = LazyLock::new(Default::default);
     LOADING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

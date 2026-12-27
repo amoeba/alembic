@@ -119,6 +119,7 @@ pub fn run() -> Result<()> {
     for change in changes {
         let _ = change.join();
     }
+    dll::finish_loading();
     Ok(())
 }
 

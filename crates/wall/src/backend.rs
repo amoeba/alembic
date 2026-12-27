@@ -141,10 +141,11 @@ impl Backend {
                 let changed = current.client.as_ref().map(command) != client.map(command);
                 current.client = client.cloned();
                 if changed {
-                    // The old relay's clients are out of reach now.
+                    // The old relay's clients are out of reach now. PIDs are only unique
+                    // within a prefix, so nothing more may come from them.
+                    current.relay = None;
+                    current.links.close();
                     let _ = events.unbounded_send(Event::Disconnected { retrying: false });
-                    // PIDs are only unique within a prefix, so don't mix the old clients
-                    // with the new. Nothing more comes from the ones before.
                     match link::listen(events.clone()) {
                         Ok(links) => current.links = links,
                         Err(error) => {

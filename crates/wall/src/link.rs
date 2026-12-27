@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::net::{Shutdown, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -12,23 +12,55 @@ use libalembic::link::Report;
 
 use crate::Event;
 
+/// Whether what clients say is still wanted.
+#[derive(Clone)]
+pub struct Live(Arc<Mutex<bool>>);
+
+impl Live {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(true)))
+    }
+
+    pub fn get(&self) -> bool {
+        *self.0.lock().unwrap()
+    }
+
+    /// Send an event, unless `end` has returned.
+    pub fn send(&self, events: &UnboundedSender<Event>, event: Event) {
+        let live = self.0.lock().unwrap();
+        if *live {
+            let _ = events.unbounded_send(event);
+        }
+    }
+
+    fn end(&self) {
+        *self.0.lock().unwrap() = false;
+    }
+}
+
 /// Where clients report to. Once this is dropped, nothing more comes from them.
 pub struct Links {
     /// To give to clients.
     pub address: SocketAddr,
-    /// Whether this hasn't been dropped yet.
-    pub live: Arc<AtomicBool>,
+    pub live: Live,
     open: Arc<Mutex<HashMap<usize, TcpStream>>>,
 }
 
-impl Drop for Links {
-    fn drop(&mut self) {
-        self.live.store(false, Ordering::SeqCst);
+impl Links {
+    /// Hang up on every client, and hear nothing more.
+    pub fn close(&self) {
+        self.live.end();
         // The listener only notices when someone connects.
         let _ = TcpStream::connect(self.address);
         for client in self.open.lock().unwrap().values() {
             let _ = client.shutdown(Shutdown::Both);
         }
+    }
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -40,7 +72,7 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
         .context("Failed to listen for clients' reports")?;
     let links = Links {
         address: listener.local_addr()?,
-        live: Arc::new(AtomicBool::new(true)),
+        live: Live::new(),
         open: Arc::default(),
     };
     let (live, open) = (links.live.clone(), links.open.clone());
@@ -51,7 +83,7 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
                 open.lock().unwrap().insert(link, client);
             }
             // After that, so that dropping `Links` hangs up on this one or stops it here.
-            if !live.load(Ordering::SeqCst) {
+            if !live.get() {
                 return;
             }
             let (events, live, open) = (events.clone(), live.clone(), open.clone());
@@ -66,12 +98,8 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
 
 /// Pass on a client's reports until it disconnects, or sends something that isn't one, and
 /// then say that there won't be more.
-fn pass_on(link: usize, client: TcpStream, events: &UnboundedSender<Event>, live: &AtomicBool) {
-    let send = |event| {
-        if live.load(Ordering::SeqCst) {
-            let _ = events.unbounded_send(event);
-        }
-    };
+fn pass_on(link: usize, client: TcpStream, events: &UnboundedSender<Event>, live: &Live) {
+    let send = |event| live.send(events, event);
     let mut reports = BufReader::new(client)
         .lines()
         .map_while(|line| serde_json::from_str(&line.ok()?).ok());

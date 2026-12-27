@@ -20,6 +20,7 @@ use libalembic::link::ADDRESS_VARIABLE;
 use libalembic::settings::{Account, ServerInfo};
 
 use crate::Event;
+use crate::link::Live;
 use crate::message::Message;
 use log::LaunchLog;
 
@@ -220,12 +221,12 @@ fn parse_state(line: &str) -> Option<Event> {
     ))
 }
 
-/// Launch a client for each account, one after another, until `live` is false. They report
+/// Launch a client for each account, one after another, until it isn't `live`. They report
 /// to `address`.
 pub fn launch(
     client: WineClientConfig,
     address: SocketAddr,
-    live: Arc<AtomicBool>,
+    live: Live,
     accounts: Vec<(ServerInfo, Account)>,
     events: UnboundedSender<Event>,
 ) {
@@ -234,16 +235,14 @@ pub fn launch(
             if i > 0 {
                 std::thread::sleep(LAUNCH_INTERVAL);
             }
-            if !live.load(Ordering::SeqCst) {
+            if !live.get() {
                 return;
             }
             let event = match launch_one(&client, address, server, account) {
                 Ok(pid) => Event::Launched(pid, AccountKey::new(server, account)),
                 Err(error) => Event::Failed(format!("{}: {error:#}", account.username)),
             };
-            if live.load(Ordering::SeqCst) {
-                let _ = events.unbounded_send(event);
-            }
+            live.send(&events, event);
         }
     });
 }
