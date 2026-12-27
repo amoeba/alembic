@@ -1,0 +1,138 @@
+//! The Linux fake clients. Phase 1 stub: it announces a handful of clients so
+//! the wall shows populated-but-blank tiles (name, characters and vitals, no
+//! live picture yet). It doesn't simulate input or drawing; that waits for the
+//! real XComposite capture path.
+
+use std::sync::mpsc;
+
+use futures::channel::mpsc::UnboundedSender;
+use libalembic::characters::{AccountKey, Character, ClientState, Screen};
+use libalembic::link::{Place, Report, Status, Vital};
+use libalembic::settings::{Account, ServerInfo};
+
+use super::settings;
+use crate::Event;
+use crate::backend::Backend;
+use crate::capture::{Captured, Frames};
+use crate::message::Message;
+
+/// The size a client's tile pretends to be, in its own pixels.
+const WORLD_SIZE: (f64, f64) = (1024.0, 768.0);
+
+enum Command {
+    Watch(Option<u32>),
+    Launch(Vec<(ServerInfo, Account)>),
+    Message(Message),
+}
+
+/// Start with `count` clients already "running".
+pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Backend {
+    let (sender, commands) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (servers, _) = settings();
+        let mut next_pid = 100u32;
+        for i in 1..=count {
+            // Put a few on the other server, as the macOS fake does.
+            let (server, username) = match i {
+                5 | 10 | 15 => (&servers[1], format!("Other {}", i / 5)),
+                _ => (&servers[0], format!("Fake {i}")),
+            };
+            next_pid += 40;
+            announce(&frames, &events, next_pid, server, username);
+        }
+        run(commands, frames, events, next_pid);
+    });
+
+    let (send, watch, launch) = (sender.clone(), sender.clone(), sender);
+    Backend {
+        send: Box::new(move |message| {
+            let _ = send.send(Command::Message(message));
+        }),
+        watch: Box::new(move |pid| {
+            let _ = watch.send(Command::Watch(pid));
+        }),
+        configure: Box::new(|_| {}),
+        reconnect: Box::new(|| {}),
+        launch: Box::new(move |accounts| {
+            let _ = launch.send(Command::Launch(accounts));
+        }),
+    }
+}
+
+/// Announce one client: it appeared, it's in the world with some characters, and
+/// it has vitals to show. A blank tile is reserved for it in `frames`.
+fn announce(
+    frames: &Frames,
+    events: &UnboundedSender<Event>,
+    pid: u32,
+    server: &ServerInfo,
+    username: String,
+) {
+    let key = AccountKey {
+        hostname: server.hostname.clone(),
+        port: server.port.clone(),
+        username: username.clone(),
+    };
+    frames.lock().unwrap().insert(
+        pid,
+        Captured {
+            size: WORLD_SIZE,
+        },
+    );
+    let _ = events.unbounded_send(Event::Launched(pid, key));
+    let _ = events.unbounded_send(Event::Appeared(pid));
+    let characters = ["Archer", "Mage", "Mule", "Old mule"]
+        .iter()
+        .zip(1..)
+        .map(|(role, id)| Character {
+            id,
+            name: format!("{username} {role}"),
+            deleting: id == 4,
+        })
+        .collect();
+    let state = ClientState {
+        screen: Screen::World,
+        characters,
+        slots: 5,
+        selected: Some(1),
+    };
+    let _ = events.unbounded_send(Event::State(pid, state));
+    let vital = |now, max| Vital { now, max };
+    let status = Status {
+        health: vital(200, 250),
+        stamina: vital(240, 300),
+        mana: vital(140, 200),
+        place: Some(Place {
+            north: 42.1,
+            east: -33.6,
+        }),
+    };
+    let _ = events.unbounded_send(Event::Report(pid, Report::Status(Some(status))));
+}
+
+/// Drain commands so the UI's sends never error, and add clients when accounts
+/// are launched.
+fn run(
+    commands: mpsc::Receiver<Command>,
+    frames: Frames,
+    events: UnboundedSender<Event>,
+    mut next_pid: u32,
+) {
+    let (servers, _) = settings();
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Watch(_) => {}
+            Command::Message(_) => {}
+            Command::Launch(accounts) => {
+                for (server, account) in accounts {
+                    next_pid += 40;
+                    let server = servers
+                        .iter()
+                        .find(|s| s.hostname == server.hostname && s.port == server.port)
+                        .unwrap_or(&server);
+                    announce(&frames, &events, next_pid, server, account.username);
+                }
+            }
+        }
+    }
+}

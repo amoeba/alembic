@@ -6,16 +6,24 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::ptr::{NonNull, null_mut};
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
 use block2::RcBlock;
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
 
+#[cfg(target_os = "macos")]
 use libalembic::link::MOUSE_MOVED;
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDisplayHideCursor, CGDisplayShowCursor,
 };
@@ -86,6 +94,7 @@ struct Look {
 
 /// Hide the pointer and keep it where it is, or let it go. Hiding is counted, so this
 /// has to be called alternately.
+#[cfg(target_os = "macos")]
 fn hold_pointer(hold: bool) {
     CGAssociateMouseAndMouseCursorPosition(!hold);
     // The display is ignored.
@@ -95,6 +104,10 @@ fn hold_pointer(hold: bool) {
         CGDisplayShowCursor(0);
     }
 }
+
+/// No pointer capture on Linux yet; mouse look lands with the real capture path.
+#[cfg(not(target_os = "macos"))]
+fn hold_pointer(_hold: bool) {}
 
 impl State {
     /// Add to how far the mouse has moved, in points. Returns the LPARAM for the whole
@@ -202,6 +215,7 @@ impl Input {
     }
 
     /// Start handling events in this view's window. Must be called on the main thread.
+    #[cfg(target_os = "macos")]
     pub fn watch(&self, view: Retained<NSView>) -> Option<Retained<AnyObject>> {
         let input = self.clone();
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
@@ -230,6 +244,7 @@ impl Input {
     }
 
     /// Returns whether the event went to a client, so gpui shouldn't see it.
+    #[cfg(target_os = "macos")]
     fn handle(&self, event: &NSEvent) -> bool {
         let mut state = self.state.borrow_mut();
         let Some(pid) = state.playing else {
@@ -401,6 +416,7 @@ impl Button {
 }
 
 /// Where a mouse event happened, from the top left of its window's content.
+#[cfg(target_os = "macos")]
 fn locate(event: &NSEvent) -> Option<(f64, f64)> {
     let mtm = MainThreadMarker::new()?;
     let view = event.window(mtm)?.contentView()?;
@@ -422,6 +438,7 @@ impl Key {
         flags | self.scan << 16 | 1
     }
 
+    #[cfg(target_os = "macos")]
     fn from_mac_modifier(code: u16) -> Option<(Self, NSEventModifierFlags)> {
         let (vk, scan, flag) = match code {
             56 => (0x10, 0x2a, NSEventModifierFlags::Shift),
@@ -544,7 +561,7 @@ impl Input {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use objc2_core_foundation::CGPoint;
     use objc2_foundation::NSString;

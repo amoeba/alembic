@@ -1,0 +1,108 @@
+//! Pretend clients, for working on the launcher without Wine, a server, or
+//! permission to record the screen.
+//!
+//! The servers, accounts and settings are shared; how the clients are simulated
+//! and drawn is per-platform. macOS runs the full fake world and paints each
+//! client into a `CVPixelBuffer`. Linux (phase 1) just announces a handful of
+//! clients so the wall shows blank tiles.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use libalembic::client_config::{LaunchCommand, WineClientConfig};
+use libalembic::community::CommunityServer;
+use libalembic::scanner::{Discovery, Found};
+use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
+
+use crate::config::{Config, Sources};
+
+/// The account that never launches.
+pub(crate) const BROKEN: &str = "Broken account";
+
+static CAN_RECORD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::start;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::start;
+
+/// Servers and accounts to show in the sidebar.
+pub(crate) fn settings() -> (Vec<ServerInfo>, Vec<Account>) {
+    let servers =
+        [("Fake server", "9000"), ("Another fake server", "9001")].map(|(name, port)| ServerInfo {
+            name: name.into(),
+            hostname: "fake".into(),
+            port: port.into(),
+        });
+    let account = |server_index, username: String| Account {
+        server_index,
+        username,
+        password: String::new(),
+    };
+    let mut accounts: Vec<Account> = (1..=12).map(|i| account(0, format!("Fake {i}"))).collect();
+    accounts.push(account(0, BROKEN.into()));
+    accounts.extend((1..=3).map(|i| account(1, format!("Other {i}"))));
+    (servers.into(), accounts)
+}
+
+/// Alembic's settings, either with those servers and accounts, or never set up.
+pub fn config(configured: bool) -> Config {
+    let mut settings = AlembicSettings::new();
+    if configured {
+        (settings.servers, settings.accounts) = self::settings();
+        settings.is_configured = true;
+        let client = found("/fake/ac", true).config;
+        settings.use_client(client);
+    }
+    let sources = Sources {
+        discover: || {
+            std::thread::sleep(Duration::from_secs(1));
+            Discovery {
+                clients: vec![
+                    found("/fake/ac", true),
+                    found("/fake/another", true),
+                    found("/fake/old", false),
+                ],
+                ..Discovery::default()
+            }
+        },
+        locate: |path| Ok(found(&path.display().to_string(), true)),
+        community: || {
+            std::thread::sleep(Duration::from_secs(1));
+            let servers = (1..=8).map(|i| CommunityServer {
+                name: format!("Community {i}"),
+                description: "A pretend server, for looking at.".into(),
+                server_host: format!("community{i}.fake"),
+                server_port: "9000".into(),
+                r#type: if i % 3 == 0 { "PvP" } else { "PvE" }.into(),
+                emu: "ACE".into(),
+                status: "Stable".into(),
+                website_url: None,
+                discord_url: None,
+            });
+            Ok(servers.collect())
+        },
+        can_record: || CAN_RECORD.load(Ordering::Relaxed),
+        ask_to_record: || CAN_RECORD.store(true, Ordering::Relaxed),
+    };
+    Config::unsaved(settings, sources)
+}
+
+pub(crate) fn found(prefix: &str, final_build: bool) -> Found {
+    Found {
+        config: ClientConfigType::Wine(WineClientConfig {
+            name: format!("Wine: {prefix}"),
+            client_path: r"C:\Turbine\Asheron's Call\acclient.exe".into(),
+            launch_command: LaunchCommand::new("wine64").env("WINEPREFIX", prefix),
+            dlls: vec![],
+            selected_dll: None,
+        }),
+        final_build,
+        has_data: true,
+    }
+}

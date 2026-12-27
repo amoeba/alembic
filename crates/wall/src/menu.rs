@@ -18,6 +18,7 @@ use objc2_foundation::{NSDictionary, NSString};
 use serde::Deserialize;
 
 use crate::settings;
+use crate::text_field::{Copy, Cut, Paste, SelectAll};
 use crate::{CloseClient, LaunchPicked, NextClient, OpenSetup, PreviousClient, ShowWall};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,10 +39,6 @@ actions!(
         CloseWindow,
         Undo,
         Redo,
-        Cut,
-        Copy,
-        Paste,
-        SelectAll,
         FullScreen,
         Minimize,
         Zoom,

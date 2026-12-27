@@ -6,7 +6,7 @@ name = "wall"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Prototype gpui launcher with a live wall of game clients (macOS only)"
+description = "Prototype gpui launcher with a live wall of game clients (macOS and Linux)"
 license = "MIT"
 
 # macOS shows this name, as the app has no bundle.
@@ -17,13 +17,20 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 libalembic = { path = "../libalembic" }
+futures = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = "3.6"
+raw-window-handle = "0.6"
+# xgpui: a cross-platform gpui fork whose Linux backend (wgpu/Vulkan) supports
+# external-texture compositing via xgpui-gpu-interop. The library name stays `gpui`.
+gpui = { package = "xgpui", version = "9.0.1" }
+gpui_platform = { package = "xgpui-platform", version = "8.0.0" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { package = "xgpui-platform", version = "8.0.0", features = ["font-kit", "runtime_shaders"] }
 block2 = "0.6"
 dispatch2 = "0.3"
-futures = "0.3"
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
@@ -32,10 +39,13 @@ objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-foundation = "0.3"
 objc2-screen-capture-kit = "0.3"
-serde = { version = "1.0", features = ["derive"] }
-raw-window-handle = "0.6"
-serde_json = "1.0"
-ureq = "3.6"
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui = { version = "0.3.0", features = ["test-support"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "xgpui-platform", version = "8.0.0", features = ["x11", "wayland"] }
+# Zero-copy GPU frames into gpui windows (Vulkan opaque-fd + timeline semaphore).
+xgpui-gpu-interop = { version = "0.9.0", features = ["wgpu"] }
+# XComposite capture of X11/Xwayland client windows, pure-Rust X protocol.
+x11rb = { version = "0.13", features = ["composite", "damage", "dri3"] }
+
+[dev-dependencies]
+gpui = { package = "xgpui", version = "9.0.1", features = ["test-support"] }
