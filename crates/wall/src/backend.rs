@@ -107,7 +107,13 @@ impl Backend {
             }),
             reconnect: Box::new({
                 let (current, events) = (current.clone(), events.clone());
-                move || current.borrow_mut().connect(&events)
+                move || {
+                    let mut current = current.borrow_mut();
+                    if let Some(relay) = &current.relay {
+                        relay.end_if_stuck();
+                    }
+                    current.connect(&events);
+                }
             }),
             configure: Box::new(move |client| {
                 let client = match client {

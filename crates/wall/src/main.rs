@@ -62,7 +62,7 @@ const PLACE_WIDTH: f32 = 300.0;
 const CHAT: Duration = Duration::from_secs(15);
 /// How long the relay can take to start before we offer to start another. Wine takes a
 /// while to set up a prefix.
-const RELAY_START: Duration = Duration::from_secs(15);
+const RELAY_START: Duration = Duration::from_secs(45);
 
 actions!(
     wall,

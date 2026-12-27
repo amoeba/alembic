@@ -4,9 +4,10 @@ mod log;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -58,21 +59,14 @@ pub struct Relay {
     stopping: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
-    child: Arc<Mutex<Child>>,
+    /// Its process group, which Wine and anything that wraps it are in too.
+    group: u32,
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Relaxed);
         self.messages = None;
-        if !self.ready.load(Ordering::Relaxed) {
-            // It may be stuck, and not notice that we're gone. If this is locked, it's
-            // exiting already.
-            if let Ok(mut child) = self.child.try_lock() {
-                let _ = child.kill();
-            }
-            return;
-        }
         // We may be about to quit, which would end the thread that writes them.
         let _ = self.written.recv_timeout(FLUSH_TIME);
     }
@@ -81,6 +75,16 @@ impl Drop for Relay {
 impl Relay {
     pub fn is_running(&self) -> bool {
         !self.exited.load(Ordering::Relaxed)
+    }
+
+    /// End it if it never got going, in which case it may not notice that we're gone.
+    /// Only for when someone asks: it could be Wine setting up a prefix.
+    pub fn end_if_stuck(&self) {
+        if self.is_running() && !self.ready.load(Ordering::Relaxed) {
+            let _ = Command::new("kill")
+                .args(["-TERM", "--", &format!("-{}", self.group)])
+                .status();
+        }
     }
 
     pub fn send(&self, message: Message) {
@@ -99,17 +103,18 @@ impl Relay {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .process_group(0)
             .spawn()
             .context("Failed to start cork's relay")?;
+        let group = child.id();
         let mut stdin = child.stdin.take().context("No relay stdin")?;
         let stdout = child.stdout.take().context("No relay stdout")?;
 
         let stopping = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
-        let child = Arc::new(Mutex::new(child));
         let (stopped, has_exited) = (stopping.clone(), exited.clone());
-        let (is_ready, running) = (ready.clone(), child.clone());
+        let is_ready = ready.clone();
 
         // The relay exits once this thread ends and closes its stdin.
         let (sender, messages) = mpsc::channel::<Message>();
@@ -134,7 +139,11 @@ impl Relay {
         std::thread::spawn(move || {
             let mut worked_since = None;
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line.trim() == "ready" {
+                // Older versions of cork only say something once there's a client.
+                let word = line.split_whitespace().next();
+                if worked_since.is_none()
+                    && matches!(word, Some("ready" | "client" | "gone" | "state"))
+                {
                     worked_since = Some(Instant::now());
                     is_ready.store(true, Ordering::Relaxed);
                     if !stopped.load(Ordering::Relaxed) {
@@ -154,7 +163,7 @@ impl Relay {
                     let _ = events.unbounded_send(event);
                 }
             }
-            let _ = running.lock().unwrap().wait();
+            let _ = child.wait();
             has_exited.store(true, Ordering::Relaxed);
             if !stopped.load(Ordering::Relaxed) {
                 let retrying = worked_since.is_some_and(|since| since.elapsed() >= RELAY_WORKED);
@@ -171,7 +180,7 @@ impl Relay {
             stopping,
             exited,
             ready,
-            child,
+            group,
         })
     }
 }
@@ -467,17 +476,19 @@ mod tests {
 
     #[test]
     fn says_how_the_relay_is_doing() {
-        let (_relay, events) = run_relay("echo ready; echo client 7");
-        let events: Vec<Event> = futures::executor::block_on_stream(events).collect();
-        assert!(matches!(
-            events[..],
-            [
-                Event::Relay(RelayStatus::Connected),
-                Event::Appeared(7),
-                Event::Disconnected { retrying: false },
-                Event::Failed(_),
-            ]
-        ));
+        for script in ["echo ready; echo client 7", "echo client 7"] {
+            let (_relay, events) = run_relay(script);
+            let events: Vec<Event> = futures::executor::block_on_stream(events).collect();
+            assert!(matches!(
+                events[..],
+                [
+                    Event::Relay(RelayStatus::Connected),
+                    Event::Appeared(7),
+                    Event::Disconnected { retrying: false },
+                    Event::Failed(_),
+                ]
+            ));
+        }
         // However long it took, it never worked.
         let (_relay, events) = run_relay("exit 1");
         let first = futures::executor::block_on_stream(events).next();
@@ -485,9 +496,11 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_stuck_relay_kills_it() {
-        let (relay, events) = run_relay("exec sleep 60");
+    fn ends_a_stuck_relay_and_what_it_started() {
+        // The shell waits for this, as Flatpak does for Wine.
+        let (relay, events) = run_relay("sleep 60; true");
         let (exited, started) = (relay.exited.clone(), Instant::now());
+        relay.end_if_stuck();
         drop(relay);
         // We asked for this, so it's not news. This ends once the relay has.
         assert_eq!(futures::executor::block_on_stream(events).count(), 0);
