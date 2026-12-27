@@ -6,6 +6,7 @@ members = [
   "crates/desktop",
   "crates/dll",
   "crates/libalembic",
+  "crates/testclient",
   "crates/tui",
 ]
 # gpui and egui pin incompatible versions of unicode-properties, so wall has its

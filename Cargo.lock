@@ -6050,6 +6050,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "testclient"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "windows 0.101.0",
+ "windows-numerics 0.101.0",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
