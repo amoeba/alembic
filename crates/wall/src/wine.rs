@@ -32,6 +32,21 @@ const FLUSH_TIME: Duration = Duration::from_millis(500);
 /// probably would too.
 const RELAY_WORKED: Duration = Duration::from_secs(10);
 
+/// What we say when we give up on the relay.
+pub const RELAY_STOPPED: &str = "Lost touch with the clients: cork's relay keeps stopping";
+
+/// How cork's relay is doing. Without it, we can't see clients or control them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RelayStatus {
+    /// There's no game client to have one for.
+    Unused,
+    /// Wine is starting it, which can take a while the first time.
+    Starting,
+    Connected,
+    /// It stopped or never started, and won't be back by itself.
+    Stopped,
+}
+
 /// Cork's relay, which passes messages to clients. See its relay.rs. It exits when this
 /// is dropped, after passing on everything it was sent.
 pub struct Relay {
@@ -101,6 +116,9 @@ impl Relay {
 
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.trim() == "ready" && !stopped.load(Ordering::Relaxed) {
+                    let _ = events.unbounded_send(Event::Relay(RelayStatus::Connected));
+                }
                 let event = match line.trim().split_once(' ') {
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
@@ -120,8 +138,7 @@ impl Relay {
                 let retrying = started.elapsed() >= RELAY_WORKED;
                 let _ = events.unbounded_send(Event::Disconnected { retrying });
                 if !retrying {
-                    let error = "Lost touch with the clients: cork's relay keeps stopping";
-                    let _ = events.unbounded_send(Event::Failed(error.into()));
+                    let _ = events.unbounded_send(Event::Failed(RELAY_STOPPED.into()));
                 }
             }
         });

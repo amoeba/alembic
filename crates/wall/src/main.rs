@@ -45,6 +45,7 @@ use input::{Input, Viewport};
 use login::{Login, Step};
 use sidebar::View;
 use titlebar::Frame;
+use wine::RelayStatus;
 use wizard::Wizard;
 
 const STATUS_BAR: f32 = 28.0;
@@ -59,6 +60,9 @@ const TILE_WIDTH: f32 = 312.0;
 const PLACE_WIDTH: f32 = 300.0;
 /// How long a tile shows a client's latest line of chat.
 const CHAT: Duration = Duration::from_secs(15);
+/// How long the relay can take to start before we offer to start another. Wine takes a
+/// while to set up a prefix.
+const RELAY_START: Duration = Duration::from_secs(15);
 
 actions!(
     wall,
@@ -87,6 +91,8 @@ pub enum Event {
     Disconnected {
         retrying: bool,
     },
+    /// How the relay is doing has changed.
+    Relay(RelayStatus),
     /// A client we launched for this account.
     Launched(u32, AccountKey),
     /// What a client is doing has changed.
@@ -248,6 +254,8 @@ struct Wall {
     /// The client zooming in or out, when that started, and where it started from.
     zoom: Option<(u32, Instant, f32)>,
     stats: Stats,
+    /// How the relay is doing, and since when.
+    relay: (RelayStatus, Instant),
     error: Option<SharedString>,
     focus: FocusHandle,
     /// Log events and statistics to stderr, if WALL_LOG is set.
@@ -304,6 +312,9 @@ impl Wall {
                     }
                     // Nothing else redraws the status bar once frames stop coming.
                     if wall.playing.is_some() && wall.stats.tick(Instant::now()) {
+                        cx.notify();
+                    }
+                    if wall.relay.0 == RelayStatus::Starting && wall.can_restart_relay() {
                         cx.notify();
                     }
                     #[cfg(target_os = "linux")]
@@ -384,6 +395,7 @@ impl Wall {
             playing: None,
             zoom: None,
             stats: Stats::default(),
+            relay: (RelayStatus::Unused, Instant::now()),
             error: None,
             focus,
             log: std::env::var_os("WALL_LOG").is_some(),
@@ -484,6 +496,15 @@ impl Wall {
                 self.states.clear();
                 if retrying {
                     (self.reconnect)();
+                } else {
+                    self.relay = (RelayStatus::Stopped, Instant::now());
+                }
+            }
+            Event::Relay(status) => {
+                self.relay = (status, Instant::now());
+                let given_up = |error: &SharedString| *error == wine::RELAY_STOPPED;
+                if status == RelayStatus::Connected && self.error.as_ref().is_some_and(given_up) {
+                    self.error = None;
                 }
             }
             Event::Launched(pid, key) => {
@@ -783,6 +804,52 @@ impl Wall {
         )
     }
 
+    /// Whether the relay is down, or has been starting for too long.
+    fn can_restart_relay(&self) -> bool {
+        match self.relay {
+            (RelayStatus::Stopped, _) => true,
+            (RelayStatus::Starting, since) => since.elapsed() >= RELAY_START,
+            _ => false,
+        }
+    }
+
+    /// Replace the relay. Clients keep running, and appear again once it has started.
+    fn restart_relay(&mut self) {
+        self.error = None;
+        self.handle(Event::Disconnected { retrying: true });
+    }
+
+    /// How the relay is doing, and a button to start it again if it's down.
+    fn relay_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (color, label) = match self.relay.0 {
+            RelayStatus::Unused => return None,
+            RelayStatus::Starting => (ui::WARNING, "Relay starting…"),
+            RelayStatus::Connected => (ui::GOOD, "Relay connected"),
+            RelayStatus::Stopped => (ui::BAD, "Relay stopped"),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(7.0)).rounded_full().bg(rgb(color)))
+                .child(label)
+                .when(self.can_restart_relay(), |status| {
+                    status.child(
+                        ui::button("restart-relay", "Restart")
+                            .text_xs()
+                            .px_2()
+                            .py(px(1.0))
+                            .on_click(cx.listener(|wall, _, _, cx| {
+                                wall.restart_relay();
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
+    }
+
     /// The latest error, or one that lasts.
     fn shown_error(&self) -> Option<SharedString> {
         let error = self.error.clone();
@@ -827,7 +894,15 @@ impl Wall {
             .border_color(rgb(0x2a2d35))
             .bg(rgb(0x1b1d22))
             .text_xs()
-            .child(div().flex_none().child(status))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_4()
+                    .children(self.relay_status(cx))
+                    .child(status),
+            )
             .children(
                 self.shown_error()
                     .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error)),
@@ -1139,6 +1214,9 @@ fn main() -> Result<()> {
                 view: View::default(),
             };
             let count = if setup { 0 } else { count };
+            if !setup {
+                let _ = sender.unbounded_send(Event::Relay(RelayStatus::Connected));
+            }
             let backend = fake::start(count, frames.clone(), sender);
             (fake::config(!setup), memory, backend)
         }
@@ -1269,6 +1347,46 @@ mod tests {
             assert!(wall.clients.contains(&1));
         });
         assert!(log.borrow().contains(&"reconnect".into()));
+    }
+
+    #[gpui::test]
+    fn a_stopped_relay_can_be_restarted(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        let tell = |cx: &mut VisualTestContext, events: Vec<Event>| {
+            wall.update(cx, |wall, cx| {
+                for event in events {
+                    wall.handle(event);
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        tell(cx, vec![Event::Relay(RelayStatus::Connected)]);
+        assert!(cx.debug_bounds("restart-relay").is_none());
+
+        // It's not worth retrying by itself, but we can ask.
+        let stopped = Event::Disconnected { retrying: false };
+        let error = Event::Failed(wine::RELAY_STOPPED.into());
+        tell(cx, vec![stopped, error]);
+        assert!(!log.borrow().contains(&"reconnect".into()));
+        click(cx, "restart-relay");
+        assert!(log.borrow().contains(&"reconnect".into()));
+        wall.read_with(cx, |wall, _| assert!(wall.error.is_none()));
+
+        // Starting is fine for a while.
+        tell(cx, vec![Event::Relay(RelayStatus::Starting)]);
+        assert!(cx.debug_bounds("restart-relay").is_none());
+        wall.update(cx, |wall, cx| {
+            wall.relay.1 -= RELAY_START;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("restart-relay").is_some());
+
+        let error = Event::Failed(wine::RELAY_STOPPED.into());
+        tell(cx, vec![error, Event::Relay(RelayStatus::Connected)]);
+        assert!(cx.debug_bounds("restart-relay").is_none());
+        wall.read_with(cx, |wall, _| assert!(wall.error.is_none()));
     }
 
     type Watched = Rc<RefCell<Vec<Option<u32>>>>;
