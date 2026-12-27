@@ -38,12 +38,11 @@ There are screenshots to go by. Ask the maintainer for them before starting.
 
 ### 4. A Mission Control button in the title bar
 
-**Done:** the **All Clients** button zooms back out from the client being played. On the
-wall it's dimmed. Where the desktop draws the title bar, as on macOS, the button is in the
-status bar instead, and only while playing.
+**Done:** the title bar has **All Clients**, **Vitals** and **Chat**, with the current one
+highlighted. **All Clients** also zooms back out from the client being played. Where the
+desktop draws the title bar, as on macOS, they're in the status bar instead.
 
-Still to decide: whether macOS should have it in the title bar too, and whether on the wall
-it could zoom back in to the last client.
+Still to decide: whether macOS should have them in the title bar too.
 
 ## To do
 
