@@ -13,7 +13,7 @@ use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
 use crate::ui::{CHOSEN, HOVER, MUTED, pill};
-use crate::{SIDEBAR, STATUS_BAR, Wall};
+use crate::{Client, SIDEBAR, STATUS_BAR, Wall};
 
 /// The height of the tabs, which the panel opens under.
 const TABS: f32 = 40.0;
@@ -201,22 +201,23 @@ fn natural(a: &str, b: &str) -> Ordering {
 
 impl Wall {
     fn entries(&self) -> Vec<Entry> {
-        let running = |pid: u32, account: Option<usize>| Entry {
+        let running = |pid: u32, client: &Client, account: Option<usize>| Entry {
             pid: Some(pid),
             account,
             server: account.map(|i| self.accounts[i].server_index),
-            name: match self.keys.get(&pid) {
+            name: match &client.account {
                 Some(key) => key.username.clone(),
                 None => format!("Client {pid}"),
             },
-            status: match self.states.get(&pid).map(|state| state.screen) {
+            status: match client.state.as_ref().map(|state| state.screen) {
                 Some(Screen::World) => Status::World,
                 Some(Screen::Login) => Status::Login,
                 Some(Screen::Other) | None => Status::Starting,
             },
-            health: self.statuses.get(&pid).map(|s| s.health.fraction()),
+            health: client.status.as_ref().map(|s| s.health.fraction()),
         };
 
+        let open = || self.clients.iter().filter(|(_, client)| client.open);
         let mut entries = Vec::new();
         let mut listed = HashSet::new();
         for (i, account) in self.accounts.iter().enumerate() {
@@ -225,9 +226,9 @@ impl Wall {
             };
             let key = AccountKey::new(server, account);
             let before = entries.len();
-            for pid in &self.clients {
-                if self.keys.get(pid) == Some(&key) && listed.insert(*pid) {
-                    entries.push(running(*pid, Some(i)));
+            for (pid, client) in open() {
+                if client.account.as_ref() == Some(&key) && listed.insert(*pid) {
+                    entries.push(running(*pid, client, Some(i)));
                 }
             }
             if entries.len() == before {
@@ -241,8 +242,8 @@ impl Wall {
                 });
             }
         }
-        let elsewhere = self.clients.iter().filter(|pid| !listed.contains(pid));
-        entries.extend(elsewhere.map(|pid| running(*pid, None)));
+        let elsewhere = open().filter(|(pid, _)| !listed.contains(pid));
+        entries.extend(elsewhere.map(|(pid, client)| running(*pid, client, None)));
         entries
     }
 
@@ -445,7 +446,7 @@ impl Wall {
         }
         let tile = entry
             .pid
-            .and_then(|pid| self.clients.iter().position(|client| *client == pid));
+            .and_then(|pid| self.open_clients().position(|client| client == pid));
         let aside = match (self.view.order, entry.health, tile) {
             (OrderBy::Health, Some(health), _) => Some(format!("{:.0}%", health * 100.0)),
             (_, _, Some(tile)) => Some((tile + 1).to_string()),
@@ -612,6 +613,7 @@ mod tests {
             watch: Box::new(|_| {}),
             configure: Box::new(|_| {}),
             reconnect: Box::new(|| {}),
+            inject: Box::new(|_, _| {}),
             launch: Box::new({
                 let launched = launched.clone();
                 move |accounts| {

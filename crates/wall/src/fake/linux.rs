@@ -28,6 +28,7 @@ enum Command {
 /// Start with `count` clients already "running".
 pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Backend {
     let (sender, commands) = mpsc::channel();
+    let inject = super::inject(events.clone());
     std::thread::spawn(move || {
         let (servers, _) = settings();
         let mut next_pid = 100u32;
@@ -53,6 +54,7 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
         }),
         configure: Box::new(|_| {}),
         reconnect: Box::new(|| {}),
+        inject,
         launch: Box::new(move |accounts| {
             let _ = launch.send(Command::Launch(accounts));
         }),
@@ -76,6 +78,7 @@ fn announce(
     frames.lock().unwrap().insert(pid, Captured::blank(WORLD_SIZE));
     let _ = events.unbounded_send(Event::Launched(pid, key));
     let _ = events.unbounded_send(Event::Appeared(pid));
+    let _ = events.unbounded_send(Event::ReportsStarted(pid, 0));
     let characters = ["Archer", "Mage", "Mule", "Old mule"]
         .iter()
         .zip(1..)

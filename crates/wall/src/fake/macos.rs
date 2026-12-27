@@ -64,6 +64,7 @@ enum Command {
 /// Start with `count` clients already running.
 pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Backend {
     let (sender, commands) = mpsc::channel();
+    let inject = super::inject(events.clone());
     std::thread::spawn(move || {
         let mut world = World {
             clients: BTreeMap::new(),
@@ -106,6 +107,7 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
         }),
         configure: Box::new(|_| {}),
         reconnect: Box::new(|| {}),
+        inject,
         launch: Box::new(move |accounts| {
             let _ = launch.send(Command::Launch(accounts));
         }),
@@ -161,6 +163,7 @@ impl World {
                 if !client.appeared {
                     client.appeared = true;
                     let _ = self.events.unbounded_send(Event::Appeared(client.pid));
+                    let _ = self.events.unbounded_send(Event::ReportsStarted(client.pid, 0));
                 }
                 client.step(now);
                 let state = client.state();

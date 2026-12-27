@@ -6,6 +6,8 @@
 compile_error!("cork can only be built for Windows targets");
 
 #[cfg(target_os = "windows")]
+mod dll;
+#[cfg(target_os = "windows")]
 mod memory;
 #[cfg(target_os = "windows")]
 mod relay;
