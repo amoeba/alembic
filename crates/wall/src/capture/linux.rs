@@ -207,7 +207,7 @@ pub fn start(
                         match captures.get(&pid) {
                             Some(capture) => *capture.wanted.lock().unwrap() = wanted,
                             None => {
-                                let capture = open(&engine, pid, window, wanted, &frames, &events);
+                                let capture = open(&engine, pid, window, wanted, &frames);
                                 captures.insert(pid, capture);
                             }
                         }
@@ -249,7 +249,6 @@ fn open(
     window: XWindow,
     wanted: ((f64, f64), bool),
     frames: &Frames,
-    events: &UnboundedSender<Event>,
 ) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
     let wanted = Arc::new(Mutex::new(wanted));
@@ -261,15 +260,15 @@ fn open(
         .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
 
     let join = std::thread::spawn({
-        let (engine, frames, events) = (engine.clone(), frames.clone(), events.clone());
+        let (engine, frames) = (engine.clone(), frames.clone());
         let (stop, wanted) = (stop.clone(), wanted.clone());
         move || {
             if let Err(error) =
                 capture_loop(&engine, window, &frames, pid, &stop, &wanted, &last_frame)
             {
-                // Windows close all the time; don't alarm the user, just log.
+                // Windows close all the time; don't alarm the user, just log. The
+                // scan thread drops this capture once the window is gone.
                 eprintln!("capture for pid {pid} ended: {error:#}");
-                let _ = &events;
             }
             if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
                 captured.surface = None;
@@ -303,31 +302,35 @@ fn capture_loop(
     let copy = CopyPipeline::new(&engine.device);
     // The imported source + slot target, rebuilt when the window or tile resizes.
     let mut bound: Option<Bound> = None;
+    // Sticky: stays set across transient bind failures so a resize whose
+    // ConfigureNotify we already consumed isn't lost (we'd otherwise freeze on
+    // the stale pixmap until the next event).
+    let mut pending_rebind = true;
 
     while !stop.load(Ordering::Relaxed) {
-        let mut resized = false;
         while let Ok(Some(event)) = conn.poll_for_event() {
             if let XEvent::ConfigureNotify(_) = event {
-                resized = true;
+                pending_rebind = true;
             }
         }
         let _ = conn.damage_subtract(damage, 0u32, 0u32);
 
         let want = *wanted.lock().unwrap();
-        let need_rebind = match &bound {
-            None => true,
-            Some(b) => resized || b.wanted != want,
-        };
-        if need_rebind {
+        if bound.as_ref().is_none_or(|b| b.wanted != want) {
+            pending_rebind = true;
+        }
+        if pending_rebind {
             match bind(engine, &conn, window, want) {
                 Ok(new) => {
                     if let Some(captured) = frames.lock().unwrap().get_mut(&pid) {
                         captured.surface = Some(new.target.surface().clone());
                     }
                     bound = Some(new);
+                    pending_rebind = false;
                 }
                 Err(error) => {
-                    // A window mid-resize or just-unmapped can fail transiently.
+                    // A window mid-resize or just-unmapped can fail transiently;
+                    // keep pending_rebind set and try again next iteration.
                     eprintln!("capture bind for pid {pid} failed: {error:#}");
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
@@ -381,9 +384,16 @@ fn bind(
         .check()
         .context("name window pixmap")?;
     let buf = buffers_from_pixmap(conn, pixmap)?;
+    // The dma-buf fds keep the backing bo alive, so release the X pixmap XID now;
+    // otherwise every rebind (resize / play toggle) would leak a pixmap and bo.
+    let _ = conn.free_pixmap(pixmap);
     let imported = import_dmabuf(&engine.device, &buf).context("import dma-buf")?;
     let src_view = imported.create_view(&Default::default());
 
+    // `wanted.0` already has the title bar removed; on Linux `title_bar_height()`
+    // is 0, so the imported window and the client area are the same rectangle and
+    // the full-source sample below is not distorted. If a Linux title bar is ever
+    // introduced, crop the source by it here.
     let (w, h) = super::output_size(wanted.0, wanted.1);
     let (w, h) = (w.max(2) as u32, h.max(2) as u32);
     let target = WgpuSurfaceTarget::new(
@@ -496,6 +506,28 @@ fn import_dmabuf(device: &wgpu::Device, buf: &Dmabuf) -> Result<wgpu::Texture> {
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let vk_format = vk::Format::B8G8R8A8_SRGB;
     let size = wgpu::Extent3d { width: buf.width, height: buf.height, depth_or_array_layers: 1 };
+
+    // We bind one VkDeviceMemory (from plane 0's fd) for all planes, which is
+    // correct only when every plane lives in the same bo. AMD returns dup fds of
+    // a single bo (color + DCC metadata at offsets); a truly disjoint layout
+    // (distinct bos) would import as garbage, so detect and reject it.
+    if buf.fds.len() > 1 {
+        use std::os::unix::io::AsRawFd;
+        let inode = |fd: &std::os::unix::io::OwnedFd| -> Option<(u64, u64)> {
+            // SAFETY: `fd` is a live descriptor; `stat` is fully written by fstat.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            (unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0)
+                .then_some((st.st_dev as u64, st.st_ino as u64))
+        };
+        let first = inode(&buf.fds[0]);
+        if first.is_none() || buf.fds.iter().any(|fd| inode(fd) != first) {
+            bail!(
+                "disjoint multi-plane dma-buf (modifier 0x{:016x}, {} planes) not supported",
+                buf.modifier,
+                buf.fds.len()
+            );
+        }
+    }
 
     let hal_tex = unsafe {
         let hal_device = device.as_hal::<Vulkan>().context("vulkan hal device")?;
