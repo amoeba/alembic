@@ -194,6 +194,11 @@ pub fn start(
                     }
 
                     for (pid, window) in found {
+                        // Clients in different Wine prefixes can have the same PID.
+                        // Stick to the first, as everything else goes by PID.
+                        if captures.get(&pid).is_some_and(|c| c.window != window) {
+                            continue;
+                        }
                         let size = match client_size(window, title_bar) {
                             Some(size) => size,
                             None => continue,
@@ -511,6 +516,8 @@ fn find_windows() -> Result<Vec<(u32, XWindow)>, String> {
 fn find_windows_inner() -> Result<Vec<(u32, XWindow)>> {
     let (conn, screen_num) = x11rb::connect(None).context("connect to X")?;
     let root = conn.setup().roots[screen_num].root;
+    // Mutter says which window each of its frames is for.
+    let frame_for = conn.intern_atom(false, b"_MUTTER_FRAME_FOR")?.reply()?.atom;
     let mut titled: Vec<Titled> = Vec::new();
     // Each window with the nearest titled window around it.
     let mut stack = vec![(root, None)];
@@ -523,8 +530,12 @@ fn find_windows_inner() -> Result<Vec<(u32, XWindow)>> {
                 .get_window_attributes(w)?
                 .reply()
                 .is_ok_and(|attrs| attrs.map_state == MapState::VIEWABLE);
+            let frame = conn
+                .get_property(false, w, frame_for, AtomEnum::ANY, 0, 1)?
+                .reply()
+                .is_ok_and(|property| property.value_len > 0);
             nearest = Some(titled.len());
-            titled.push(Titled { pid, window: w, viewable, around });
+            titled.push(Titled { pid, window: w, viewable, frame, around });
         }
         if let Ok(tree) = conn.query_tree(w)?.reply() {
             stack.extend(tree.children.iter().map(|child| (*child, nearest)));
@@ -538,6 +549,8 @@ struct Titled {
     pid: u32,
     window: XWindow,
     viewable: bool,
+    /// Whether the window manager says it's a frame, even if there's nothing in it.
+    frame: bool,
     /// Index of the nearest titled window that it's in.
     around: Option<usize>,
 }
@@ -551,7 +564,7 @@ fn clients(titled: &[Titled]) -> Vec<(u32, XWindow)> {
     titled
         .iter()
         .enumerate()
-        .filter(|(i, w)| w.viewable && !is_frame(*i))
+        .filter(|(i, w)| w.viewable && !w.frame && !is_frame(*i))
         .map(|(_, w)| (w.pid, w.window))
         .collect()
 }
@@ -1054,12 +1067,21 @@ mod tests {
 
     #[test]
     fn captures_the_client_and_not_its_frame() {
-        let window = |pid, window, viewable, around| Titled { pid, window, viewable, around };
+        let window = |pid, window, viewable, around| Titled {
+            pid,
+            window,
+            viewable,
+            frame: false,
+            around,
+        };
         let framed = [window(7, 0xf1, true, None), window(7, 0xc1, true, Some(0))];
         assert_eq!(clients(&framed), [(7, 0xc1)]);
         // The frame can show up first. It isn't the client even then.
         let opening = [window(7, 0xf1, true, None), window(7, 0xc1, false, Some(0))];
         assert_eq!(clients(&opening), []);
+        // Or be empty, when the client isn't in it yet.
+        let empty = [Titled { frame: true, ..window(7, 0xf1, true, None) }];
+        assert_eq!(clients(&empty), []);
         // Without a frame, or from another Wine prefix with the same PID.
         let separate = [window(7, 0xc1, true, None), window(7, 0xc2, true, None)];
         assert_eq!(clients(&separate), [(7, 0xc1), (7, 0xc2)]);
