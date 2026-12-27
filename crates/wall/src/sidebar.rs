@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
@@ -45,32 +45,17 @@ pub enum OrderBy {
 }
 
 /// What the sidebar lists, and how. Saved between runs.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct View {
     show: Show,
     group: GroupBy,
     order: OrderBy,
-    /// List each account's characters under it.
-    characters: bool,
     /// Titles of groups that are folded away.
     collapsed: BTreeSet<String>,
     /// Where to save, or None to only remember until we exit.
     #[serde(skip)]
     path: Option<PathBuf>,
-}
-
-impl Default for View {
-    fn default() -> Self {
-        Self {
-            show: Show::default(),
-            group: GroupBy::default(),
-            order: OrderBy::default(),
-            characters: true,
-            collapsed: BTreeSet::new(),
-            path: None,
-        }
-    }
 }
 
 impl View {
@@ -220,10 +205,9 @@ impl Wall {
             pid: Some(pid),
             account,
             server: account.map(|i| self.accounts[i].server_index),
-            name: match (self.keys.get(&pid), self.character(pid)) {
-                (Some(key), _) => key.username.clone(),
-                (None, Some(character)) => character,
-                (None, None) => format!("Client {pid}"),
+            name: match self.keys.get(&pid) {
+                Some(key) => key.username.clone(),
+                None => format!("Client {pid}"),
             },
             status: match self.states.get(&pid).map(|state| state.screen) {
                 Some(Screen::World) => Status::World,
@@ -393,18 +377,6 @@ impl Wall {
                 }))
                 .into_any_element()
         };
-        let characters = |label: &'static str, characters: bool| {
-            pill(
-                ("characters", characters as usize),
-                self.view.characters == characters,
-            )
-            .child(label)
-            .on_click(cx.listener(move |wall, _, _, cx| {
-                wall.set_view(|view| view.characters = characters, cx);
-            }))
-            .into_any_element()
-        };
-
         div()
             .id("view-backdrop")
             .absolute()
@@ -451,10 +423,6 @@ impl Wall {
                             order("Name", OrderBy::Name),
                             order("Lowest health", OrderBy::Health),
                         ],
-                    ))
-                    .child(setting(
-                        "Characters",
-                        vec![characters("Show", true), characters("Hide", false)],
                     )),
             )
     }
@@ -469,11 +437,6 @@ impl Wall {
 
         // What the name and the group's heading don't say.
         let mut details = Vec::new();
-        if let Some(pid) = entry.pid
-            && self.keys.contains_key(&pid)
-        {
-            details.extend(self.character(pid));
-        }
         if self.view.group != GroupBy::Server
             && self.servers.len() > 1
             && let Some(server) = entry.server
@@ -489,9 +452,11 @@ impl Wall {
             _ => None,
         };
 
-        let row = div()
+        div()
             .id(id)
             .debug_selector(|| format!("{}-{}", id.0, id.1))
+            // Scroll a long list, rather than squash it.
+            .flex_none()
             .px_2()
             .py_1()
             .flex()
@@ -538,70 +503,7 @@ impl Wall {
                     wall.ticked.insert(i);
                 }
                 cx.notify();
-            }));
-
-        div()
-            // Scroll a long list, rather than squash it.
-            .flex_none()
-            .child(row)
-            .when(self.view.characters, |rows| {
-                rows.children(
-                    entry
-                        .account
-                        .map(|account| self.characters(id, account, cx)),
-                )
-            })
-    }
-
-    /// An account's characters. The chosen one is logged in when it's next launched.
-    fn characters(
-        &self,
-        row: (&'static str, usize),
-        account: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let account = &self.accounts[account];
-        let key = AccountKey::new(&self.servers[account.server_index], account);
-        let login = self.known.login(&key).map(|character| character.id);
-        let rows: Vec<_> = self
-            .known
-            .characters(&key)
-            .iter()
-            .map(|character| {
-                let id = character.id;
-                let chosen = login == Some(id);
-                let key = key.clone();
-                div()
-                    .id(("character", id as usize))
-                    .pl_6()
-                    .pr_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .truncate()
-                    .hover(|row| row.bg(rgb(HOVER)))
-                    .text_xs()
-                    .text_color(rgb(match (chosen, character.deleting) {
-                        (true, _) => 0x7fb0ff,
-                        (false, true) => 0x565b65,
-                        (false, false) => MUTED,
-                    }))
-                    .child(format!(
-                        "{} {}",
-                        if chosen { "●" } else { "○" },
-                        character.name
-                    ))
-                    // Choose who to log in, or go back to choosing by hand.
-                    .on_click(cx.listener(move |wall, _, _, cx| {
-                        wall.known.set_login(&key, (!chosen).then_some(id));
-                        cx.notify();
-                    }))
-            })
-            .collect();
-        // Different servers can use the same character IDs.
-        div()
-            .id(SharedString::from(format!("{}-{}", row.0, row.1)))
-            .children(rows)
+            }))
     }
 
     fn launch_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -684,12 +586,12 @@ mod tests {
 
     use futures::channel::mpsc::unbounded;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use libalembic::characters::{ClientState, KnownCharacters};
+    use libalembic::characters::ClientState;
 
     use super::*;
     use crate::backend::Backend;
     use crate::capture::Frames;
-    use crate::{CloseClient, Event, LaunchPicked, Memory, ShowWall, fake};
+    use crate::{CloseClient, Event, LaunchPicked, ShowWall, fake};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector);
@@ -719,14 +621,10 @@ mod tests {
             }),
         };
         cx.update(|cx| fake::config(true).share(cx));
-        let memory = Memory {
-            known: KnownCharacters::default(),
-            view: View::default(),
-        };
         let (events, receiver) = unbounded();
         let (wall, cx) = cx.add_window_view(|window, cx| {
             Wall::new(
-                memory,
+                View::default(),
                 backend,
                 Frames::default(),
                 receiver,
@@ -888,6 +786,10 @@ mod tests {
         view.collapsed.insert("Not running".into());
         view.save();
         assert_eq!(View::load(&path), view);
+
+        // Settings that we no longer have don't lose the rest.
+        std::fs::write(&path, r#"{"group":"Status","characters":true}"#).unwrap();
+        assert_eq!(View::load(&path).group, GroupBy::Status);
 
         std::fs::write(&path, "nonsense").unwrap();
         assert_eq!(View::load(&path).group, GroupBy::default());
