@@ -23,28 +23,13 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
     zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
+use xkbcommon::xkb;
+
+use super::Raw;
+use super::keymap::types;
 
 /// The mouse buttons that gpui passes on.
 const BUTTONS: std::ops::RangeInclusive<u32> = 0x110..=0x116;
-
-const CONTROL: u32 = 1 << 2;
-const ALT: u32 = 1 << 3;
-const SUPER: u32 = 1 << 6;
-
-#[derive(Debug, PartialEq)]
-pub enum Raw {
-    Key {
-        /// From Linux's input-event-codes.h.
-        code: u32,
-        down: bool,
-        /// Whether the modifiers held make it the launcher's.
-        shortcut: bool,
-    },
-    /// A mouse button. gpui says which, so this is just for keeping in step with it.
-    Button,
-    /// How far the mouse has moved, in points, even while it's held in place.
-    Moved(f64, f64),
-}
 
 pub struct Wayland {
     queue: EventQueue<Heard>,
@@ -62,7 +47,8 @@ struct Heard {
     holding: bool,
     /// Whether the keyboard is on our window.
     focused: bool,
-    modifiers: u32,
+    /// The keymap and modifiers.
+    keys: Option<xkb::State>,
     events: Vec<Raw>,
 }
 
@@ -112,16 +98,11 @@ impl Wayland {
             pointer: None,
             holding: false,
             focused: false,
-            modifiers: 0,
+            keys: None,
             events: Vec::new(),
         };
         queue.roundtrip(&mut heard).ok()?;
         Some(Self { queue, heard })
-    }
-
-    /// Whether there's a keyboard. One can be plugged in later.
-    pub fn has_keys(&self) -> bool {
-        self.heard.keyboard.is_some()
     }
 
     /// Whether there's a mouse that says how far it moves.
@@ -287,19 +268,51 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Heard {
         match event {
             wl_keyboard::Event::Enter { surface, .. } => heard.focused = surface == heard.surface,
             wl_keyboard::Event::Leave { .. } => heard.focused = false,
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
-                heard.modifiers = mods_depressed;
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                let context = xkb::Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES);
+                let format = xkb::KEYMAP_FORMAT_TEXT_V1;
+                let flags = xkb::KEYMAP_COMPILE_NO_FLAGS;
+                // The desktop doesn't change it once it's sent.
+                let keymap =
+                    unsafe { xkb::Keymap::new_from_fd(&context, fd, size as usize, format, flags) };
+                match keymap {
+                    Ok(Some(keymap)) => heard.keys = Some(xkb::State::new(&keymap)),
+                    // gpui can't do without it either.
+                    _ => eprintln!("Wayland input: can't read the keymap"),
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(keys) = &mut heard.keys {
+                    keys.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
             }
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(state),
                 ..
             } if heard.focused => {
-                let held = |mask| heard.modifiers & mask == mask;
+                let Some(keys) = &heard.keys else {
+                    return;
+                };
+                let held = |name| keys.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+                let (control, alt) = (held(xkb::MOD_NAME_CTRL), held(xkb::MOD_NAME_ALT));
                 heard.events.push(Raw::Key {
                     code: key,
                     down: state == wl_keyboard::KeyState::Pressed,
-                    shortcut: held(CONTROL | ALT) || held(SUPER),
+                    // gpui makes these itself.
+                    repeat: false,
+                    shortcut: control && alt || held(xkb::MOD_NAME_LOGO),
+                    types: types(keys, key),
                 });
             }
             _ => {}

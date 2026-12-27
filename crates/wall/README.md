@@ -78,7 +78,7 @@ The **All Clients** button also goes back to the wall. It's in the title bar on 
 
 On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux without `Ctrl+Alt` or `Super`. It does see `Ctrl` and `Alt` themselves being pressed.
 
-On X11, unlike Wayland, the game can't tell the keypad's numbers from the others, and mouse look stops at the edge of the screen.
+On X11, unlike Wayland, mouse look stops at the edge of the screen.
 
 **Alembic → Check for Updates…** compares this version with the releases on GitHub, betas included. It only checks when you ask.
 

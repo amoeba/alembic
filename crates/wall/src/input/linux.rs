@@ -1,58 +1,72 @@
-//! Linux input. gpui says what was typed and what the mouse did in the window. Two things
-//! it can't say come from Wayland itself, in `wayland.rs`: which physical key was
-//! pressed, and how far the mouse moves while it's held in place for mouse look.
-//!
-//! On X11 there's only gpui. Keys are then found by the character they type on a US
-//! keyboard, so the keypad's numbers can't be told from the others, and mouse look stops
-//! at the edge of the screen.
+//! Linux input. gpui says what was typed and what the mouse did in the window. What it
+//! leaves out comes from the desktop: which physical key was pressed, from `wayland.rs` or
+//! `x11.rs`, and on Wayland, how far the mouse moves while it's held in place for mouse
+//! look. On X11, that stops at the edge of the screen.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, CursorHideMode, DispatchPhase, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, Point, ScrollDelta, ScrollEvent, Subscription, Window,
+    App, CursorHideMode, DispatchPhase, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    Point, ScrollDelta, ScrollEvent, Subscription, Window,
 };
 
 use super::*;
-use wayland::{Raw, Wayland};
+use wayland::Wayland;
+use x11::X11;
 
+mod keymap;
 mod wayland;
+mod x11;
 
 /// How many lines gpui says one notch of a wheel is.
 const LINES_PER_NOTCH: f64 = 3.0;
-/// How long gpui could take to pass on a key that Wayland has told us about. It reads both
-/// at once, so any it's silent about for this long, it never will.
+/// How long gpui could take to pass on a key that we've heard about. Any it's silent about
+/// for this long, it never will.
 const STALE: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(super) struct Native {
     wayland: Option<Wayland>,
-    /// What Wayland has told us, but gpui hasn't yet.
+    x11: Option<X11>,
+    /// What we've heard, but gpui hasn't mentioned yet.
     waiting: VecDeque<(Instant, Raw)>,
-    /// Whether keys come from Wayland, rather than gpui.
-    has_keys: bool,
     /// The last key pressed.
     press: Press,
-    /// Without Wayland, keys that are down, by gpui's names and with their scan codes.
-    down: HashMap<String, Option<u16>>,
     /// Where the mouse last was in our window, for mouse look without Wayland.
     last: Option<(f64, f64)>,
-    /// The modifiers held, without Wayland.
-    modifiers: Modifiers,
     /// gpui may have shown the pointer since we hid it.
     hide: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Raw {
+    Key {
+        /// From Linux's input-event-codes.h.
+        code: u32,
+        down: bool,
+        /// Whether it was already down. Wayland leaves repeating to gpui.
+        repeat: bool,
+        /// Whether the modifiers held make it the launcher's.
+        shortcut: bool,
+        /// See `keymap::types`.
+        types: Option<String>,
+    },
+    /// A mouse button. gpui says which, so this is just for keeping in step with it.
+    Button,
+    /// How far the mouse has moved, in points, even while it's held in place.
+    Moved(f64, f64),
 }
 
 #[derive(Default)]
 struct Press {
     keystroke: Keystroke,
-    /// Wayland's code for the key.
+    /// The physical key, unless it's from an input method.
     code: Option<u32>,
-    scan: Option<u16>,
-    /// Whether it's still down, if Wayland tells us.
+    types: Option<String>,
+    /// Whether it's still down.
     down: bool,
     /// Whether what gpui last said was the key being pressed, not repeating.
     fresh: bool,
@@ -68,12 +82,11 @@ enum Mark {
 impl Raw {
     fn mark(&self) -> Option<Mark> {
         match self {
-            // gpui only says that modifiers and locks have changed.
             Raw::Key {
-                code: 29 | 42 | 54 | 56 | 58 | 69 | 97 | 100 | 125 | 126,
+                down: true,
+                types: Some(_),
                 ..
-            } => None,
-            Raw::Key { down: true, .. } => Some(Mark::Press),
+            } => Some(Mark::Press),
             Raw::Button => Some(Mark::Button),
             _ => None,
         }
@@ -86,14 +99,17 @@ fn is_shortcut(modifiers: &Modifiers) -> bool {
 }
 
 impl Input {
-    /// Get what gpui leaves out from Wayland, if that's what the window is on.
+    /// Listen for what gpui leaves out.
     pub fn watch(&self, window: &Window, cx: &mut App) {
         // Walking would hide the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
-        let Some(wayland) = Wayland::new(window) else {
-            return;
-        };
-        self.native.borrow_mut().wayland = Some(wayland);
+        {
+            let mut native = self.native.borrow_mut();
+            native.wayland = Wayland::new(window);
+            if native.wayland.is_none() {
+                native.x11 = X11::new(window);
+            }
+        }
         // While the mouse is held in place, gpui hears nothing when it moves.
         let (state, native) = (Rc::downgrade(&self.state), Rc::downgrade(&self.native));
         let send = Rc::downgrade(&self.send);
@@ -125,9 +141,10 @@ impl Input {
         .detach();
     }
 
-    /// Stop using Wayland. It has to be before gpui closes the connection.
+    /// Stop listening. On Wayland, it has to be before gpui closes the connection.
     pub fn unwatch(&self) {
-        self.native.borrow_mut().wayland = None;
+        let mut native = self.native.borrow_mut();
+        (native.wayland, native.x11) = (None, None);
     }
 
     /// See every key before the launcher's shortcuts do, and keep one that's held from
@@ -135,9 +152,7 @@ impl Input {
     pub fn guard_shortcuts(&self, cx: &mut App) -> Subscription {
         let input = self.clone();
         cx.intercept_keystrokes(move |event, _, cx| {
-            // In setup, we don't hear when keys are let go of.
-            let ours = event.context_stack.iter().any(|on| on.contains("Wall"));
-            if ours && !input.pressed(&event.keystroke) && is_shortcut(&event.keystroke.modifiers) {
+            if !input.pressed(&event.keystroke) && is_shortcut(&event.keystroke.modifiers) {
                 cx.stop_propagation();
             }
         })
@@ -150,72 +165,76 @@ impl Input {
         if let "shift" | "control" | "alt" | "platform" | "function" = keystroke.key.as_str() {
             return false;
         }
-        self.fetch();
-        if !self.native.borrow().has_keys {
-            let mut native = self.native.borrow_mut();
-            let scan = Key::from_name(&keystroke.key).map(|key| key.scan as u16);
-            // Shift can change the name of a key while it's held.
-            let held = native.down.contains_key(&keystroke.key)
-                || scan.is_some() && native.down.values().any(|down| *down == scan);
-            if !held {
-                native.down.insert(keystroke.key.clone(), scan);
-            }
-            native.press.scan = scan;
-            native.press.fresh = !held;
-            return !held;
-        }
-
-        let fresh = {
+        self.fetch(true);
+        let (fresh, waiting) = {
             let native = self.native.borrow();
+            let last = &native.press;
+            let same = last.keystroke == *keystroke;
             let next = native.waiting.iter().find_map(|(_, raw)| match raw {
-                Raw::Key { code, .. } if raw.mark() == Some(Mark::Press) => Some(*code),
+                Raw::Key { repeat, types, .. } if raw.mark() == Some(Mark::Press) => {
+                    Some((*repeat, types))
+                }
                 _ => None,
             });
-            let last = &native.press;
-            // After a delay, a repeat can come while the next press is already waiting.
-            let repeats = last.keystroke == *keystroke && (next.is_none() || last.down);
-            !repeats || next.is_some() && next == last.code
-        };
-        self.native.borrow_mut().press.fresh = fresh;
-        if fresh {
-            {
-                let press = &mut self.native.borrow_mut().press;
-                press.keystroke = keystroke.clone();
-                // Unless Wayland says otherwise, it's from an input method.
-                (press.code, press.scan, press.down) = (None, None, false);
+            match next {
+                Some((true, _)) => (false, true),
+                // After a delay, one of gpui's repeats can come while the next press is
+                // already waiting. If that types the same, it doesn't matter which is which.
+                Some((false, types)) => {
+                    let late = same && last.down && last.types != *types;
+                    (!late, !late)
+                }
+                // gpui is repeating it, or it's from an input method.
+                None => (!same, false),
             }
+        };
+        {
+            let press = &mut self.native.borrow_mut().press;
+            press.fresh = fresh;
+            if fresh {
+                press.keystroke = keystroke.clone();
+                (press.code, press.types, press.down) = (None, None, false);
+            }
+        }
+        if waiting {
             self.catch_up_to(Some(Mark::Press));
         }
         fresh
     }
 
-    /// Forget which keys are down, once we stop hearing about them.
-    pub fn forget_keys(&self) {
-        self.native.borrow_mut().down.clear();
-    }
-
-    fn fetch(&self) {
+    /// Get what has come in. With `all`, that's everything gpui could have heard by now.
+    fn fetch(&self, all: bool) {
         let mut native = self.native.borrow_mut();
-        let native = &mut *native;
+        let mut raw = Vec::new();
         if let Some(wayland) = &mut native.wayland {
-            let now = Instant::now();
-            native
-                .waiting
-                .extend(wayland.take().into_iter().map(|raw| (now, raw)));
-            native.has_keys = wayland.has_keys();
+            raw = wayland.take();
+        } else if let Some(x11) = &mut native.x11 {
+            match x11.take(all) {
+                Ok(keys) => raw = keys,
+                Err(error) => {
+                    eprintln!("X11 input: {error:#}");
+                    native.x11 = None;
+                }
+            }
         }
+        let now = Instant::now();
+        native.waiting.extend(raw.into_iter().map(|raw| (now, raw)));
     }
 
-    /// Handle what has come in from Wayland, up to the next thing that gpui will also
+    /// Handle what has come in, up to the next thing that gpui will also
     /// tell us about.
     pub(super) fn catch_up(&self) {
         self.catch_up_to(None);
     }
 
-    /// Handle what has come in from Wayland, up to and including what gpui is telling us
+    /// Handle what has come in, up to and including what gpui is telling us
     /// about now. This keeps the two in order.
     fn catch_up_to(&self, mark: Option<Mark>) {
-        self.fetch();
+        self.fetch(true);
+        self.drain(mark);
+    }
+
+    fn drain(&self, mark: Option<Mark>) {
         // If it isn't there, don't take what's for later.
         let mark = mark.filter(|mark| {
             let native = self.native.borrow();
@@ -247,19 +266,18 @@ impl Input {
             Raw::Key {
                 code,
                 down,
+                repeat,
                 shortcut,
+                types,
             } => {
-                let is_press = raw.mark() == Some(Mark::Press);
-                let key = Key::from_evdev(code);
                 let press = &mut self.native.borrow_mut().press;
-                if is_press {
-                    press.code = Some(code);
-                    press.scan = key.map(|key| key.scan as u16);
-                    press.down = true;
+                if down && types.is_some() {
+                    (press.code, press.types, press.down) = (Some(code), types, true);
                 } else if !down && press.code == Some(code) {
                     press.down = false;
                 }
-                if let Some(key) = key {
+                // It could have been held since before playing this client.
+                if !repeat && let Some(key) = Key::from_evdev(code) {
                     self.key(key, down && !shortcut);
                 }
             }
@@ -270,13 +288,13 @@ impl Input {
 
     /// Catch up when gpui has nothing to say.
     fn tick(&self) {
-        self.fetch();
+        self.fetch(false);
         // Pressing these late could leave them held.
         self.native
             .borrow_mut()
             .waiting
             .retain(|(at, raw)| raw.mark().is_none() || at.elapsed() < STALE);
-        self.catch_up();
+        self.drain(None);
         let mut native = self.native.borrow_mut();
         if std::mem::take(&mut native.hide)
             && let Some(wayland) = &native.wayland
@@ -320,10 +338,6 @@ impl Input {
         }
     }
 
-    fn has_keys(&self) -> bool {
-        self.native.borrow().has_keys
-    }
-
     fn has_movement(&self) -> bool {
         let native = self.native.borrow();
         native.wayland.as_ref().is_some_and(Wayland::has_movement)
@@ -338,19 +352,13 @@ impl Input {
         if is_shortcut(&event.keystroke.modifiers) {
             return false;
         }
-        let (fresh, scan) = {
+        let (fresh, key) = {
             let press = &self.native.borrow().press;
-            (press.fresh, press.scan)
+            (press.fresh, press.code.and_then(Key::from_evdev))
         };
-        if fresh
-            && !self.has_keys()
-            && let Some(key) = Key::from_name(&event.keystroke.key)
-        {
-            self.key(key, true);
-        }
         // It could have been held since before playing this client.
-        let held = |scan| self.state.borrow().held.contains_key(&scan);
-        if fresh || scan.is_none_or(held) {
+        let held = |key: Key| self.state.borrow().held.contains_key(&(key.scan as u16));
+        if fresh || key.is_none_or(held) {
             for unit in typed(&event.keystroke).encode_utf16() {
                 self.send(pid, WM_CHAR, unit.into(), 1);
             }
@@ -358,54 +366,9 @@ impl Input {
         true
     }
 
-    pub fn key_up(&self, event: &KeyUpEvent) {
+    /// Something about the keyboard has changed, which we've heard more about.
+    pub fn keys_changed(&self) {
         self.catch_up();
-        if self.has_keys() {
-            return;
-        }
-        let name = &event.keystroke.key;
-        let down = &mut self.native.borrow_mut().down;
-        let up: Vec<Option<u16>> = if let Some(scan) = down.remove(name) {
-            vec![scan]
-        } else {
-            // Its name changed while it was down, because Shift did. On a US keyboard,
-            // both names are for the same key.
-            let scan = Key::from_name(name).map(|key| key.scan as u16);
-            let same = |down: &Option<u16>| scan.is_some() && *down == scan;
-            let any = down.values().any(same);
-            // On others, all we know is that it isn't a letter, which keep theirs. One let
-            // go of too early is better than one that's stuck.
-            let is_symbol = |name: &str| {
-                let mut chars = name.chars();
-                chars.next().is_some_and(|c| !c.is_alphabetic()) && chars.next().is_none()
-            };
-            let up = down.extract_if(|name, down| if any { same(down) } else { is_symbol(name) });
-            up.map(|(_, scan)| scan).collect()
-        };
-        for key in up.into_iter().flatten() {
-            if let Some(key) = Key::from_scan(key.into()) {
-                self.key(key, false);
-            }
-        }
-    }
-
-    pub fn modifiers_changed(&self, new: Modifiers) {
-        self.catch_up();
-        let old = std::mem::replace(&mut self.native.borrow_mut().modifiers, new);
-        if self.has_keys() {
-            return;
-        }
-        for (was, is, scan) in [
-            (old.shift, new.shift, 0x2a),
-            (old.control, new.control, 0x1d),
-            (old.alt, new.alt, 0x38),
-        ] {
-            if was != is
-                && let Some(key) = Key::from_scan(scan)
-            {
-                self.key(key, is);
-            }
-        }
     }
 
     /// Get mouse events before anything drawn in the window does. Only while painting, for
@@ -598,52 +561,52 @@ impl Key {
             _ => return None,
         })
     }
+}
 
-    /// The key with gpui's name for it, if this is a US keyboard.
-    fn from_name(name: &str) -> Option<Self> {
-        /// Keys side by side, from the scan code of the first, without and with Shift.
-        const ROWS: [(u32, &str, &str); 4] = [
-            (0x02, "1234567890-=", "!@#$%^&*()_+"),
-            (0x10, "qwertyuiop[]", "QWERTYUIOP{}"),
-            (0x1e, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
-            (0x2b, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
-        ];
-        let mut chars = name.chars();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
-            return ROWS.iter().find_map(|(first, plain, shifted)| {
-                let i = plain.find(c).or_else(|| shifted.find(c))?;
-                Self::from_scan(first + i as u32)
-            });
+#[cfg(test)]
+impl Raw {
+    fn key(code: u32, down: bool) -> Self {
+        let is_modifier = matches!(code, 29 | 42 | 54 | 56 | 97 | 100);
+        Raw::Key {
+            code,
+            down,
+            repeat: false,
+            shortcut: false,
+            types: (!is_modifier).then(|| code.to_string()),
         }
-        Self::from_scan(match name {
-            "escape" => 0x01,
-            "backspace" => 0x0e,
-            "tab" => 0x0f,
-            "enter" => 0x1c,
-            "space" => 0x39,
-            "f11" => 0x57,
-            "f12" => 0x58,
-            "home" => 0x147,
-            "up" => 0x148,
-            "pageup" => 0x149,
-            "left" => 0x14b,
-            "right" => 0x14d,
-            "end" => 0x14f,
-            "down" => 0x150,
-            "pagedown" => 0x151,
-            "insert" => 0x152,
-            "delete" => 0x153,
-            // Only the keypad's are named, rather than being the character.
-            "decimal" | "separator" => 0x53,
-            "multiply" => 0x37,
-            "add" => 0x4e,
-            "subtract" => 0x4a,
-            "divide" => 0x135,
-            _ => match name.strip_prefix('f')?.parse() {
-                Ok(n @ 1..=10) => 0x3a + n,
-                _ => return None,
-            },
-        })
+    }
+
+    fn repeat(code: u32) -> Self {
+        let mut raw = Self::key(code, true);
+        if let Raw::Key { repeat, .. } = &mut raw {
+            *repeat = true;
+        }
+        raw
+    }
+
+    fn typing(mut self, text: &str) -> Self {
+        if let Raw::Key { types, .. } = &mut self {
+            *types = Some(text.into());
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+impl Input {
+    fn hear(&self, raw: impl IntoIterator<Item = Raw>) {
+        let raw = raw.into_iter().map(|raw| (Instant::now(), raw));
+        self.native.borrow_mut().waiting.extend(raw);
+    }
+
+    /// Hear that a key has been pressed or let go of, before gpui says so.
+    pub fn hear_key(&self, code: u32, down: bool) {
+        self.hear([Raw::key(code, down)]);
+    }
+
+    /// Hear that a key is repeating, as on X11.
+    pub fn hear_repeat(&self, code: u32) {
+        self.hear([Raw::repeat(code)]);
     }
 }
 
@@ -689,12 +652,6 @@ mod tests {
         }
     }
 
-    fn up(keystroke: &'static str) -> KeyUpEvent {
-        KeyUpEvent {
-            keystroke: Keystroke::parse(keystroke).unwrap(),
-        }
-    }
-
     #[test]
     fn keys_have_the_scan_codes_of_windows() {
         let key = |vk, scan| Some(Key { vk, scan });
@@ -705,19 +662,6 @@ mod tests {
         assert_eq!(Key::from_evdev(72), key(0x68, 0x48)); // Keypad 8
         assert_eq!(Key::from_evdev(88), key(0x7b, 0x58)); // F12
         assert_eq!(Key::from_evdev(125), None); // Super
-        // By name, with or without Shift.
-        for (name, scan) in [
-            ("w", 0x11),
-            ("!", 0x02),
-            ("/", 0x35),
-            ("~", 0x29),
-            ("f10", 0x44),
-            ("add", 0x4e),
-        ] {
-            assert_eq!(Key::from_name(name).unwrap().scan, scan, "{name}");
-        }
-        assert_eq!(Key::from_name("f13"), None);
-        assert_eq!(Key::from_name("é"), None);
     }
 
     /// What gpui does with a key, other than running shortcuts.
@@ -729,94 +673,120 @@ mod tests {
 
     #[test]
     fn repeats_type_but_do_not_press_again() {
+        // From gpui on Wayland, and from the server on X11.
+        for repeat in [None, Some(Raw::repeat(17))] {
+            let (input, sent) = playing();
+            input.hear([Raw::key(17, true)]);
+            assert!(press(&input, "w"));
+            input.hear(repeat);
+            assert!(press(&input, "w"));
+            input.hear([Raw::key(17, false)]);
+            input.keys_changed();
+            input.keys_changed();
+            assert_eq!(
+                *sent.borrow(),
+                [
+                    (WM_KEYDOWN, 0x57, 0x0011_0001),
+                    (WM_CHAR, 'w'.into(), 1),
+                    (WM_CHAR, 'w'.into(), 1),
+                    (WM_KEYUP, 0x57, 0xc011_0001),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn keys_held_since_before_playing_are_left_out() {
+        for repeat in [None, Some(Raw::repeat(17))] {
+            let (input, sent) = playing();
+            input.play(None);
+            input.hear([Raw::key(17, true)]);
+            press(&input, "w");
+            input.play(Some(2));
+            sent.borrow_mut().clear();
+            input.hear(repeat);
+            press(&input, "w");
+            input.hear([Raw::key(17, false)]);
+            input.keys_changed();
+            assert!(sent.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_key_typing_the_same_as_one_held_is_pressed_too() {
         let (input, sent) = playing();
-        assert!(press(&input, "w"));
-        assert!(press(&input, "w"));
-        input.key_up(&up("w"));
-        input.key_up(&up("w"));
+        input.hear([Raw::key(2, true).typing("1")]);
+        press(&input, "1");
+        press(&input, "1");
+        // The keypad's.
+        input.hear([Raw::key(79, true).typing("1")]);
+        press(&input, "1");
+        press(&input, "1");
+        input.hear([Raw::key(2, false), Raw::key(79, false)]);
+        input.keys_changed();
+        let sent = sent.borrow();
+        let of = |id| sent.iter().filter(move |m| m.0 == id).map(|m| m.1);
+        assert_eq!(of(WM_KEYDOWN).collect::<Vec<_>>(), [0x31, 0x61]);
+        assert_eq!(of(WM_KEYUP).collect::<Vec<_>>(), [0x31, 0x61]);
+        assert_eq!(of(WM_CHAR).count(), 4);
+    }
+
+    #[test]
+    fn keys_let_go_of_by_another_name_do_not_stick() {
+        let (input, sent) = playing();
+        // Shift and 1, letting go of Shift first, which makes gpui call it something else.
+        input.hear([Raw::key(42, true), Raw::key(2, true).typing("exclam")]);
+        press(&input, "!");
+        input.hear([Raw::key(42, false), Raw::key(2, false).typing("1")]);
+        input.keys_changed();
+        assert!(input.state.borrow().held.is_empty());
+        assert_eq!(sent.borrow().last().unwrap().0, WM_KEYUP);
+    }
+
+    #[test]
+    fn modifiers_made_of_other_keys_do_not_hold_up_the_next_key() {
+        // Caps Lock where Escape is, which gpui doesn't say was pressed.
+        let caps = |down| {
+            let mut raw = Raw::key(1, down);
+            if let Raw::Key { types, .. } = &mut raw {
+                *types = None;
+            }
+            raw
+        };
+        let (input, sent) = playing();
+        input.hear([caps(true), caps(false), Raw::key(17, true)]);
+        press(&input, "w");
+        let sent: Vec<_> = sent.borrow().iter().map(|m| (m.0, m.1)).collect();
         assert_eq!(
-            *sent.borrow(),
+            sent,
             [
-                (WM_KEYDOWN, 0x57, 0x0011_0001),
-                (WM_CHAR, 'w'.into(), 1),
-                (WM_CHAR, 'w'.into(), 1),
-                (WM_KEYUP, 0x57, 0xc011_0001),
+                (WM_KEYDOWN, 0x1b),
+                (WM_KEYUP, 0x1b),
+                (WM_KEYDOWN, 0x57),
+                (WM_CHAR, 'w'.into()),
             ]
         );
     }
 
     #[test]
-    fn keys_held_since_before_playing_are_left_out() {
-        let (input, sent) = playing();
-        input.play(None);
-        press(&input, "w");
-        input.play(Some(2));
-        sent.borrow_mut().clear();
-        press(&input, "w");
-        input.key_up(&up("w"));
-        assert!(sent.borrow().is_empty());
-    }
-
-    #[test]
-    fn keys_do_not_stick_when_shift_renames_them() {
-        let let_go = |pressed, released| {
-            let (input, sent) = playing();
-            press(&input, "w");
-            press(&input, pressed);
-            input.key_up(&up(released));
-            let ups: Vec<_> = sent
-                .borrow()
-                .iter()
-                .filter(|m| m.0 == WM_KEYUP)
-                .copied()
-                .collect();
-            assert_eq!(input.state.borrow().held.len(), 1, "{pressed}");
-            assert!(input.state.borrow().held.contains_key(&0x11));
-            ups.iter().map(|up| up.2 >> 16 & 0xff).collect::<Vec<_>>()
-        };
-        // 1 on a US keyboard, and 7 on a German one.
-        assert_eq!(let_go("!", "1"), [0x02]);
-        assert_eq!(let_go("/", "7"), [0x35]);
-    }
-
-    fn raw(code: u32, down: bool) -> Raw {
-        Raw::Key {
-            code,
-            down,
-            shortcut: false,
-        }
-    }
-
-    /// An `Input` that gets keys from Wayland.
-    fn on_wayland(waiting: impl IntoIterator<Item = Raw>) -> (Input, Log) {
-        let (input, sent) = playing();
-        {
-            let mut native = input.native.borrow_mut();
-            native.has_keys = true;
-            let waiting = waiting.into_iter().map(|raw| (Instant::now(), raw));
-            native.waiting.extend(waiting);
-        }
-        (input, sent)
-    }
-
-    #[test]
     fn a_backlog_stays_in_order() {
         // Enter, then A with Shift, then a click, all before we could handle any of it.
-        let (input, sent) = on_wayland([
-            raw(28, true),
-            raw(28, false),
-            raw(42, true),
-            raw(30, true),
-            raw(30, false),
+        let (input, sent) = playing();
+        input.hear([
+            Raw::key(28, true),
+            Raw::key(28, false),
+            Raw::key(42, true),
+            Raw::key(30, true),
+            Raw::key(30, false),
             Raw::Button,
-            raw(42, false),
+            Raw::key(42, false),
         ]);
         input.tick();
         assert!(sent.borrow().is_empty());
         press(&input, "enter");
-        input.key_up(&up("enter"));
+        input.keys_changed();
         press(&input, "shift-a");
-        input.key_up(&up("a"));
+        input.keys_changed();
         input.mouse_button(MouseButton::Left, true, at(356.0, 242.0));
         input.tick();
         let sent: Vec<_> = sent.borrow().iter().map(|m| (m.0, m.1)).collect();
@@ -839,12 +809,12 @@ mod tests {
 
     #[test]
     fn the_next_client_gets_what_was_pressed_after_switching() {
-        let two = Raw::Key {
-            code: 3,
-            down: true,
-            shortcut: true,
-        };
-        let (input, sent) = on_wayland([two, raw(3, false), raw(17, true)]);
+        let mut two = Raw::key(3, true);
+        if let Raw::Key { shortcut, .. } = &mut two {
+            *shortcut = true;
+        }
+        let (input, sent) = playing();
+        input.hear([two, Raw::key(3, false), Raw::key(17, true)]);
         assert!(input.pressed(&down("ctrl-alt-2").keystroke));
         input.play(Some(2));
         let switched = sent.borrow().len();
@@ -855,28 +825,24 @@ mod tests {
 
     #[test]
     fn a_late_repeat_does_not_use_up_the_next_press() {
-        let (input, sent) = on_wayland([raw(17, true)]);
+        let (input, sent) = playing();
+        input.hear([Raw::key(17, true)]);
         press(&input, "w");
-        let now = Instant::now();
-        let e = [raw(18, true), raw(18, false)].map(|raw| (now, raw));
-        input.native.borrow_mut().waiting.extend(e);
+        input.hear([Raw::key(18, true), Raw::key(18, false)]);
         assert!(!input.pressed(&down("w").keystroke));
         assert!(input.pressed(&down("e").keystroke));
         assert_eq!(sent.borrow().last().unwrap().1, 0x45);
         // The same key pressed again isn't a repeat.
-        input
-            .native
-            .borrow_mut()
-            .waiting
-            .push_back((now, raw(18, true)));
-        input.key_up(&up("e"));
+        input.hear([Raw::key(18, true)]);
+        input.keys_changed();
         assert!(input.pressed(&down("e").keystroke));
         assert!(!input.pressed(&down("e").keystroke));
     }
 
     #[test]
     fn keys_gpui_never_mentions_are_dropped() {
-        let (input, sent) = on_wayland([raw(17, true), raw(17, false)]);
+        let (input, sent) = playing();
+        input.hear([Raw::key(17, true), Raw::key(17, false)]);
         for (at, _) in &mut input.native.borrow_mut().waiting {
             *at -= STALE;
         }

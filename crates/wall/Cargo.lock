@@ -5910,6 +5910,7 @@ dependencies = [
  "xgpui",
  "xgpui-gpu-interop",
  "xgpui-platform",
+ "xkbcommon",
 ]
 
 [[package]]
