@@ -4,7 +4,7 @@ mod log;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -194,7 +194,7 @@ fn launch_one(
 }
 
 /// Run cork until it says which PID the client got. From then on, everything cork, Wine
-/// and the client print is logged, and so is the client's exit.
+/// and the client print is logged, and so is when the client's output ends.
 fn run_launch(mut command: Command, log: LaunchLog) -> Result<u32> {
     let log = Arc::new(log);
     log.command(&command);
@@ -212,25 +212,38 @@ fn run_launch(mut command: Command, log: LaunchLog) -> Result<u32> {
     while let Some(line) = lines.next() {
         log.output(&line);
         if let Some(pid) = String::from_utf8_lossy(&line).trim().strip_prefix("PID ") {
-            let pid = pid.parse().context("Bad PID from cork")?;
+            let pid = pid.parse().context("Bad PID from cork");
+            let client = match &pid {
+                Ok(pid) => format!("client {pid}"),
+                Err(_) => "client with a bad PID".into(),
+            };
             std::thread::spawn(move || {
                 // The client inherits this, so keep it from filling up.
                 for line in lines {
                     log.output(&line);
                 }
-                log.note(&match child.wait() {
-                    Ok(status) => format!("client (cork PID {pid}) exited: {status}"),
-                    Err(error) => format!("lost track of client (cork PID {pid}): {error}"),
-                });
+                // Our child only ran cork, which doesn't wait for the client, so its
+                // status says nothing about how the client ended.
+                log.note(&format!(
+                    "{client} closed its output, so it has probably exited (status unknown)"
+                ));
+                log.note(&cork_status(&mut child));
             });
-            return Ok(pid);
+            return pid;
         }
     }
-    if let Ok(status) = child.wait() {
-        log.note(&format!("cork exited without a client: {status}"));
-    }
+    log.note("cork didn't launch a client");
+    log.note(&cork_status(&mut child));
     let error = error.recv_timeout(ERROR_TIME);
     anyhow::bail!("{}", error.unwrap_or("cork failed".into()))
+}
+
+/// Wait for cork, and describe how it went.
+fn cork_status(child: &mut Child) -> String {
+    match child.wait() {
+        Ok(status) => format!("cork's own status: {status}"),
+        Err(error) => format!("cork's own status: unknown: {error}"),
+    }
 }
 
 /// Pick cork's error out of what it and Wine write to stderr. Reads until the end, since
@@ -281,7 +294,7 @@ mod tests {
         loop {
             let text = std::fs::read(&logs[0]).unwrap();
             let text = String::from_utf8_lossy(&text).into_owned();
-            if text.contains("exited") {
+            if text.contains("cork's own status: ") && text.ends_with("--\n") {
                 return text;
             }
             assert!(start.elapsed() < Duration::from_secs(20), "never exited");
@@ -308,7 +321,8 @@ mod tests {
         let script = format!("echo PID 32; {noise}; {noise} >&2; exit 3");
         assert_eq!(run_in(&test, &script).unwrap(), 32);
         let text = read_log(&test);
-        assert!(text.contains("client (cork PID 32) exited: exit status: 3"));
+        assert!(text.contains("client 32 closed its output"));
+        assert!(text.contains("cork's own status: exit status: 3"));
         assert_eq!(text.matches("too much output").count(), 1);
         assert!(text.len() < 9_000_000);
     }
@@ -330,7 +344,8 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "no {line:?} in {text}");
         }
-        assert!(text.contains("exited: exit status: 3"), "{text}");
+        assert!(text.contains("client 32 closed its output"), "{text}");
+        assert!(text.contains("cork's own status: exit status: 3"), "{text}");
     }
 
     #[test]
@@ -338,7 +353,31 @@ mod tests {
         let test = TestFolder::new("error");
         let error = run_in(&test, "echo \"Error: bad $2\" >&2; exit 1").unwrap_err();
         assert_eq!(error.to_string(), "bad <hidden>");
-        assert!(read_log(&test).contains("exited without a client: exit status: 1"));
+        let text = read_log(&test);
+        assert!(text.contains("cork didn't launch a client"), "{text}");
+        assert!(text.contains("cork's own status: exit status: 1"), "{text}");
+    }
+
+    #[test]
+    fn logs_the_status_after_a_bad_pid() {
+        let test = TestFolder::new("bad-pid");
+        let error = run_in(&test, "echo PID what; echo more; exit 4").unwrap_err();
+        assert_eq!(error.to_string(), "Bad PID from cork");
+        let text = read_log(&test);
+        assert!(text.contains("\nmore\n"), "{text}");
+        assert!(text.contains("cork's own status: exit status: 4"), "{text}");
+    }
+
+    #[test]
+    fn does_not_take_corks_status_for_the_clients() {
+        let test = TestFolder::new("status");
+        // Like cork, leaves a client running that crashes later.
+        let script = "(sleep 0.3; echo crashing; exit 5) & echo PID 32; exit 0";
+        assert_eq!(run_in(&test, script).unwrap(), 32);
+        let text = read_log(&test);
+        let end = "crashing\n-- client 32 closed its output, so it has probably exited \
+                   (status unknown) --\n-- cork's own status: exit status: 0 --\n";
+        assert!(text.ends_with(end), "{text}");
     }
 
     #[test]

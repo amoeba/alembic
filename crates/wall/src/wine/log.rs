@@ -1,4 +1,4 @@
-//! Logs of what cork, Wine and the client print, and of when the client exits. Kept in
+//! Logs of what cork, Wine and the client print, and of when their output ends. Kept in
 //! a private folder, without the account's password, and never growing forever.
 
 use std::borrow::Cow;

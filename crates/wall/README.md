@@ -16,7 +16,7 @@ cargo run --release
 
 Set `WALL_LOG=1` to log events, frame rate and delay.
 
-What each client you launch prints, and when it exits, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.
+What each client you launch prints, and when its output ends, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.
 
 ### Setting up
 
