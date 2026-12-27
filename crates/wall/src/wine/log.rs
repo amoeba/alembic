@@ -159,13 +159,15 @@ impl Secret {
     fn new(password: &str) -> Self {
         let mut forms = Vec::new();
         for text in [password.to_string(), quote_for_windows(password)] {
-            forms.push(escape(&text, |c| format!("\\{:04x}", c as u32)).into_bytes());
-            if let Some(bytes) = to_windows_1252(&text) {
-                let latin: String = bytes.iter().map(|byte| *byte as char).collect();
-                forms.push(escape(&latin, |c| format!("\\x{:02x}", c as u32)).into_bytes());
+            forms.push(escape(text.encode_utf16(), |unit| format!("\\{unit:04x}")));
+            for bytes in [to_windows_1252(&text), Some(text.into_bytes())]
+                .into_iter()
+                .flatten()
+            {
+                let units = bytes.iter().map(|byte| u16::from(*byte));
+                forms.push(escape(units, |byte| format!("\\x{byte:02x}")));
                 forms.push(bytes);
             }
-            forms.push(text.into_bytes());
         }
         forms.retain(|form| !form.is_empty());
         // Longest first, since one can contain another.
@@ -238,17 +240,18 @@ fn find(line: &[u8], part: &[u8]) -> Option<usize> {
     line.windows(part.len()).position(|window| window == part)
 }
 
-/// How Wine escapes a string in its debug output, which `other` does for characters
-/// that aren't ASCII.
-fn escape(text: &str, other: impl Fn(char) -> String) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\t' => "\\t".into(),
-            '"' | '\\' => format!("\\{c}"),
-            ' '..='~' => c.to_string(),
-            _ => other(c),
+/// How Wine escapes a string in its debug output, one UTF-16 unit or byte at a time.
+/// `other` does it for those that aren't printable ASCII.
+fn escape(units: impl Iterator<Item = u16>, other: impl Fn(u16) -> String) -> Vec<u8> {
+    let escaped: String = units
+        .map(|unit| match u8::try_from(unit) {
+            Ok(b'\t') => "\\t".into(),
+            Ok(c @ (b'"' | b'\\')) => format!("\\{}", c as char),
+            Ok(c @ b' '..=b'~') => (c as char).to_string(),
+            _ => other(unit),
         })
-        .collect()
+        .collect();
+    escaped.into_bytes()
 }
 
 /// How an argument's quotes are escaped in a Windows command line.
@@ -334,6 +337,10 @@ pub mod tests {
         );
         assert_eq!(redact("pâté", r#"L"p\00e2t\00e9""#), r#"L"<hidden>""#);
         assert_eq!(redact("pâté", r#""p\xe2t\xe9""#), r#""<hidden>""#);
+        // As UTF-8, and as UTF-16 with a surrogate pair.
+        assert_eq!(redact("pâté", r#""p\xc3\xa2t\xc3\xa9""#), r#""<hidden>""#);
+        assert_eq!(redact("a😀b", r#"L"a\d83d\de00b""#), r#"L"<hidden>""#);
+        assert_eq!(redact("a😀b", r#""a\xf0\x9f\x98\x80b""#), r#""<hidden>""#);
         let bytes = Secret::new("pâté").redact(b"p\xe2t\xe9!").into_owned();
         assert_eq!(bytes, b"<hidden>!");
     }
