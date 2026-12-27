@@ -2,7 +2,7 @@
 
 A small stand-in for the game: a real 32-bit Direct3D 9 program, like `acclient.exe`, that needs no game files, server, account or injection. Use it to work on finding, capturing and sending input to clients.
 
-It draws a spinning cube, a crosshair where it thinks the mouse is, a square where each of the last 8 clicks went down (green for left, red for right, blue for others) with a line to where it came up, and a panel with the graphics card, size, frame rate, frame number and the latest input. A frame number that stops, or a crosshair in the wrong place, shows what's broken.
+It draws a spinning cube, a crosshair where it thinks the mouse is, a square where each of the last 8 clicks went down (green for left, red for right, blue for others) with a line to where it came up, and a panel with the graphics card, size, frame rate, frame number and, while it's active, the latest input. A frame number that stops, or a crosshair in the wrong place, shows what's broken.
 
 ## Running
 

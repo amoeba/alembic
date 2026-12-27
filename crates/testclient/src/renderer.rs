@@ -16,6 +16,9 @@ use crate::window::{Click, Input};
 
 /// Size of the panel, in pixels. Powers of two suit every graphics card.
 const PANEL: (u32, u32) = (512, 256);
+/// How much of its height is shown while idle, without the latest input. Otherwise it would
+/// hide most of the cube in a launcher's small picture.
+const IDLE_PANEL: f32 = 0.5;
 const BACKGROUND: u32 = 0xff20_2838;
 const CROSSHAIR: u32 = 0xffff_ff00;
 /// `D3DTS_WORLDMATRIX(0)`, which is a macro.
@@ -164,9 +167,14 @@ impl Renderer {
         }
 
         let typed: String = input.typed.iter().collect();
+        let recent = if input.active {
+            input.recent.iter().cloned().collect::<Vec<_>>().join("\n")
+        } else {
+            String::new()
+        };
         let text = format!(
             "{title}\n{}\n{}x{}  {:.0} fps  frame {}  {}\nMouse {},{}  wheel {}  {}\n\
-             Keys {}\nTyped {typed}\n{} messages\n\n{}",
+             Keys {}\nTyped {typed}\n{} messages\n\n{recent}",
             self.adapter,
             size.0,
             size.1,
@@ -179,7 +187,6 @@ impl Renderer {
             input.button_names(),
             input.key_names(),
             input.messages,
-            input.recent.iter().cloned().collect::<Vec<_>>().join("\n"),
         );
         self.text.draw(&text);
 
@@ -269,7 +276,9 @@ impl Renderer {
             let (x, y) = (8.0 + u * width - 0.5, 8.0 + v * height - 0.5);
             pixel(x, y, CROSSHAIR, [u, v])
         };
-        let panel = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| corner(u, v));
+        let bottom = if input.active { 1.0 } else { IDLE_PANEL };
+        let panel = [(0.0, 0.0), (1.0, 0.0), (0.0, bottom), (1.0, bottom)];
+        let panel = panel.map(|(u, v)| corner(u, v));
 
         let (x, y) = (input.mouse.0 as f32, input.mouse.1 as f32);
         let line = |x: f32, y: f32| pixel(x, y, CROSSHAIR, [0.0; 2]);
