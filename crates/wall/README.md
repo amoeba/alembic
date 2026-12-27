@@ -74,7 +74,7 @@ Their characters, and how you set up the client list, are remembered only until 
 | `⌘L`            | `Ctrl+Alt+L`                      | Launch the accounts you've picked          |
 | `⌘,`            |                                   | Settings                                   |
 
-The **All Clients** button also goes back to the wall. It's in the title bar on Linux, and in the status bar on macOS and in fullscreen.
+**All Clients** also goes back to the wall, and **Vitals** and **Chat** beside it open [those](#vitals-coordinates-and-chat). They're in the title bar on Linux, and in the status bar on macOS and in fullscreen.
 
 On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux without `Ctrl+Alt` or `Super`. It does see `Ctrl` and `Alt` themselves being pressed.
 
@@ -84,7 +84,7 @@ On X11, unlike Wayland, mouse look stops at the edge of the screen.
 
 ### Vitals, coordinates and chat
 
-Each tile shows the character's health, stamina and mana, its coordinates while it's outdoors, and its latest line of chat. These come from Alembic's DLL, so only clients started from the launcher have them, and only if `alembic.dll` was built.
+**Vitals** lists every character's health, stamina and mana, and its coordinates while it's outdoors. Click one to play it. **Chat** has what every client's chat window has said since the launcher started, or only one client's. A client's chat is forgotten when it closes. These come from Alembic's DLL, so only clients started from the launcher have them, and only if `alembic.dll` was built.
 
 ## How it works
 

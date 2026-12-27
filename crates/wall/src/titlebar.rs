@@ -2,7 +2,7 @@
 //!
 //! Only drawn when the desktop leaves it to us, as GNOME does for every Wayland window.
 //! macOS and some Linux desktops draw their own, and then the only thing here that shows
-//! is the button back to the wall, in the status bar.
+//! is the tabs, in the status bar.
 
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, CursorStyle, Decorations, Div, MouseButton,
@@ -10,7 +10,8 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba,
 };
 
-use crate::ui::{BORDER, HOVER, MUTED, RAISED, TEXT};
+use crate::pages::Page;
+use crate::ui::{BORDER, CHOSEN, HOVER, RAISED, TEXT};
 use crate::{Rect, Wall};
 
 const HEIGHT: f32 = 38.0;
@@ -239,32 +240,37 @@ fn control(id: &'static str) -> Stateful<Div> {
 }
 
 impl Wall {
-    /// The button that goes from playing one client back to all of them. On the wall
-    /// there's nothing to go back from, so it's dimmed.
-    pub fn expose_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let playing = self.playing.is_some();
-        control("expose")
-            .gap(px(6.0))
-            .px_2()
-            .py(px(3.0))
-            .rounded_md()
-            .text_xs()
-            .text_color(rgb(if playing { TEXT } else { MUTED }))
-            .child(icon(Icon::Expose, if playing { TEXT } else { MUTED }))
-            .child("All Clients")
-            .map(|button| {
-                if !playing {
-                    return button.opacity(0.5);
-                }
-                button
-                    .cursor_pointer()
-                    .bg(rgb(HOVER))
-                    .hover(|button| button.bg(rgb(BORDER)))
-                    .on_click(cx.listener(|wall, _, _, cx| {
-                        wall.play(None);
-                        cx.notify();
-                    }))
-            })
+    /// What to show: all the clients, which is also the way back from playing one, their
+    /// vitals, or their chat.
+    pub fn page_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tab = |id, label, page| {
+            let current = self.playing.is_none() && self.page == page;
+            control(id)
+                .gap(px(6.0))
+                .px_2()
+                .py(px(3.0))
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(TEXT))
+                .when(page == Page::Clients, |tab| tab.child(icon(Icon::Expose, TEXT)))
+                .child(label)
+                .map(|tab| match current {
+                    true => tab.bg(rgb(CHOSEN)),
+                    false => tab.hover(|tab| tab.bg(rgb(BORDER))),
+                })
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    wall.show(page);
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .child(tab("expose", "All Clients", Page::Clients))
+            .child(tab("vitals-tab", "Vitals", Page::Vitals))
+            .child(tab("chat-tab", "Chat", Page::Chat))
     }
 
     /// Put the window's frame around its content, if that's up to us.
@@ -385,7 +391,7 @@ impl Wall {
             .child(
                 side()
                     .children(buttons(layout.left))
-                    .child(self.expose_button(cx)),
+                    .when(self.setup.is_none(), |side| side.child(self.page_tabs(cx))),
             )
             .child(div().flex_none().child("Alembic"))
             .child(side().justify_end().children(buttons(layout.right)))
