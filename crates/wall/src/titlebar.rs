@@ -44,12 +44,14 @@ impl Frame {
         let surface = window.viewport_size();
         let tiling = match window.window_decorations() {
             Decorations::Server => None,
-            Decorations::Client { tiling } => Some(tiling),
+            Decorations::Client { tiling } => {
+                // Leaves the margin out of what the desktop thinks is the window. In
+                // fullscreen, gpui has to be asked again to know that there's none.
+                window.set_client_inset(px(MARGIN));
+                // Leave the screen to the client.
+                (!window.is_fullscreen()).then_some(tiling)
+            }
         };
-        if tiling.is_some() {
-            // Leaves the margin out of what the desktop thinks is the window.
-            window.set_client_inset(px(MARGIN));
-        }
         Self {
             surface: (surface.width.into(), surface.height.into()),
             tiling,

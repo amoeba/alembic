@@ -11,6 +11,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::menu;
 
+/// The shortcuts to show in the status bar.
+pub const PLAYING_HINT: &str = "⌘E wall   ⌘[ ⌘] switch";
+pub const WALL_HINT: &str = "⌘1–9 play";
+
 /// The native window handle the input watcher needs.
 pub type NativeView = Retained<NSView>;
 
