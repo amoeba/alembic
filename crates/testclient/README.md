@@ -1,0 +1,50 @@
+# Test client
+
+A small stand-in for the game: a real 32-bit Direct3D 9 program, like `acclient.exe`, that needs no game files, server, account or injection. Use it to work on finding, capturing and sending input to clients.
+
+It draws a spinning cube, a crosshair where it thinks the mouse is, and a panel with the graphics card, size, frame rate, frame number and the input it has had. A frame number that stops, or a crosshair in the wrong place, shows what's broken.
+
+## Running
+
+From the repository root:
+
+```sh
+cargo build --target i686-pc-windows-gnu -p cork -p testclient
+WINEPREFIX=~/.wine wine target/i686-pc-windows-gnu/debug/testclient.exe
+```
+
+Run it again for more clients. The [gpui launcher](../wall/README.md) shows them all while it's running, if they're in **the same Wine prefix, with the same Wine**, as the game client chosen in its settings, since that's where it runs `cork relay`.
+
+To try input without a launcher, run the relay yourself. It prints each client's PID, and takes lines of `<pid> <message> <wparam> <lparam>`:
+
+```sh
+wine target/i686-pc-windows-gnu/debug/cork.exe relay
+```
+
+| Option         | Meaning                                       | Default   |
+| -------------- | --------------------------------------------- | --------- |
+| `-a NAME`      | A name to show in the panel                   |           |
+| `-size WxH`    | Size of the picture                           | `800x600` |
+| `-fps N`       | Frames a second while active                  | `60`      |
+| `-idle-fps N`  | Frames a second while inactive, like the game | `10`      |
+
+It ignores the game's other arguments.
+
+| Input                    | Action                                    |
+| ------------------------ | ----------------------------------------- |
+| Drag with right button   | Turn the cube                             |
+| Wheel                    | Zoom                                      |
+| F2                       | Switch between 800x600 and 1024x768       |
+
+## What it doesn't do
+
+- Launch from a launcher: `cork launch --multi` and `--background` patch code that's only in `acclient.exe`, so they refuse this. Start it yourself.
+- Have characters, vitals or chat. Those come from the game's memory and Alembic's DLL. For them, use the gpui launcher's `--fake`.
+
+## Tests
+
+The tests are Windows programs too, so they need Wine:
+
+```sh
+CARGO_TARGET_I686_PC_WINDOWS_GNU_RUNNER=wine cargo test --target i686-pc-windows-gnu -p testclient
+```

@@ -57,3 +57,18 @@ args = ["build", "--target", "i686-pc-windows-gnu", "-p", "dll"]
 [tasks.dll.mac]
 command = "cargo"
 args = ["build", "--target", "i686-pc-windows-gnu", "-p", "dll"]
+
+[tasks.testclient]
+description = "Build the test client, a stand-in for the game, for 32-bit Windows"
+
+[tasks.testclient.windows]
+command = "cargo"
+args = ["build", "--target", "i686-pc-windows-msvc", "-p", "testclient"]
+
+[tasks.testclient.linux]
+command = "cargo"
+args = ["build", "--target", "i686-pc-windows-gnu", "-p", "testclient"]
+
+[tasks.testclient.mac]
+command = "cargo"
+args = ["build", "--target", "i686-pc-windows-gnu", "-p", "testclient"]

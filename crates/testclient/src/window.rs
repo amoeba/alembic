@@ -1,0 +1,279 @@
+//! The window: its messages, and when to draw.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, w};
+
+use crate::options::Options;
+use crate::renderer::Renderer;
+
+/// What F2 switches between: the game's login screen, and a size it might play at.
+const SIZES: [(u32, u32); 2] = [(800, 600), (1024, 768)];
+const VK_BACK: u16 = 0x08;
+const VK_F2: u32 = 0x71;
+const MAX_TYPED: usize = 40;
+/// How far a pixel of dragging turns the cube, in radians.
+const TURN: f32 = 0.01;
+
+/// Everything that messages change.
+#[derive(Clone, Default)]
+pub struct Input {
+    pub active: bool,
+    pub mouse: (i32, i32),
+    /// Buttons that are down, as in a mouse message's WPARAM.
+    pub buttons: u32,
+    pub wheel: i32,
+    pub turned: (f32, f32),
+    pub keys: BTreeSet<u32>,
+    pub typed: VecDeque<char>,
+    /// How many input messages there have been.
+    pub messages: u32,
+    /// Set by F2 until the window has changed size.
+    resize: bool,
+}
+
+thread_local! {
+    // Only borrowed briefly, and never while calling into Windows, which can call
+    // `window_proc` again before it returns.
+    static INPUT: RefCell<Input> = RefCell::default();
+}
+
+pub fn run(options: Options) -> Result<()> {
+    let window = open(options.size)?;
+    let mut renderer = Renderer::new(window)?;
+    let title = match &options.account {
+        Some(account) => format!("Test client {}: {account}", std::process::id()),
+        None => format!("Test client {}", std::process::id()),
+    };
+
+    let mut next_frame = Instant::now();
+    loop {
+        let mut message = MSG::default();
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                return Ok(());
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+
+        if INPUT.with_borrow_mut(|input| std::mem::take(&mut input.resize)) {
+            let next = SIZES[usize::from(client_size(window)? == SIZES[0])];
+            resize(window, next)?;
+        }
+
+        let now = Instant::now();
+        if now < next_frame {
+            // Rounded up, so as not to spin for the last millisecond.
+            let wait = (next_frame - now).as_millis() as u32 + 1;
+            unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
+            continue;
+        }
+        let input = INPUT.with_borrow(Input::clone);
+        let fps = if input.active {
+            options.fps
+        } else {
+            options.idle_fps
+        };
+        let interval = Duration::from_secs(1) / fps;
+        // Keep to the beat, but don't rush to make up for lost time.
+        next_frame = (next_frame + interval).max(now);
+        renderer.draw(&title, client_size(window)?, &input)?;
+    }
+}
+
+const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
+
+fn open(size: (u32, u32)) -> Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("AlembicTestClient"),
+            ..Default::default()
+        };
+        anyhow::ensure!(RegisterClassW(&class) != 0, "RegisterClassW failed");
+        let (width, height) = outer_size(size)?;
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class.lpszClassName,
+            // What cork's relay looks for. It adds our PID.
+            &HSTRING::from("Asheron's Call"),
+            STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .context("Failed to open the window")?;
+        let _ = ShowWindow(window, SW_SHOWNORMAL);
+        Ok(window)
+    }
+}
+
+/// The window size that gives this client area.
+fn outer_size((width, height): (u32, u32)) -> Result<(i32, i32)> {
+    let mut rect = RECT {
+        right: width as i32,
+        bottom: height as i32,
+        ..Default::default()
+    };
+    unsafe { AdjustWindowRect(&mut rect, STYLE, false) }?;
+    Ok((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+fn resize(window: HWND, size: (u32, u32)) -> Result<()> {
+    let (width, height) = outer_size(size)?;
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(window, None, 0, 0, width, height, flags) }?;
+    Ok(())
+}
+
+/// Zero while minimized.
+fn client_size(window: HWND) -> Result<(u32, u32)> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(window, &mut rect) }?;
+    Ok((rect.right as u32, rect.bottom as u32))
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    INPUT.with_borrow_mut(|input| input.handle(message, wparam.0 as u32, lparam.0 as u32));
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+impl Input {
+    fn handle(&mut self, message: u32, wparam: u32, lparam: u32) {
+        let low = |value: u32| i32::from(value as u16 as i16);
+        let high = |value: u32| low(value >> 16);
+        match message {
+            WM_ACTIVATE => self.active = wparam & 0xffff != 0,
+            WM_KILLFOCUS => self.keys.clear(),
+            WM_KEYDOWN => {
+                // The high bit of a repeat's previous state is set.
+                if wparam == VK_F2 && lparam & (1 << 30) == 0 {
+                    self.resize = true;
+                }
+                self.keys.insert(wparam);
+            }
+            WM_KEYUP => {
+                self.keys.remove(&wparam);
+            }
+            WM_CHAR if wparam as u16 == VK_BACK => {
+                self.typed.pop_back();
+            }
+            WM_CHAR => {
+                let typed = char::from_u32(wparam).filter(|c| !c.is_control());
+                self.typed.extend(typed);
+                if self.typed.len() > MAX_TYPED {
+                    self.typed.pop_front();
+                }
+            }
+            WM_MOUSEWHEEL => {
+                self.wheel += high(wparam) / WHEEL_DELTA as i32;
+                self.buttons = wparam & 0xffff;
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let mouse = (low(lparam), high(lparam));
+                self.buttons = wparam & 0xffff;
+                if self.right_button() {
+                    self.turned.0 += (mouse.0 - self.mouse.0) as f32 * TURN;
+                    self.turned.1 += (mouse.1 - self.mouse.1) as f32 * TURN;
+                }
+                self.mouse = mouse;
+            }
+            _ => return,
+        }
+        self.messages += 1;
+    }
+
+    fn right_button(&self) -> bool {
+        self.buttons & 0x2 != 0
+    }
+
+    /// The buttons and modifiers that are down, by name.
+    pub fn button_names(&self) -> String {
+        let names = [
+            (0x01, "left"),
+            (0x02, "right"),
+            (0x10, "middle"),
+            (0x20, "back"),
+            (0x40, "forward"),
+            (0x04, "shift"),
+            (0x08, "ctrl"),
+        ];
+        let down = names.iter().filter(|(bit, _)| self.buttons & bit != 0);
+        down.map(|(_, name)| *name).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The keys that are down: letters and digits as themselves, others by code.
+    pub fn key_names(&self) -> String {
+        let name = |key: &u32| match char::from_u32(*key) {
+            Some(c) if c.is_ascii_uppercase() || c.is_ascii_digit() => c.to_string(),
+            _ => format!("0x{key:02x}"),
+        };
+        self.keys.iter().map(name).collect::<Vec<_>>().join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_input() {
+        let mut input = Input::default();
+        input.handle(WM_MOUSEMOVE, 0, 0x0014_000a);
+        assert_eq!((input.mouse, input.turned), ((10, 20), (0.0, 0.0)));
+        input.handle(WM_MOUSEMOVE, 0x2, 0x0014_fffe);
+        assert_eq!(input.mouse, (-2, 20));
+        assert!(input.turned.0 < 0.0);
+        assert_eq!(input.button_names(), "right");
+
+        input.handle(WM_MOUSEWHEEL, (-120i32 as u32) << 16, 0);
+        assert_eq!(input.wheel, -1);
+
+        input.handle(WM_KEYDOWN, 'W'.into(), 1);
+        input.handle(WM_KEYDOWN, 0x10, 1);
+        assert_eq!(input.key_names(), "0x10 W");
+        input.handle(WM_KILLFOCUS, 0, 0);
+        assert_eq!(input.key_names(), "");
+
+        for c in "hi!\u{8}".chars() {
+            input.handle(WM_CHAR, c.into(), 1);
+        }
+        assert_eq!(input.typed.iter().collect::<String>(), "hi");
+    }
+
+    #[test]
+    fn resizes_once_per_press() {
+        let mut input = Input::default();
+        input.handle(WM_KEYDOWN, VK_F2, 1);
+        assert!(std::mem::take(&mut input.resize));
+        input.handle(WM_KEYDOWN, VK_F2, 1 << 30 | 1);
+        assert!(!input.resize);
+    }
+}

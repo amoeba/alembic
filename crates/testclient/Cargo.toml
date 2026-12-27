@@ -1,0 +1,15 @@
+[package]
+name = "testclient"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Tiny Direct3D 9 stand-in for the game client, for development"
+readme = "README.md"
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+anyhow = { workspace = true }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D9"] }
+windows-numerics = "0.101.0"
