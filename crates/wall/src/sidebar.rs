@@ -614,6 +614,7 @@ mod tests {
             configure: Box::new(|_| {}),
             reconnect: Box::new(|| {}),
             inject: Box::new(|_, _| {}),
+            type_line: Box::new(|_, _| Ok(())),
             launch: Box::new({
                 let launched = launched.clone();
                 move |accounts| {

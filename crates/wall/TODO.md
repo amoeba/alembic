@@ -72,6 +72,7 @@ Found by review, and not reproduced. None of these affect Wayland.
       `alembic client start` launches them, but the launcher itself hasn't been tried.
 - [ ] Mouse look in the launcher. The fix works on a real client without the launcher.
 - [ ] Side mouse buttons in the game.
+- [ ] Replying to a tell from another player. Commands, recalls and tells to oneself work.
 - [ ] Switching clients with ⌘[ and ⌘].
 - [ ] The zoom animation.
 - [ ] The **All Clients** button in the status bar on macOS.
@@ -84,5 +85,6 @@ Found by review, and not reproduced. None of these affect Wayland.
 
 - [ ] Move gromnie's `cargo xtask client` over to `alembic client start` and `stop`.
 - [ ] Show the launcher's own clients in `alembic client list` by name.
-- [ ] Do things in the game through the DLL, not just read from it.
+- [ ] Do more in the game through the DLL than type commands, and recall every client at
+      once.
 - [ ] Try it with other Wine apps, and with Decal.

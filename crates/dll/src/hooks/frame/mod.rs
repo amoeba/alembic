@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use libalembic::link::{Report, Status};
+use libalembic::link::{Command, Report, Status};
 use once_cell::sync::Lazy;
 use retour::GenericDetour;
 
@@ -44,6 +44,11 @@ extern "thiscall" fn Hook_UseTime_Impl(This: *mut c_void) -> bool {
     // The game can run its loop from within itself, such as while showing a dialog.
     if let Ok(mut last) = LAST.try_lock() {
         report_status(&mut last);
+    }
+    // One a frame. It's off the queue by now, in case the game runs its loop within this.
+    match link::next_command() {
+        Some(Command::Type(line)) => unsafe { game::type_line(&line) },
+        None => {}
     }
     result
 }

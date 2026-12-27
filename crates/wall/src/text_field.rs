@@ -62,6 +62,10 @@ impl TextField {
         self.focus.focus(window, cx);
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     fn insert(&mut self, text: &str) {
         self.clear_selection();
         // Pasted text can have line breaks.

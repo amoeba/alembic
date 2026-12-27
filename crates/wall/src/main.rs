@@ -16,6 +16,7 @@ mod platform;
 mod settings;
 mod setup;
 mod sidebar;
+mod tell;
 mod text_field;
 mod titlebar;
 mod ui;
@@ -37,12 +38,13 @@ use libalembic::link::{Report, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
-use backend::{Backend, Configure, Inject, Launch, Reconnect, Watch};
+use backend::{Backend, Configure, Inject, Launch, Reconnect, TypeLine, Watch};
 use capture::Frames;
 use config::{Config, Sources};
 use input::{Input, Viewport};
 use pages::{ChatLog, Page};
 use sidebar::View;
+use text_field::{Submitted, TextField};
 use titlebar::Frame;
 use wine::RelayStatus;
 use wizard::Wizard;
@@ -259,6 +261,7 @@ struct Wall {
     configure: Configure,
     reconnect: Reconnect,
     inject: Inject,
+    type_line: TypeLine,
     /// Keeps held keys from repeating shortcuts while the window is open.
     #[cfg(target_os = "linux")]
     _shortcuts: Option<gpui::Subscription>,
@@ -269,6 +272,10 @@ struct Wall {
     /// By PID. The wall shows the ones that are open, in this order.
     clients: BTreeMap<u32, Client>,
     chat: ChatLog,
+    /// Where to type commands for the client picked on the chat page.
+    line: Entity<TextField>,
+    /// Whether what's typed there was for a character who has left.
+    drop_draft: bool,
     /// What's shown while no client is being played.
     page: Page,
     /// Whether our window is the one in use.
@@ -385,6 +392,9 @@ impl Wall {
         focus.focus(window, cx);
         let config = Config::shared(cx);
         cx.observe(&config, |wall, _, cx| wall.refresh(cx)).detach();
+        let line = cx.new(|cx| TextField::new("A command, like @tell Bob, hello", cx));
+        cx.subscribe(&line, |wall, _, _: &Submitted, cx| wall.submit(cx))
+            .detach();
         let mut wall = Self {
             config,
             setup: None,
@@ -404,8 +414,11 @@ impl Wall {
             configure: backend.configure,
             reconnect: backend.reconnect,
             inject: backend.inject,
+            type_line: backend.type_line,
             clients: BTreeMap::new(),
             chat: ChatLog::default(),
+            line,
+            drop_draft: false,
             page: Page::default(),
             active: window.is_window_active(),
             grabbed: false,
@@ -538,10 +551,19 @@ impl Wall {
                 self.client(pid).state = Some(state);
             }
             Event::Report(pid, Report::Status(status)) => {
+                if status.is_none() {
+                    self.forget_teller(pid);
+                }
                 self.client(pid).status = status;
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
                 self.chat.add(pid, &text);
+            }
+            Event::Report(pid, Report::Message(message)) => {
+                // What it says is in chat too.
+                if let Some(name) = tell::sender(&message) {
+                    self.chat.told(pid, name);
+                }
             }
             Event::Report(pid, Report::MouseLook(on)) => {
                 self.client(pid).looking = on;
@@ -569,6 +591,7 @@ impl Wall {
                         self.clients.remove(&pid);
                     }
                 }
+                self.forget_teller(pid);
                 self.look();
             }
             Event::InjectDone(pid) => {
@@ -916,6 +939,13 @@ impl Render for Wall {
                 .child(wizard.clone())
                 .into_any_element();
             return self.framed(frame, content, window, cx);
+        }
+        if std::mem::take(&mut self.drop_draft) {
+            self.line.update(cx, |line, cx| line.set_text("", cx));
+        }
+        // Once it's out of sight, the client played or our shortcuts need the keys.
+        if !self.can_type() && self.line.read(cx).is_focused(window) {
+            self.focus.focus(window, cx);
         }
         // Everything is laid out from the top left of this.
         let content = frame.content();
@@ -1299,6 +1329,7 @@ mod tests {
             }),
             reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
             inject: Box::new(|_, _| {}),
+            type_line: Box::new(|_, _| Ok(())),
         };
         let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {
@@ -1704,6 +1735,103 @@ mod tests {
         wall.read_with(cx, |wall, _| {
             assert_eq!((wall.playing, wall.page), (None, Page::Clients))
         });
+    }
+
+    #[gpui::test]
+    fn commands_are_typed_into_the_client_picked(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let lines = typed.clone();
+        wall.update(cx, |wall, _| {
+            wall.type_line = Box::new(move |pid, line| {
+                anyhow::ensure!(!line.contains("lost"), "can't be reached");
+                lines.borrow_mut().push((pid, line));
+                Ok(())
+            });
+            wall.handle(Event::Appeared(2));
+            wall.handle(Event::ReportsStarted(1, 0));
+            wall.handle(Event::ReportsStarted(2, 1));
+        });
+        let enter_world = |cx: &mut VisualTestContext, pid| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(Event::Report(pid, Report::Status(Some(Status::default()))));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        click(cx, "chat-tab");
+        // There has to be a client to type into.
+        assert!(cx.debug_bounds("recall-0").is_none());
+        click(cx, "chat-of-2");
+        click(cx, "recall-0");
+        wall.read_with(cx, |wall, _| {
+            let error = wall.error.as_deref().unwrap();
+            assert!(error.contains("isn't in the world"), "{error}");
+        });
+        enter_world(cx, 2);
+        click(cx, "recall-0");
+        assert_eq!(*typed.borrow(), [(2, "@lifestone".to_string())]);
+        wall.read_with(cx, |wall, _| assert!(wall.error.is_none()));
+        typed.borrow_mut().clear();
+
+        // Answering a tell picks who got it, from anywhere on the page.
+        enter_world(cx, 1);
+        click(cx, "chat-of-0");
+        wall.update(cx, |wall, cx| {
+            let creature = tell::tests::tell("Crier", 0x7000_0001, "Hi");
+            for message in [tell::tests::tell("Bob", 0x5000_0001, "Hi"), creature] {
+                wall.handle(Event::Report(1, Report::Message(message)));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "reply-1");
+        cx.simulate_input("hey");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*typed.borrow(), [(1, "@tell Bob, hey".to_string())]);
+        // The game would say this out loud. It stays, to be corrected.
+        cx.simulate_input("lifestone");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(typed.borrow().len(), 1);
+        wall.read_with(cx, |wall, cx| {
+            assert!(wall.error.is_some());
+            assert_eq!(wall.line.read(cx).text(), "lifestone");
+        });
+        // So does what couldn't be sent.
+        wall.update(cx, |wall, cx| wall.line.update(cx, |line, cx| line.set_text("", cx)));
+        cx.simulate_input("@lost");
+        cx.simulate_keystrokes("enter");
+        wall.read_with(cx, |wall, cx| {
+            assert_eq!(wall.error.as_deref(), Some("Client 1: can't be reached"));
+            assert_eq!(wall.line.read(cx).text(), "@lost");
+        });
+        // It isn't for another client.
+        click(cx, "chat-of-2");
+        wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
+
+        // Leaving gives the keys back.
+        let typing = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| wall.read(cx).line.read(cx).is_focused(window))
+        };
+        click(cx, "chat-of-1");
+        click(cx, "reply-1");
+        assert!(typing(cx));
+        click(cx, "vitals-tab");
+        assert!(!typing(cx));
+        cx.dispatch_action(ShowWall);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Clients));
+
+        // The next character doesn't answer for this one.
+        click(cx, "chat-tab");
+        click(cx, "reply-1");
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(1, Report::Status(None)));
+            cx.notify();
+        });
+        enter_world(cx, 1);
+        assert!(cx.debug_bounds("reply-1").is_none());
+        wall.read_with(cx, |wall, cx| assert_eq!(wall.line.read(cx).text(), ""));
     }
 
     #[gpui::test]

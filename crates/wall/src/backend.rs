@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::client_config::WineClientConfig;
+use libalembic::link::Command;
 use libalembic::settings::{Account, ClientConfigType, ServerInfo};
 
 use crate::Event;
@@ -19,6 +20,7 @@ pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>)>;
 pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
 pub type Reconnect = Box<dyn Fn()>;
 pub type Inject = Box<dyn Fn(u32, bool)>;
+pub type TypeLine = Box<dyn Fn(u32, String) -> anyhow::Result<()>>;
 
 /// Besides these, a backend fills in `Frames` and reports `Event`s.
 pub struct Backend {
@@ -35,6 +37,8 @@ pub struct Backend {
     /// Put Alembic's DLL into a running client, or take it out if false. It reports once
     /// it's in, and stops before it's out.
     pub inject: Inject,
+    /// Do what typing this command into a client's chat window does. Needs Alembic's DLL.
+    pub type_line: TypeLine,
 }
 
 /// The game client in use, and what connects us to the ones in its Wine prefix.
@@ -120,6 +124,10 @@ impl Backend {
                         relay.inject(pid, inject);
                     }
                 }
+            }),
+            type_line: Box::new({
+                let current = current.clone();
+                move |pid, line| current.borrow().links.send(pid, &Command::Type(line))
             }),
             reconnect: Box::new({
                 let (current, events) = (current.clone(), events.clone());
