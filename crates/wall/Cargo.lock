@@ -5904,6 +5904,8 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+ "wayland-client",
+ "wayland-protocols",
  "x11rb",
  "xgpui",
  "xgpui-gpu-interop",

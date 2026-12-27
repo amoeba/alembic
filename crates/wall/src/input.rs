@@ -1,8 +1,8 @@
 //! Turns this app's mouse and keyboard events into window messages for the client
 //! being played.
 //!
-//! This watches AppKit's events rather than gpui's, to get raw key codes and to
-//! handle input before gpui does any work.
+//! On macOS, this watches AppKit's events rather than gpui's, to get raw key codes and to
+//! handle input before gpui does any work. Linux has its own way, in `input/linux.rs`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,7 +21,6 @@ use objc2::runtime::AnyObject;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
 
-#[cfg(target_os = "macos")]
 use libalembic::link::MOUSE_MOVED;
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{
@@ -30,6 +29,9 @@ use objc2_core_graphics::{
 
 use crate::backend::Send;
 use crate::message::*;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 const KEYPAD_ENTER: u16 = 76;
 
@@ -105,10 +107,6 @@ fn hold_pointer(hold: bool) {
     }
 }
 
-/// No pointer capture on Linux yet; mouse look lands with the real capture path.
-#[cfg(not(target_os = "macos"))]
-fn hold_pointer(_hold: bool) {}
-
 impl State {
     /// Add to how far the mouse has moved, in points. Returns the LPARAM for the whole
     /// pixels of it.
@@ -130,6 +128,8 @@ impl State {
 pub struct Input {
     send: Rc<Send>,
     state: Rc<RefCell<State>>,
+    #[cfg(target_os = "linux")]
+    native: Rc<RefCell<linux::Native>>,
 }
 
 impl Input {
@@ -137,6 +137,8 @@ impl Input {
         Self {
             send: Rc::new(send),
             state: Default::default(),
+            #[cfg(target_os = "linux")]
+            native: Default::default(),
         }
     }
 
@@ -174,6 +176,8 @@ impl Input {
 
     /// Start or stop turning the camera with the mouse, once the client played does.
     pub fn look(&self, on: bool) {
+        #[cfg(target_os = "linux")]
+        self.catch_up();
         let mut state = self.state.borrow_mut();
         if state.look.is_some() == on {
             return;
@@ -181,12 +185,17 @@ impl Input {
         state.look = on.then(Look::default);
         // The client leaves its pointer in the middle.
         state.position = None;
+        #[cfg(target_os = "macos")]
         hold_pointer(on);
+        #[cfg(target_os = "linux")]
+        self.hold_pointer(on);
     }
 
     /// Let go of everything held down in the client. We aren't told when it's really let
     /// go of once another window or app is in front.
     pub fn release(&self) {
+        #[cfg(target_os = "linux")]
+        self.catch_up();
         let mut state = self.state.borrow_mut();
         let Some(pid) = state.playing else {
             return;

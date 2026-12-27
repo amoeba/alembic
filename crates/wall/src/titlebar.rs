@@ -44,6 +44,8 @@ impl Frame {
         let surface = window.viewport_size();
         let tiling = match window.window_decorations() {
             Decorations::Server => None,
+            // Leave the screen to the client.
+            Decorations::Client { .. } if window.is_fullscreen() => None,
             Decorations::Client { tiling } => Some(tiling),
         };
         if tiling.is_some() {

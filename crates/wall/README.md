@@ -59,22 +59,26 @@ cargo run -- --fake setup # as if for the first time
 
 Each one draws the input it gets: a crosshair where it thinks the mouse is, the keys being held, recent messages, and a chat box (press Return). Walk with WASD or the arrow keys, turn by dragging with the right button, and zoom with the wheel. As with the game, they slow down when idle, change size after you click Enter, and take a moment to launch from the sidebar. "Broken account" always fails to launch.
 
+On Linux they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see the messages they get instead. Holding the right button does start mouse look.
+
 Their characters, and how you set up the client list, are remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
 
 ### Keys
 
-| Keys            | Action                                      |
-| --------------- | ------------------------------------------- |
-| `⌘1`–`⌘9`       | Play a client                               |
-| `⌘E`            | Back to the wall, or play the first client  |
-| `⌘[` and `⌘]`   | Previous and next client                    |
-| `⌘W`            | Close the client being played               |
-| `⌘L`            | Launch the accounts you've picked           |
-| `⌘,`            | Settings                                    |
+| macOS           | Linux                             | Action                                     |
+| --------------- | --------------------------------- | ------------------------------------------ |
+| `⌘1`–`⌘9`       | `Ctrl+Alt+1`–`Ctrl+Alt+9`         | Play a client                              |
+| `⌘E`            | `Ctrl+Alt+E`                      | Back to the wall, or play the first client |
+| `⌘[` and `⌘]`   | `Ctrl+Alt+[` and `Ctrl+Alt+]`     | Previous and next client                   |
+| `⌘W`            | `Ctrl+Alt+W`                      | Close the client being played              |
+| `⌘L`            | `Ctrl+Alt+L`                      | Launch the accounts you've picked          |
+| `⌘,`            |                                   | Settings                                   |
 
-The **All Clients** button also goes back to the wall. It's in the title bar on Linux, and in the status bar on macOS.
+The **All Clients** button also goes back to the wall. It's in the title bar on Linux, and in the status bar on macOS and in fullscreen.
 
-These and the usual macOS shortcuts are in the menu bar. The game gets every key without `⌘` while you play.
+On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux without `Ctrl+Alt` or `Super`. It does see `Ctrl` and `Alt` themselves being pressed.
+
+On X11, unlike Wayland, the game can't tell the keypad's numbers from the others, and mouse look stops at the edge of the screen.
 
 **Alembic → Check for Updates…** compares this version with the releases on GitHub, betas included. It only checks when you ask.
 

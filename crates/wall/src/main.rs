@@ -262,7 +262,7 @@ impl Wall {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = Input::new(backend.send);
-        // On Linux there's no native view to watch for raw input yet.
+        // Linux watches the window itself, below.
         #[cfg(not(target_os = "macos"))]
         let _ = view;
 
@@ -371,6 +371,8 @@ impl Wall {
             focus,
             log: std::env::var_os("WALL_LOG").is_some(),
         };
+        #[cfg(target_os = "linux")]
+        wall.input.watch(window, cx);
         wall.refresh(cx);
         if !wall.config.read(cx).settings.is_configured {
             wall.open_setup(window, cx);
@@ -577,6 +579,8 @@ impl Wall {
     /// Leave the clients as if nobody is playing them, and stop the relay.
     fn stop(&mut self) {
         self.play(None);
+        #[cfg(target_os = "linux")]
+        self.input.unwatch();
         (self.configure)(None);
     }
 
@@ -718,6 +722,35 @@ impl Wall {
         frames.get(&pid).map_or((800.0, 600.0), |c| c.size)
     }
 
+    /// Pass on input to the client played. macOS does that before gpui hears of any.
+    #[cfg(not(target_os = "linux"))]
+    fn with_input(&self, root: gpui::Div, _: &mut Context<Self>) -> gpui::Div {
+        root
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_input(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        use gpui::{KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, canvas};
+
+        let input = self.input.clone();
+        root.on_key_down(cx.listener(|wall, event: &KeyDownEvent, _, cx| {
+            if wall.input.key_down(event) {
+                cx.stop_propagation();
+            }
+        }))
+        .on_key_up(cx.listener(|wall, event: &KeyUpEvent, _, _| wall.input.key_up(event)))
+        .on_modifiers_changed(cx.listener(|wall, event: &ModifiersChangedEvent, _, _| {
+            wall.input.modifiers_changed(event.modifiers)
+        }))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| input.watch_mouse(window),
+            )
+            .absolute(),
+        )
+    }
+
     fn status_bar(&self, frame: Frame, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let status = match (self.playing, self.stats.describe()) {
             (Some(pid), Some(stats)) => format!("{}  ·  {stats}", self.name(pid)),
@@ -735,9 +768,9 @@ impl Wall {
             }
         };
         let hint = if self.playing.is_some() {
-            "⌘E wall   ⌘[ ⌘] switch"
+            platform::PLAYING_HINT
         } else {
-            "⌘1–9 play"
+            platform::WALL_HINT
         };
         div()
             .absolute()
@@ -963,6 +996,7 @@ impl Render for Wall {
                 )
             })
             .children(front)
+            .map(|root| self.with_input(root, cx))
             .child(self.status_bar(frame, cx))
             .into_any_element();
         self.framed(frame, content, window, cx)
@@ -1013,6 +1047,48 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Fake>> {
     Ok(Some(fake))
 }
 
+/// A key with the modifiers that make it the launcher's, rather than the game's.
+#[cfg(target_os = "macos")]
+macro_rules! shortcut {
+    ($key:literal) => {
+        concat!("cmd-", $key)
+    };
+}
+
+/// Desktops keep most of Super's shortcuts to themselves.
+#[cfg(target_os = "linux")]
+macro_rules! shortcut {
+    ($key:literal) => {
+        concat!("ctrl-alt-", $key)
+    };
+}
+
+fn bind_shortcuts(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(shortcut!("e"), ShowWall, None),
+        KeyBinding::new(shortcut!("]"), NextClient, None),
+        KeyBinding::new(shortcut!("["), PreviousClient, None),
+        KeyBinding::new(shortcut!("w"), CloseClient, None),
+        KeyBinding::new(shortcut!("l"), LaunchPicked, None),
+    ]);
+    cx.bind_keys(
+        [
+            shortcut!("1"),
+            shortcut!("2"),
+            shortcut!("3"),
+            shortcut!("4"),
+            shortcut!("5"),
+            shortcut!("6"),
+            shortcut!("7"),
+            shortcut!("8"),
+            shortcut!("9"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| KeyBinding::new(key, PlayClient(i), None)),
+    );
+}
+
 fn main() -> Result<()> {
     let (sender, events) = unbounded();
     let frames = Frames::default();
@@ -1040,21 +1116,7 @@ fn main() -> Result<()> {
     gpui_platform::application().run(move |cx: &mut App| {
         config.share(cx);
         platform::init_menu(cx);
-        cx.bind_keys([
-            KeyBinding::new("cmd-e", ShowWall, None),
-            KeyBinding::new("cmd-]", NextClient, None),
-            KeyBinding::new("cmd-[", PreviousClient, None),
-            KeyBinding::new("cmd-w", CloseClient, None),
-            KeyBinding::new("cmd-l", LaunchPicked, None),
-        ]);
-        cx.bind_keys(
-            [
-                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, key)| KeyBinding::new(key, PlayClient(i), None)),
-        );
+        bind_shortcuts(cx);
         platform::show_menu(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(860.0)), cx);
@@ -1264,6 +1326,38 @@ mod tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(cx.debug_bounds("expose").is_none());
+    }
+
+    #[gpui::test]
+    fn fullscreen_has_no_title_bar(cx: &mut TestAppContext) {
+        let (_wall, _, cx) = walking(cx);
+        decorate(cx);
+        cx.update(|window, _| {
+            window.toggle_fullscreen();
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("title-bar").is_none());
+        // It moves to the status bar.
+        assert!(cx.debug_bounds("expose").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn keys_go_to_the_client_and_shortcuts_do_not(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        cx.simulate_keystrokes("a");
+        let sent = std::mem::take(&mut *log.borrow_mut());
+        assert_eq!(
+            sent[..2],
+            [WM_KEYDOWN, WM_CHAR].map(|id| format!("{id:#x}"))
+        );
+        cx.simulate_keystrokes("ctrl-alt-e");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        assert!(!log.borrow().contains(&format!("{WM_CHAR:#x}")));
+        cx.simulate_keystrokes("ctrl-alt-1");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
     }
 
     #[gpui::test]

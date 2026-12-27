@@ -50,6 +50,10 @@ x11rb = { version = "0.13", features = ["composite", "damage", "dri3", "xfixes"]
 # re-exported wgpu-hal uses so vk:: types line up across the FFI boundary.
 ash = { version = "0.38", default-features = false }
 libc = "0.2"
+# Raw keys and mouse look, which gpui leaves out. The same versions as gpui's, whose
+# connection this shares.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 [dev-dependencies]
 gpui = { package = "xgpui", version = "9.0.1", features = ["test-support"] }
