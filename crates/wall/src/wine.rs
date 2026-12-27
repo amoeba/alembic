@@ -258,9 +258,8 @@ fn find_error(
         // Not `lines`, which gives up at anything that isn't UTF-8.
         for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
             log.output(&line);
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim();
-            if let Some(error) = line.strip_prefix("Error: ") {
+            let line = line.trim_ascii();
+            if let Some(error) = line.strip_prefix(b"Error: ") {
                 let _ = sender.send(log.redact(error));
             } else if first.is_none() && !line.is_empty() {
                 first = Some(log.redact(line));
@@ -294,7 +293,9 @@ mod tests {
         loop {
             let text = std::fs::read(&logs[0]).unwrap();
             let text = String::from_utf8_lossy(&text).into_owned();
-            if text.contains("cork's own status: ") && text.ends_with("--\n") {
+            // What was printed to stderr can still come after it.
+            let status = text.split_once("cork's own status: ");
+            if status.is_some_and(|(_, rest)| rest.contains("--\n")) {
                 return text;
             }
             assert!(start.elapsed() < Duration::from_secs(20), "never exited");
@@ -356,6 +357,23 @@ mod tests {
         let text = read_log(&test);
         assert!(text.contains("cork didn't launch a client"), "{text}");
         assert!(text.contains("cork's own status: exit status: 1"), "{text}");
+    }
+
+    #[test]
+    fn shows_errors_without_a_password_that_is_not_utf8() {
+        // "pâté-made-up" in Windows-1252.
+        let printed = "p\\342t\\351-made-up";
+        for prefix in ["Error: ", ""] {
+            let test = TestFolder::new("windows-1252");
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                &format!("printf '{prefix}bad {printed}\\n' >&2; exit 1"),
+            ]);
+            let log = LaunchLog::create(&test.folder(), "pâté-made-up");
+            let error = run_launch(command, log).unwrap_err();
+            assert_eq!(error.to_string(), "bad <hidden>");
+        }
     }
 
     #[test]

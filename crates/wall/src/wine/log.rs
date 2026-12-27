@@ -94,8 +94,9 @@ impl LaunchLog {
     }
 
     /// Take the password out of text that will be shown elsewhere.
-    pub fn redact(&self, text: &str) -> String {
-        String::from_utf8_lossy(&self.secret.redact(text.as_bytes())).into_owned()
+    /// It has to be as it was printed, since the password may not be UTF-8.
+    pub fn redact(&self, text: &[u8]) -> String {
+        String::from_utf8_lossy(&self.secret.redact(text)).into_owned()
     }
 }
 
@@ -120,12 +121,14 @@ fn create_file(folder: &Path) -> io::Result<(File, PathBuf)> {
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
-    // Only tells `delete_old` that it's in use, so it's fine without.
-    let _ = file.try_lock();
+    // Only tells `delete_old` that it's in use, so it's fine without. Waits, since
+    // another launcher's `delete_old` can have it locked for a moment.
+    let _ = file.lock();
     Ok((file, path))
 }
 
-/// Delete all but the newest logs, and those still being written.
+/// Delete all but the newest `keep` logs, not counting or deleting those that are still
+/// being written.
 fn delete_old(folder: &Path, keep: usize) -> io::Result<()> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(folder)? {
@@ -136,13 +139,15 @@ fn delete_old(folder: &Path, keep: usize) -> io::Result<()> {
             logs.push(entry.path());
         }
     }
+    // Closing isn't enough to unlock one while a process that we're just starting has a
+    // copy of it.
+    let is_unused = |log: File| log.try_lock().is_ok() && log.unlock().is_ok();
+    logs.retain(|path| File::open(path).is_ok_and(is_unused));
     logs.sort();
     logs.truncate(logs.len().saturating_sub(keep));
     for path in logs {
         // Another launcher could have just deleted it.
-        if File::open(&path).is_ok_and(|log| log.try_lock().is_ok()) {
-            let _ = fs::remove_file(path);
-        }
+        let _ = fs::remove_file(path);
     }
     Ok(())
 }
@@ -371,6 +376,23 @@ pub mod tests {
     }
 
     #[test]
+    fn running_clients_do_not_use_up_the_logs_kept() {
+        let test = TestFolder::new("running");
+        fs::create_dir(test.folder()).unwrap();
+        let path = |i: u32| test.folder().join(format!("client-{i}.log"));
+        for i in 1..=6 {
+            fs::write(path(i), "").unwrap();
+        }
+        // The newest are all running. 3 has just crashed.
+        let running = [4, 5, 6].map(|i| File::open(path(i)).unwrap());
+        for log in &running {
+            log.try_lock().unwrap();
+        }
+        delete_old(&test.folder(), 2).unwrap();
+        assert_eq!(test.logs(), [2, 3, 4, 5, 6].map(path));
+    }
+
+    #[test]
     fn deletes_old_logs_unless_in_use() {
         let test = TestFolder::new("old");
         fs::create_dir(test.folder()).unwrap();
@@ -389,7 +411,7 @@ pub mod tests {
             "client-5.log",
         ];
         assert_eq!(test.logs(), left.map(path));
-        drop(running);
+        running.unlock().unwrap();
         delete_old(&test.folder(), 2).unwrap();
         assert!(!path("client-1.log").exists());
     }
