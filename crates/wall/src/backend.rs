@@ -11,7 +11,7 @@ use crate::Event;
 use crate::capture::{self, Frames};
 use crate::link;
 use crate::message::Message;
-use crate::wine::{self, Relay};
+use crate::wine::{self, Relay, RelayStatus};
 
 pub type Send = Box<dyn Fn(Message)>;
 pub type Watch = Box<dyn Fn(Option<u32>)>;
@@ -29,7 +29,7 @@ pub struct Backend {
     pub launch: Launch,
     /// Use this game client from now on. Called again whenever the config changes.
     pub configure: Configure,
-    /// Get back in touch with the clients after `Event::Disconnected`.
+    /// Get back in touch with the clients after `Event::Disconnected`, with a new relay.
     pub reconnect: Reconnect,
 }
 
@@ -44,12 +44,18 @@ impl Current {
     /// Replace the relay, if there is one.
     fn connect(&mut self, events: &UnboundedSender<Event>) {
         self.relay = None;
-        let Some(client) = &self.client else {
-            return;
+        let tell = |status| {
+            let _ = events.unbounded_send(Event::Relay(status));
         };
+        let Some(client) = &self.client else {
+            return tell(RelayStatus::Unused);
+        };
+        // Before it starts, since it reports the rest itself.
+        tell(RelayStatus::Starting);
         match Relay::start(client, events.clone()) {
             Ok(relay) => self.relay = Some(relay),
             Err(error) => {
+                tell(RelayStatus::Stopped);
                 let _ = events.unbounded_send(Event::Failed(format!("{error:#}")));
             }
         }
@@ -101,7 +107,13 @@ impl Backend {
             }),
             reconnect: Box::new({
                 let (current, events) = (current.clone(), events.clone());
-                move || current.borrow_mut().connect(&events)
+                move || {
+                    let mut current = current.borrow_mut();
+                    if let Some(relay) = &current.relay {
+                        relay.end_if_stuck();
+                    }
+                    current.connect(&events);
+                }
             }),
             configure: Box::new(move |client| {
                 let client = match client {

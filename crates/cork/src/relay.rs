@@ -8,9 +8,10 @@
 //!
 //!     <pid> <message> <wparam> <lparam>
 //!
-//! and writes to stdout as client windows come and go, and as what they're doing
-//! changes, with a `ClientState` as JSON:
+//! and writes to stdout once it's running, as client windows come and go, and as what
+//! they're doing changes, with a `ClientState` as JSON:
 //!
+//!     ready
 //!     client <pid>
 //!     gone <pid>
 //!     state <pid> <json>
@@ -37,6 +38,10 @@ const TITLE: &str = "Asheron's Call";
 static CLIENTS: LazyLock<Mutex<HashMap<u32, isize>>> = LazyLock::new(Default::default);
 
 pub fn run() -> Result<()> {
+    let mut out = std::io::stdout();
+    writeln!(out, "ready")?;
+    out.flush()?;
+
     std::thread::spawn(|| {
         let mut states = HashMap::new();
         loop {
