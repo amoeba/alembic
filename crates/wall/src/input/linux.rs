@@ -26,6 +26,7 @@ const LINES_PER_NOTCH: f64 = 3.0;
 /// How long gpui could take to pass on a key that we've heard about. Any it's silent about
 /// for this long, it never will.
 const STALE: Duration = Duration::from_millis(100);
+const DEAF: &str = "Can't tell which keys are pressed, so the game won't get them";
 
 #[derive(Default)]
 pub(super) struct Native {
@@ -39,6 +40,10 @@ pub(super) struct Native {
     last: Option<(f64, f64)>,
     /// gpui may have shown the pointer since we hid it.
     hide: bool,
+    /// Why keys don't reach the client, if they don't.
+    problem: Option<&'static str>,
+    /// Whether the problem has been noticed.
+    noticed: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -53,6 +58,8 @@ enum Raw {
         shortcut: bool,
         /// See `keymap::types`.
         types: Option<String>,
+        /// See `keymap::acts_as`.
+        acts_as: Option<u32>,
     },
     /// A mouse button. gpui says which, so this is just for keeping in step with it.
     Button,
@@ -65,6 +72,8 @@ struct Press {
     keystroke: Keystroke,
     /// The physical key, unless it's from an input method.
     code: Option<u32>,
+    /// What the client gets for it, if anything.
+    key: Option<Key>,
     types: Option<String>,
     /// Whether it's still down.
     down: bool,
@@ -108,6 +117,9 @@ impl Input {
             native.wayland = Wayland::new(window);
             if native.wayland.is_none() {
                 native.x11 = X11::new(window);
+            }
+            if native.wayland.is_none() && native.x11.is_none() {
+                native.problem = Some(DEAF);
             }
         }
         // While the mouse is held in place, gpui hears nothing when it moves.
@@ -193,7 +205,8 @@ impl Input {
             press.fresh = fresh;
             if fresh {
                 press.keystroke = keystroke.clone();
-                (press.code, press.types, press.down) = (None, None, false);
+                (press.code, press.key, press.types) = (None, None, None);
+                press.down = false;
             }
         }
         if waiting {
@@ -205,20 +218,47 @@ impl Input {
     /// Get what has come in. With `all`, that's everything gpui could have heard by now.
     fn fetch(&self, all: bool) {
         let mut native = self.native.borrow_mut();
-        let mut raw = Vec::new();
-        if let Some(wayland) = &mut native.wayland {
-            raw = wayland.take();
+        let raw = if let Some(wayland) = &mut native.wayland {
+            wayland.take()
         } else if let Some(x11) = &mut native.x11 {
-            match x11.take(all) {
-                Ok(keys) => raw = keys,
-                Err(error) => {
-                    eprintln!("X11 input: {error:#}");
-                    native.x11 = None;
-                }
+            x11.take(all)
+        } else {
+            return;
+        };
+        match raw {
+            Ok(raw) => {
+                let now = Instant::now();
+                native.waiting.extend(raw.into_iter().map(|raw| (now, raw)));
+            }
+            Err(error) => {
+                eprintln!("Keyboard input: {error:#}");
+                drop(native);
+                self.go_deaf();
             }
         }
-        let now = Instant::now();
-        native.waiting.extend(raw.into_iter().map(|raw| (now, raw)));
+    }
+
+    /// Carry on without hearing about keys.
+    fn go_deaf(&self) {
+        {
+            let mut native = self.native.borrow_mut();
+            (native.wayland, native.x11) = (None, None);
+            native.waiting.clear();
+            native.problem = Some(DEAF);
+        }
+        // We won't hear when these are let go of.
+        self.release();
+    }
+
+    /// Why keys don't reach the client, if they don't.
+    pub fn problem(&self) -> Option<&'static str> {
+        self.native.borrow().problem
+    }
+
+    /// Whether there's a problem that this hasn't said before.
+    pub fn has_new_problem(&self) -> bool {
+        let mut native = self.native.borrow_mut();
+        native.problem.is_some() && !std::mem::replace(&mut native.noticed, true)
     }
 
     /// Handle what has come in, up to the next thing that gpui will also
@@ -269,16 +309,23 @@ impl Input {
                 repeat,
                 shortcut,
                 types,
+                acts_as,
             } => {
+                let key = acts_as.and_then(Key::from_evdev);
                 let press = &mut self.native.borrow_mut().press;
                 if down && types.is_some() {
-                    (press.code, press.types, press.down) = (Some(code), types, true);
+                    (press.code, press.key, press.types) = (Some(code), key, types);
+                    press.down = true;
                 } else if !down && press.code == Some(code) {
                     press.down = false;
                 }
-                // It could have been held since before playing this client.
-                if !repeat && let Some(key) = Key::from_evdev(code) {
-                    self.key(key, down && !shortcut);
+                if !down {
+                    self.let_go(code);
+                } else if !repeat
+                    && !shortcut
+                    && let Some(key) = key
+                {
+                    self.press(code, key);
                 }
             }
             Raw::Button => {}
@@ -303,19 +350,29 @@ impl Input {
         }
     }
 
-    fn key(&self, key: Key, down: bool) {
+    /// Press this key in the client, for the one with this code.
+    fn press(&self, code: u32, key: Key) {
         let mut state = self.state.borrow_mut();
         let Some(pid) = state.playing else {
             return;
         };
-        let id = key.scan as u16;
-        if !down {
-            // Otherwise it was pressed before playing, or as part of a shortcut.
-            if state.held.remove(&id).is_some() {
-                self.send(pid, WM_KEYUP, key.vk, key.lparam(true));
-            }
-        } else if state.held.insert(id, key).is_none() {
+        // Two keys can act as the same one.
+        let is_down = state.held.values().any(|held| *held == key);
+        state.held.insert(code as u16, key);
+        if !is_down {
             self.send(pid, WM_KEYDOWN, key.vk, key.lparam(false));
+        }
+    }
+
+    /// Let go of whatever pressing the key with this code pressed in the client. That's
+    /// nothing if it was before playing, or as part of a shortcut.
+    fn let_go(&self, code: u32) {
+        let mut state = self.state.borrow_mut();
+        if let Some(pid) = state.playing
+            && let Some(key) = state.held.remove(&(code as u16))
+            && !state.held.values().any(|held| *held == key)
+        {
+            self.send(pid, WM_KEYUP, key.vk, key.lparam(true));
         }
     }
 
@@ -352,13 +409,14 @@ impl Input {
         if is_shortcut(&event.keystroke.modifiers) {
             return false;
         }
-        let (fresh, key) = {
-            let press = &self.native.borrow().press;
-            (press.fresh, press.code.and_then(Key::from_evdev))
-        };
         // It could have been held since before playing this client.
-        let held = |key: Key| self.state.borrow().held.contains_key(&(key.scan as u16));
-        if fresh || key.is_none_or(held) {
+        let left_out = {
+            let press = &self.native.borrow().press;
+            let held = &self.state.borrow().held;
+            let is_held = |code: u32| held.contains_key(&(code as u16));
+            !press.fresh && press.key.is_some() && !press.code.is_some_and(is_held)
+        };
+        if !left_out {
             for unit in typed(&event.keystroke).encode_utf16() {
                 self.send(pid, WM_CHAR, unit.into(), 1);
             }
@@ -369,6 +427,16 @@ impl Input {
     /// Something about the keyboard has changed, which we've heard more about.
     pub fn keys_changed(&self) {
         self.catch_up();
+    }
+
+    /// gpui says that a key was let go of.
+    pub fn key_up(&self) {
+        self.catch_up();
+        let mut native = self.native.borrow_mut();
+        if native.wayland.is_none() && native.x11.is_none() {
+            // Nothing else says so, and the next press would look like a repeat.
+            native.press = Press::default();
+        }
     }
 
     /// Get mouse events before anything drawn in the window does. Only while painting, for
@@ -573,6 +641,7 @@ impl Raw {
             repeat: false,
             shortcut: false,
             types: (!is_modifier).then(|| code.to_string()),
+            acts_as: Some(code),
         }
     }
 
@@ -582,6 +651,15 @@ impl Raw {
             *repeat = true;
         }
         raw
+    }
+
+    /// A key that has been moved elsewhere, or has another's role.
+    fn acting_as(mut self, code: Option<u32>) -> Self {
+        if let Raw::Key { acts_as, types, .. } = &mut self {
+            *acts_as = code;
+            *types = types.take().filter(|_| code == Some(1));
+        }
+        self
     }
 
     fn typing(mut self, text: &str) -> Self {
@@ -602,6 +680,11 @@ impl Input {
     /// Hear that a key has been pressed or let go of, before gpui says so.
     pub fn hear_key(&self, code: u32, down: bool) {
         self.hear([Raw::key(code, down)]);
+    }
+
+    /// Lose what tells us about keys.
+    pub fn stop_hearing(&self) {
+        self.go_deaf();
     }
 
     /// Hear that a key is repeating, as on X11.
@@ -745,14 +828,8 @@ mod tests {
 
     #[test]
     fn modifiers_made_of_other_keys_do_not_hold_up_the_next_key() {
-        // Caps Lock where Escape is, which gpui doesn't say was pressed.
-        let caps = |down| {
-            let mut raw = Raw::key(1, down);
-            if let Raw::Key { types, .. } = &mut raw {
-                *types = None;
-            }
-            raw
-        };
+        // Control where Caps Lock is, which gpui doesn't say was pressed.
+        let caps = |down| Raw::key(58, down).acting_as(Some(29));
         let (input, sent) = playing();
         input.hear([caps(true), caps(false), Raw::key(17, true)]);
         press(&input, "w");
@@ -760,12 +837,65 @@ mod tests {
         assert_eq!(
             sent,
             [
-                (WM_KEYDOWN, 0x1b),
-                (WM_KEYUP, 0x1b),
+                (WM_KEYDOWN, 0x11),
+                (WM_KEYUP, 0x11),
                 (WM_KEYDOWN, 0x57),
                 (WM_CHAR, 'w'.into()),
             ]
         );
+    }
+
+    #[test]
+    fn escape_works_from_where_it_was_moved_to() {
+        let (input, sent) = playing();
+        // Where it was does nothing. It's Caps Lock now, which the game can't use.
+        input.hear([
+            Raw::key(1, true).acting_as(None),
+            Raw::key(1, false).acting_as(None),
+        ]);
+        input.keys_changed();
+        assert!(sent.borrow().is_empty());
+        input.hear([Raw::key(58, true).acting_as(Some(1))]);
+        press(&input, "escape");
+        press(&input, "escape");
+        // The keymap can change before it's let go of.
+        input.hear([Raw::key(58, false)]);
+        input.key_up();
+        assert_eq!(
+            *sent.borrow(),
+            [
+                (WM_KEYDOWN, 0x1b, 0x0001_0001),
+                (WM_CHAR, 0x1b, 1),
+                (WM_CHAR, 0x1b, 1),
+                (WM_KEYUP, 0x1b, 0xc001_0001),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_keys_acting_as_one_are_let_go_of_together() {
+        let (input, sent) = playing();
+        let caps = |down| Raw::key(58, down).acting_as(Some(29));
+        input.hear([caps(true), Raw::key(29, true), caps(false)]);
+        input.keys_changed();
+        let ids = || sent.borrow().iter().map(|m| m.0).collect::<Vec<_>>();
+        assert_eq!(ids(), [WM_KEYDOWN]);
+        input.hear([Raw::key(29, false)]);
+        input.keys_changed();
+        assert_eq!(ids(), [WM_KEYDOWN, WM_KEYUP]);
+    }
+
+    #[test]
+    fn keys_are_let_go_of_when_we_stop_hearing_about_them() {
+        let (input, sent) = playing();
+        input.hear([Raw::key(17, true)]);
+        press(&input, "w");
+        assert_eq!(input.problem(), None);
+        input.stop_hearing();
+        assert_eq!(sent.borrow().last().unwrap().0, WM_KEYUP);
+        assert_eq!(input.problem(), Some(DEAF));
+        assert!(input.has_new_problem());
+        assert!(!input.has_new_problem());
     }
 
     #[test]

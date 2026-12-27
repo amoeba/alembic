@@ -306,6 +306,10 @@ impl Wall {
                     if wall.playing.is_some() && wall.stats.tick(Instant::now()) {
                         cx.notify();
                     }
+                    #[cfg(target_os = "linux")]
+                    if wall.input.has_new_problem() {
+                        cx.notify();
+                    }
                     // A hidden window isn't drawn, which is what usually does this.
                     if wall
                         .zoom
@@ -766,10 +770,10 @@ impl Wall {
                 cx.stop_propagation();
             }
         }))
-        .on_key_up(cx.listener(|wall, _: &KeyUpEvent, _, _| wall.input.keys_changed()))
-        .on_modifiers_changed(cx.listener(|wall, _: &ModifiersChangedEvent, _, _| {
-            wall.input.keys_changed()
-        }))
+        .on_key_up(cx.listener(|wall, _: &KeyUpEvent, _, _| wall.input.key_up()))
+        .on_modifiers_changed(
+            cx.listener(|wall, _: &ModifiersChangedEvent, _, _| wall.input.keys_changed()),
+        )
         .child(
             canvas(
                 |_, _, _| {},
@@ -777,6 +781,14 @@ impl Wall {
             )
             .absolute(),
         )
+    }
+
+    /// The latest error, or one that lasts.
+    fn shown_error(&self) -> Option<SharedString> {
+        let error = self.error.clone();
+        #[cfg(target_os = "linux")]
+        let error = error.or_else(|| self.input.problem().map(SharedString::from));
+        error
     }
 
     fn status_bar(&self, frame: Frame, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -817,8 +829,7 @@ impl Wall {
             .text_xs()
             .child(div().flex_none().child(status))
             .children(
-                self.error
-                    .clone()
+                self.shown_error()
                     .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error)),
             )
             .child(
@@ -1538,6 +1549,26 @@ mod tests {
         let_go(&wall, cx, 18);
         press(&wall, cx, 18, "ctrl-alt-e");
         assert_eq!(playing(cx), Some(1));
+    }
+
+    /// gpui is all there is if the desktop won't say which keys are pressed.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn shortcuts_work_without_hearing_about_keys(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        wall.read_with(cx, |wall, _| {
+            wall.input.stop_hearing();
+            assert!(wall.shown_error().is_some());
+        });
+        for playing in [None, Some(1), None] {
+            // The second is a repeat.
+            cx.simulate_keystrokes("ctrl-alt-e ctrl-alt-e");
+            wall.read_with(cx, |wall, _| assert_eq!(wall.playing, playing));
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::default(),
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -18,7 +18,7 @@ use x11rb::xcb_ffi::XCBConnection;
 use xkbcommon::xkb;
 
 use super::Raw;
-use super::keymap::{X11_OFFSET, types};
+use super::keymap::{X11_OFFSET, acts_as, types};
 
 pub struct X11 {
     connection: XCBConnection,
@@ -127,6 +127,7 @@ impl X11 {
             repeat,
             shortcut: has(KeyButMask::CONTROL | KeyButMask::MOD1) || has(KeyButMask::MOD4),
             types: types(&state, code),
+            acts_as: acts_as(&state, code),
         }
     }
 }

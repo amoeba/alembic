@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 
+use anyhow::{Result, ensure};
 use gpui::Window;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_client::backend::{Backend, ObjectId};
@@ -26,7 +27,7 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
 use xkbcommon::xkb;
 
 use super::Raw;
-use super::keymap::types;
+use super::keymap::{acts_as, types};
 
 /// The mouse buttons that gpui passes on.
 const BUTTONS: std::ops::RangeInclusive<u32> = 0x110..=0x116;
@@ -49,6 +50,8 @@ struct Heard {
     focused: bool,
     /// The keymap and modifiers.
     keys: Option<xkb::State>,
+    /// We were sent a keymap that we can't use, so don't know what keys are.
+    unreadable: bool,
     events: Vec<Raw>,
 }
 
@@ -99,6 +102,7 @@ impl Wayland {
             holding: false,
             focused: false,
             keys: None,
+            unreadable: false,
             events: Vec::new(),
         };
         queue.roundtrip(&mut heard).ok()?;
@@ -112,13 +116,12 @@ impl Wayland {
     }
 
     /// Whatever has come in since last time.
-    pub fn take(&mut self) -> Vec<Raw> {
-        if let Err(error) = self.queue.dispatch_pending(&mut self.heard) {
-            eprintln!("Wayland input: {error}");
-        }
+    pub fn take(&mut self) -> Result<Vec<Raw>> {
+        self.queue.dispatch_pending(&mut self.heard)?;
+        ensure!(!self.heard.unreadable, "can't read the keymap");
         // For any requests made in response.
         let _ = self.queue.flush();
-        std::mem::take(&mut self.heard.events)
+        Ok(std::mem::take(&mut self.heard.events))
     }
 
     /// Hide the pointer and keep it where it is, or let it go.
@@ -281,8 +284,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Heard {
                     unsafe { xkb::Keymap::new_from_fd(&context, fd, size as usize, format, flags) };
                 match keymap {
                     Ok(Some(keymap)) => heard.keys = Some(xkb::State::new(&keymap)),
-                    // gpui can't do without it either.
-                    _ => eprintln!("Wayland input: can't read the keymap"),
+                    _ => heard.unreadable = true,
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -313,6 +315,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Heard {
                     repeat: false,
                     shortcut: control && alt || held(xkb::MOD_NAME_LOGO),
                     types: types(keys, key),
+                    acts_as: acts_as(keys, key),
                 });
             }
             _ => {}
