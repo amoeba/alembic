@@ -89,7 +89,7 @@ On X11, unlike Wayland, mouse look stops at the edge of the screen.
 ## How it works
 
 - **Launching:** `cork launch --multi` opens the DAT files read-only and skips the client's check for another running client. The check is only patched in the final (2016) `acclient.exe`.
-- **Video:** ScreenCaptureKit captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU.
+- **Video:** ScreenCaptureKit captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU. It takes at most 60 frames a second from a client, even on faster displays.
 - **Input:** `cork relay` runs in the same Wine prefix and sends clients window messages, which is where the client gets all of its mouse and keyboard input. Clients don't need to be focused, and nothing is injected for this.
   The status bar shows whether the relay is connected. If it stops, clients keep running but the launcher can't see or control them. It's started again by itself, unless it never got going or stopped within 10 seconds. Then **Restart** in the status bar tries again.
 - **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only. To log in, the launcher clicks the character, waits for the client to say it's selected, then clicks Enter. This works on idle clients.
