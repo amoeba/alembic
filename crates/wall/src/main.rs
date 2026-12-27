@@ -22,7 +22,7 @@ mod ui;
 mod wine;
 mod wizard;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -207,6 +207,21 @@ impl Stats {
     }
 }
 
+/// Everything we know about a client, from the relay, its launch and Alembic's DLL. Any
+/// of them can be the first to tell us about it.
+#[derive(Default)]
+struct Client {
+    /// Whether the relay sees its window. If not, it's starting, or we've lost the relay.
+    open: bool,
+    /// Whose it is, if we launched it.
+    account: Option<AccountKey>,
+    state: Option<ClientState>,
+    /// What Alembic's DLL last told us, if a character is in the world.
+    status: Option<Status>,
+    /// Whether it's in mouse look.
+    looking: bool,
+}
+
 struct Wall {
     config: Entity<Config>,
     /// The setup wizard, while it's open.
@@ -233,18 +248,11 @@ struct Wall {
     #[cfg(target_os = "macos")]
     _monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 
-    /// Running clients by PID, in the order the wall shows them.
-    clients: BTreeSet<u32>,
-    /// The accounts of clients we launched.
-    keys: HashMap<u32, AccountKey>,
-    states: HashMap<u32, ClientState>,
-    /// What clients with Alembic's DLL last told us.
-    statuses: HashMap<u32, Status>,
+    /// By PID. The wall shows the ones that are open, in this order.
+    clients: BTreeMap<u32, Client>,
     chat: ChatLog,
     /// What's shown while no client is being played.
     page: Page,
-    /// Clients in mouse look.
-    looking: HashSet<u32>,
     /// Whether our window is the one in use.
     active: bool,
     /// Whether the title bar is pressed, but hasn't been dragged yet.
@@ -285,7 +293,7 @@ impl Wall {
                         wall.handle(event);
                     }
                     // Not on every frame, because everyone hears about it.
-                    let running = wall.clients.len();
+                    let running = wall.open_clients().count();
                     if wall.config.read(cx).running != running {
                         wall.config.update(cx, |config, cx| {
                             config.running = running;
@@ -377,13 +385,9 @@ impl Wall {
             launch: backend.launch,
             configure: backend.configure,
             reconnect: backend.reconnect,
-            clients: BTreeSet::new(),
-            keys: HashMap::new(),
-            states: HashMap::new(),
-            statuses: HashMap::new(),
+            clients: BTreeMap::new(),
             chat: ChatLog::default(),
             page: Page::default(),
-            looking: HashSet::new(),
             active: window.is_window_active(),
             grabbed: false,
             playing: None,
@@ -446,7 +450,9 @@ impl Wall {
         }
         match event {
             Event::Appeared(pid) => {
-                if self.clients.insert(pid) && self.clients.len() == 1 {
+                let first = self.open_clients().next().is_none();
+                self.client(pid).open = true;
+                if first {
                     // There's nothing to capture until now.
                     (self.watch)(self.playing);
                 }
@@ -456,11 +462,7 @@ impl Wall {
             }
             Event::Gone(pid) => {
                 self.clients.remove(&pid);
-                self.keys.remove(&pid);
-                self.states.remove(&pid);
-                self.statuses.remove(&pid);
                 self.chat.remove(pid);
-                self.looking.remove(&pid);
                 if self.playing == Some(pid) || self.zoom.is_some_and(|(p, ..)| p == pid) {
                     self.play(None);
                     self.end_zoom();
@@ -469,8 +471,10 @@ impl Wall {
             Event::Disconnected { retrying } => {
                 self.play(None);
                 self.end_zoom();
-                self.clients.clear();
-                self.states.clear();
+                for client in self.clients.values_mut() {
+                    client.open = false;
+                    client.state = None;
+                }
                 if retrying {
                     (self.reconnect)();
                 } else {
@@ -493,33 +497,30 @@ impl Wall {
                         server.is_none_or(|server| AccountKey::new(server, account) != key)
                     })
                 });
-                self.keys.insert(pid, key);
+                self.client(pid).account = Some(key);
             }
             Event::State(pid, state) => {
-                self.states.insert(pid, state);
+                self.client(pid).state = Some(state);
             }
-            Event::Report(pid, Report::Status(Some(status))) => {
-                self.statuses.insert(pid, status);
-            }
-            Event::Report(pid, Report::Status(None)) => {
-                self.statuses.remove(&pid);
+            Event::Report(pid, Report::Status(status)) => {
+                self.client(pid).status = status;
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
                 self.chat.add(pid, &text);
             }
             Event::Report(pid, Report::MouseLook(on)) => {
-                if on {
-                    self.looking.insert(pid);
-                } else {
-                    self.looking.remove(&pid);
-                }
+                self.client(pid).looking = on;
                 self.look();
             }
             Event::Report(_, Report::Hello { .. }) => {}
             Event::ReportsEnded(pid) => {
-                self.statuses.remove(&pid);
+                let client = self.client(pid);
+                (client.status, client.looking) = (None, false);
+                if !client.open {
+                    // The relay won't say that it has gone, or already has.
+                    self.clients.remove(&pid);
+                }
                 self.chat.remove(pid);
-                self.looking.remove(&pid);
                 self.look();
             }
             Event::Failed(error) => {
@@ -533,6 +534,17 @@ impl Wall {
             }
             Event::Frame => {}
         }
+    }
+
+    /// What we know about a client, from now on if it's news to us.
+    fn client(&mut self, pid: u32) -> &mut Client {
+        self.clients.entry(pid).or_default()
+    }
+
+    /// The clients on the wall, in its order.
+    fn open_clients(&self) -> impl Iterator<Item = u32> + '_ {
+        let open = self.clients.iter().filter(|(_, client)| client.open);
+        open.map(|(pid, _)| *pid)
     }
 
     /// Play a client, or go back to the wall.
@@ -575,7 +587,10 @@ impl Wall {
     /// Hold the pointer while the client played is in mouse look. Other windows need it,
     /// even if the client is still in mouse look.
     fn look(&self) {
-        let looking = self.playing.is_some_and(|pid| self.looking.contains(&pid));
+        let looking = self
+            .playing
+            .and_then(|pid| self.clients.get(&pid))
+            .is_some_and(|client| client.looking);
         self.input.look(self.active && looking);
     }
 
@@ -602,7 +617,7 @@ impl Wall {
     }
 
     fn step(&mut self, by: isize) {
-        let pids: Vec<u32> = self.clients.iter().copied().collect();
+        let pids: Vec<u32> = self.open_clients().collect();
         if pids.is_empty() {
             return;
         }
@@ -637,14 +652,15 @@ impl Wall {
 
     /// The character being played.
     fn character(&self, pid: u32) -> Option<String> {
-        let state = self.states.get(&pid)?;
+        let state = self.clients.get(&pid)?.state.as_ref()?;
         (state.screen == Screen::World)
             .then(|| state.selected().map(|character| character.name.clone()))?
     }
 
     /// The account and character, as far as we know them.
     fn name(&self, pid: u32) -> SharedString {
-        let account = self.keys.get(&pid).map(|key| key.username.clone());
+        let account = self.clients.get(&pid).and_then(|client| client.account.as_ref());
+        let account = account.map(|key| key.username.clone());
         match (account, self.character(pid)) {
             (Some(account), Some(character)) => format!("{account}  ·  {character}").into(),
             (Some(name), None) | (None, Some(name)) => name.into(),
@@ -756,14 +772,14 @@ impl Wall {
             (Some(pid), Some(stats)) => format!("{}  ·  {stats}", self.name(pid)),
             (Some(pid), None) => self.name(pid).to_string(),
             (None, _) => {
-                let playing = |pid: &&u32| {
-                    let state = self.states.get(pid);
+                let playing = |pid: &u32| {
+                    let state = self.clients.get(pid).and_then(|client| client.state.as_ref());
                     state.is_some_and(|state| state.screen == Screen::World)
                 };
                 format!(
                     "{} running  ·  {} in the world",
-                    self.clients.len(),
-                    self.clients.iter().filter(playing).count()
+                    self.open_clients().count(),
+                    self.open_clients().filter(playing).count()
                 )
             }
         };
@@ -817,7 +833,7 @@ impl Wall {
 impl Render for Wall {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.log {
-            eprintln!("render {} clients", self.clients.len());
+            eprintln!("render {} clients", self.open_clients().count());
         }
         let frame = Frame::new(window);
         if let Some(wizard) = &self.setup {
@@ -842,7 +858,7 @@ impl Render for Wall {
             ..full
         };
 
-        let pids: Vec<u32> = self.clients.iter().copied().collect();
+        let pids: Vec<u32> = self.open_clients().collect();
         let tiles = tile(area, pids.len(), 4.0 / 3.0);
         let zoomed = self.zoomed();
         if let Some((_, start, _)) = self.zoom {
@@ -913,8 +929,9 @@ impl Render for Wall {
                 }))
             })
             .on_action(cx.listener(|wall, PlayClient(i): &PlayClient, _, cx| {
-                if let Some(pid) = wall.clients.iter().nth(*i).copied() {
-                    wall.play(Some(pid));
+                let pid = wall.open_clients().nth(*i);
+                if pid.is_some() {
+                    wall.play(pid);
                     cx.notify();
                 }
             }))
@@ -1231,10 +1248,10 @@ mod tests {
         wall.update(cx, |wall, _| {
             wall.handle(Event::Disconnected { retrying: true });
             assert_eq!(wall.playing, None);
-            assert!(wall.clients.is_empty());
+            assert_eq!(wall.open_clients().count(), 0);
             // The new relay finds the client again.
             wall.handle(Event::Appeared(1));
-            assert!(wall.clients.contains(&1));
+            assert_eq!(wall.open_clients().next(), Some(1));
         });
         assert!(log.borrow().contains(&"reconnect".into()));
     }
@@ -1469,6 +1486,38 @@ mod tests {
         // Other pages have to be in reach from there too.
         click(cx, "chat-tab");
         wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Chat));
+    }
+
+    #[gpui::test]
+    fn clients_are_forgotten_once_they_close(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        wall.update(cx, |wall, _| {
+            let account = AccountKey {
+                hostname: "localhost".into(),
+                port: "9000".into(),
+                username: "Ann".into(),
+            };
+            let status = || Event::Report(1, Report::Status(Some(Status::default())));
+            // A new relay finds it again, and it's still Ann's.
+            wall.handle(Event::Launched(1, account));
+            wall.handle(status());
+            wall.handle(Event::Disconnected { retrying: true });
+            assert_eq!(wall.open_clients().count(), 0);
+            wall.handle(Event::Appeared(1));
+            assert_eq!(wall.name(1), "Ann");
+            assert!(wall.clients[&1].status.is_some());
+
+            // The relay and the DLL can say that it closed in either order.
+            wall.handle(Event::Gone(1));
+            wall.handle(status());
+            wall.handle(Event::ReportsEnded(1));
+            assert!(wall.clients.is_empty());
+            wall.handle(Event::Appeared(1));
+            wall.handle(Event::ReportsEnded(1));
+            assert_eq!(wall.open_clients().count(), 1);
+            wall.handle(Event::Gone(1));
+            assert!(wall.clients.is_empty());
+        });
     }
 
     #[gpui::test]

@@ -137,18 +137,18 @@ impl Wall {
 
     /// The number of a client's tile, and its name.
     fn numbered_name(&self, pid: u32) -> String {
-        let i = self.clients.iter().position(|p| *p == pid);
+        let i = self.open_clients().position(|p| p == pid);
         let number = i.map(|i| format!("{}  ", i + 1)).unwrap_or_default();
         format!("{number}{}", self.name(pid))
     }
 
     /// Every client's health, stamina and mana, and where it is. Click one to play it.
     pub fn vitals_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.clients.is_empty() {
+        if self.open_clients().next().is_none() {
             return empty("No clients running.");
         }
-        let rows = self.clients.iter().map(|pid| {
-            let pid = *pid;
+        let rows = self.open_clients().map(|pid| {
+            let status = self.clients.get(&pid).and_then(|c| c.status.as_ref());
             let row = div()
                 .id(("vitals", pid as usize))
                 .debug_selector(move || format!("vitals-{pid}"))
@@ -174,7 +174,7 @@ impl Wall {
                         .flex_1()
                         .min_w(px(180.0))
                         .child(div().text_sm().truncate().child(self.numbered_name(pid)))
-                        .children(self.statuses.get(&pid).map(|status| {
+                        .children(status.map(|status| {
                             let place = status.place.map(|place| place.to_string());
                             div()
                                 .text_xs()
@@ -182,7 +182,7 @@ impl Wall {
                                 .child(place.unwrap_or_else(|| "Indoors".into()))
                         })),
                 );
-            match self.statuses.get(&pid) {
+            match status {
                 Some(status) => row.child(
                     div()
                         .debug_selector(move || format!("vital-bars-{pid}"))
@@ -219,7 +219,7 @@ impl Wall {
     /// What every client's chat window says, or only one's.
     pub fn chat_page(&self, cx: &mut Context<Self>) -> AnyElement {
         // We can have chat from clients that we've lost touch with.
-        let mut pids: BTreeSet<u32> = self.clients.clone();
+        let mut pids: BTreeSet<u32> = self.open_clients().collect();
         pids.extend(self.chat.lines.iter().map(|line| line.pid));
         // The one picked may have nothing to say, and then there has to be a way to see that.
         pids.extend(self.chat.only);
