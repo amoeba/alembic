@@ -38,11 +38,12 @@ There are screenshots to go by. Ask the maintainer for them before starting.
 
 ### 4. A Mission Control button in the title bar
 
-While playing one client, a button in the title bar zooms back out to show all of them,
-like Mission Control on the Mac. ⌘E already does this, but nothing on screen says so.
+**Done:** the **All Clients** button zooms back out from the client being played. On the
+wall it's dimmed. Where the desktop draws the title bar, as on macOS, the button is in the
+status bar instead, and only while playing.
 
-To decide: whether the button also shows on the wall itself, where it could zoom back in
-to the last client. Could be part of the redesign (3), but doesn't have to wait for it.
+Still to decide: whether macOS should have it in the title bar too, and whether on the wall
+it could zoom back in to the last client.
 
 ## To do
 
@@ -63,6 +64,7 @@ to the last client. Could be part of the redesign (3), but doesn't have to wait 
 - [ ] Side mouse buttons in the game.
 - [ ] Switching clients with ⌘[ and ⌘].
 - [ ] The zoom animation.
+- [ ] The **All Clients** button in the status bar on macOS.
 - [ ] Opening Settings while playing.
 - [ ] 10 or more real clients at once.
 - [ ] The Choose… file picker, and macOS's screen recording prompt.
