@@ -319,7 +319,16 @@ fn capture_loop(
         let mut reconfigured = false;
         while let Ok(Some(event)) = conn.poll_for_event() {
             match event {
-                XEvent::ConfigureNotify(_) | XEvent::ReparentNotify(_) => reconfigured = true,
+                XEvent::ConfigureNotify(e) => {
+                    reconfigured = true;
+                    // Every resize allocates a new pixmap, even if by now the window
+                    // is back to the size we know.
+                    let size = (e.width as u32, e.height as u32);
+                    if bound.as_ref().is_some_and(|b| resized(&b.enclosing, e.window, size)) {
+                        pending_rebind = true;
+                    }
+                }
+                XEvent::ReparentNotify(_) => reconfigured = true,
                 // Mapping allocates a new pixmap even at an unchanged size.
                 XEvent::MapNotify(_) => pending_rebind = true,
                 _ => {}
@@ -422,7 +431,11 @@ fn bind(
     // (`title_bar_height()` is 0 on Linux, so the client area is the whole window.)
     let content = enclosing[0].inner;
     let owner = pixmap_owner(&enclosing, (buf.width, buf.height));
-    let origin = owner.map_or((0, 0), |owner| owner.content);
+    // If it's nobody's, show all of it: squeezed, but with nothing cut off.
+    let (origin, cropped) = match owner {
+        Some(owner) => (owner.content, content),
+        None => ((0, 0), (buf.width, buf.height)),
+    };
     let (w, h) = super::output_size(wanted.0, wanted.1);
     let (w, h) = (w.max(2) as u32, h.max(2) as u32);
     let target = WgpuSurfaceTarget::new(
@@ -430,7 +443,7 @@ fn bind(
         &engine.device,
         &engine.queue,
     )?;
-    let crop = Crop::new((buf.width, buf.height), origin, content, (w, h));
+    let crop = Crop::new((buf.width, buf.height), origin, cropped, (w, h));
     eprintln!(
         "capture bind for window 0x{window:x}: pixmap {}x{}, content {}x{} at {origin:?}, {}; \
          window and ancestors: {}",
@@ -440,7 +453,7 @@ fn bind(
         content.1,
         match owner {
             Some(owner) => format!("pixmap matches window 0x{:x}", owner.window),
-            None => "NO WINDOW MATCHES the pixmap size, so the origin is a guess".into(),
+            None => "NO WINDOW MATCHES the pixmap size, so showing all of it".into(),
         },
         enclosing
             .iter()
@@ -554,6 +567,11 @@ fn watch_enclosing(conn: &RustConnection, window: XWindow) -> Result<Vec<Enclosi
 /// The nearest window that a pixmap of this size could belong to.
 fn pixmap_owner(enclosing: &[Enclosing], pixmap: (u32, u32)) -> Option<&Enclosing> {
     enclosing.iter().find(|e| e.outer == pixmap)
+}
+
+/// Whether an event gives one of these windows a different size than we measured.
+fn resized(enclosing: &[Enclosing], window: XWindow, size: (u32, u32)) -> bool {
+    enclosing.iter().any(|e| e.window == window && e.inner != size)
 }
 
 /// The dma-buf plane(s) backing a pixmap (DRI3 1.2).
@@ -991,5 +1009,10 @@ mod tests {
         assert_eq!(owner((1024, 768)), Some(1));
         assert_eq!(owner((1124, 942)), Some(2));
         assert_eq!(owner((900, 774)), None);
+
+        // Moving a window isn't a resize, and neither is anything about other windows.
+        assert!(resized(&enclosing, 1, (800, 600)));
+        assert!(!resized(&enclosing, 1, (1024, 768)));
+        assert!(!resized(&enclosing, 9, (800, 600)));
     }
 }
