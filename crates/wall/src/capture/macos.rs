@@ -27,8 +27,6 @@ use crate::Event;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// Tiles show the wall at this rate. Idle clients draw at most 10 frames a second.
 const TILE_FPS: i32 = 10;
-/// Tiles are captured at this width, which is plenty for a wall of them.
-const TILE_WIDTH: f64 = 640.0;
 /// Above any display's rate, so the client being played is never held back.
 const PLAY_FPS: i32 = 240;
 
@@ -55,6 +53,12 @@ pub type Frames = Arc<Mutex<HashMap<u32, Captured>>>;
 /// Seconds on the clock that `Frame::time` uses.
 pub fn now() -> f64 {
     unsafe { CMClock::host_time_clock().time().seconds() }
+}
+
+/// When a client's latest frame was drawn, in `now()` seconds, if there is one.
+pub fn frame_time(frames: &Frames, pid: u32) -> Option<f64> {
+    let frames = frames.lock().unwrap();
+    Some(frames.get(&pid)?.frame.as_ref()?.time)
 }
 
 /// Whether a stream is still going, set from ScreenCaptureKit's threads.
@@ -268,23 +272,11 @@ fn find_windows() -> Result<Vec<(u32, Retained<SCWindow>)>, String> {
     }
 }
 
-/// The size of the frames to show a client with, in pixels.
-pub fn output_size(size: (f64, f64), playing: bool) -> (usize, usize) {
-    let scale = if playing {
-        1.0
-    } else {
-        (TILE_WIDTH / size.0).min(1.0)
-    };
-    // Chroma is half size, so both need to be even.
-    let even = |length: f64| (length * scale / 2.0).round() as usize * 2;
-    (even(size.0), even(size.1))
-}
-
 fn configuration(
     title_bar: f64,
     (size, playing): ((f64, f64), bool),
 ) -> Retained<SCStreamConfiguration> {
-    let (width, height) = output_size(size, playing);
+    let (width, height) = super::output_size(size, playing);
     let fps = if playing { PLAY_FPS } else { TILE_FPS };
     unsafe {
         let configuration = SCStreamConfiguration::new();
@@ -376,4 +368,18 @@ fn open(
             refused: Default::default(),
         })
     }
+}
+
+/// The element that paints a client's latest captured frame, or `None` for a
+/// blank tile. Called from the UI's paint; clones the current `CVPixelBuffer`
+/// (cheap, it's refcounted) and hands it to gpui's `surface()` element.
+pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {
+    use gpui::prelude::*;
+    let frame = frames.lock().unwrap().get(&pid).and_then(|c| c.frame.clone())?;
+    Some(
+        gpui::surface(frame.buffer)
+            .object_fit(gpui::ObjectFit::Fill)
+            .size_full()
+            .into_any_element(),
+    )
 }
