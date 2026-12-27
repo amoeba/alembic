@@ -1,16 +1,30 @@
-//! Listens to clients that have Alembic's DLL in them. See `libalembic::link`.
+//! Listens to clients that have Alembic's DLL in them, and tells them what to do. See
+//! `libalembic::link`.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures::channel::mpsc::UnboundedSender;
-use libalembic::link::Report;
+use libalembic::link::{Command, Report};
 
 use crate::Event;
+
+/// How long a client can take no commands before we hang up on it. The window waits for
+/// this, but the DLL reads them even if the game is stuck.
+const SEND_TIMEOUT: Duration = Duration::from_millis(100);
+
+struct Link {
+    client: TcpStream,
+    /// Once it has said so.
+    pid: Option<u32>,
+    /// Whether its DLL takes them.
+    commands: bool,
+}
 
 /// Whether what clients say is still wanted.
 #[derive(Clone)]
@@ -43,17 +57,38 @@ pub struct Links {
     /// To give to clients.
     pub address: SocketAddr,
     pub live: Live,
-    open: Arc<Mutex<HashMap<usize, TcpStream>>>,
+    open: Arc<Mutex<HashMap<usize, Link>>>,
 }
 
 impl Links {
+    /// Tell a client's DLL to do something. It's in no hurry to, and doesn't answer.
+    pub fn send(&self, pid: u32, command: &Command) -> Result<()> {
+        let open = self.open.lock().unwrap();
+        // The newest, as an old one can take a moment to end.
+        let links = open.iter().filter(|(_, link)| link.pid == Some(pid));
+        let (_, link) = links
+            .max_by_key(|(number, _)| **number)
+            .context("Alembic's DLL isn't in it")?;
+        ensure!(
+            link.commands,
+            "Its alembic.dll is too old for this. Eject and inject it on the Vitals page"
+        );
+        let line = serde_json::to_string(command)? + "\n";
+        let sent = (&link.client).write_all(line.as_bytes());
+        if sent.is_err() {
+            // Part of it may have been, which would spoil the next. The DLL connects again.
+            let _ = link.client.shutdown(Shutdown::Both);
+        }
+        sent.context("Alembic's DLL can't be reached")
+    }
+
     /// Hang up on every client, and hear nothing more.
     pub fn close(&self) {
         self.live.end();
         // The listener only notices when someone connects.
         let _ = TcpStream::connect(self.address);
-        for client in self.open.lock().unwrap().values() {
-            let _ = client.shutdown(Shutdown::Both);
+        for link in self.open.lock().unwrap().values() {
+            let _ = link.client.shutdown(Shutdown::Both);
         }
     }
 }
@@ -79,8 +114,9 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
             let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
+            let _ = client.set_write_timeout(Some(SEND_TIMEOUT));
             if let Ok(client) = client.try_clone() {
-                open.lock().unwrap().insert(link, client);
+                open.lock().unwrap().insert(link, Link { client, pid: None, commands: false });
             }
             // After that, so that dropping `Links` hangs up on this one or stops it here.
             if !live.get() {
@@ -88,7 +124,11 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
             }
             let (events, live, open) = (events.clone(), live.clone(), open.clone());
             std::thread::spawn(move || {
-                pass_on(link, client, &events, &live);
+                pass_on(link, client, &events, &live, |pid, commands| {
+                    if let Some(link) = open.lock().unwrap().get_mut(&link) {
+                        (link.pid, link.commands) = (Some(pid), commands);
+                    }
+                });
                 open.lock().unwrap().remove(&link);
             });
         }
@@ -97,15 +137,23 @@ pub fn listen(events: UnboundedSender<Event>) -> Result<Links> {
 }
 
 /// Pass on a client's reports until it disconnects, or sends something that isn't one, and
-/// then say that there won't be more.
-fn pass_on(link: usize, client: TcpStream, events: &UnboundedSender<Event>, live: &Live) {
+/// then say that there won't be more. Calls `found` first with whose they are, and
+/// whether its DLL takes commands.
+fn pass_on(
+    link: usize,
+    client: TcpStream,
+    events: &UnboundedSender<Event>,
+    live: &Live,
+    found: impl FnOnce(u32, bool),
+) {
     let send = |event| live.send(events, event);
     let mut reports = BufReader::new(client)
         .lines()
         .map_while(|line| serde_json::from_str(&line.ok()?).ok());
-    let Some(Report::Hello { pid }) = reports.next() else {
+    let Some(Report::Hello { pid, commands }) = reports.next() else {
         return;
     };
+    found(pid, commands);
     send(Event::ReportsStarted(pid, link));
     for report in reports {
         send(Event::Report(pid, report));
@@ -138,6 +186,46 @@ mod tests {
             panic!("not the chat");
         };
         assert_eq!(text, "Hi");
+        assert!(matches!(events.next(), Some(Event::ReportsEnded(32, _))));
+    }
+
+    #[test]
+    fn sends_commands_by_pid() {
+        let (sender, events) = unbounded();
+        let links = listen(sender).unwrap();
+        let mut events = futures::executor::block_on_stream(events);
+        let mut clients = [(32, true), (33, false), (32, true)].map(|(pid, commands)| {
+            let mut client = TcpStream::connect(links.address).unwrap();
+            writeln!(client, r#"{{"hello":{{"pid":{pid},"commands":{commands}}}}}"#).unwrap();
+            assert!(matches!(events.next(), Some(Event::ReportsStarted(p, _)) if p == pid));
+            client
+        });
+        let command = Command::Type("@lifestone".into());
+        assert!(links.send(34, &command).is_err());
+        let error = links.send(33, &command).unwrap_err().to_string();
+        assert!(error.contains("too old"), "{error}");
+        links.send(32, &command).unwrap();
+        drop(links);
+        let got = clients.each_mut().map(|client| {
+            let mut got = String::new();
+            std::io::Read::read_to_string(client, &mut got).unwrap();
+            got
+        });
+        // Only the newest link to it.
+        assert_eq!(got, ["", "", "{\"type\":\"@lifestone\"}\n"]);
+    }
+
+    #[test]
+    fn hangs_up_on_clients_that_take_nothing() {
+        let (sender, events) = unbounded();
+        let links = listen(sender).unwrap();
+        let mut events = futures::executor::block_on_stream(events);
+        let mut client = TcpStream::connect(links.address).unwrap();
+        writeln!(client, r#"{{"hello":{{"pid":32,"commands":true}}}}"#).unwrap();
+        assert!(matches!(events.next(), Some(Event::ReportsStarted(32, _))));
+        // More than any buffer holds.
+        let command = Command::Type("a".repeat(1 << 26));
+        assert!(links.send(32, &command).is_err());
         assert!(matches!(events.next(), Some(Event::ReportsEnded(32, _))));
     }
 

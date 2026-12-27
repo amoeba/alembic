@@ -6,8 +6,9 @@
 use std::ffi::c_void;
 use std::mem::transmute;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use libalembic::link::{Place, Status, Vital};
+use libalembic::link::{Place, Status, Vital, is_command};
 
 /// `CPlayerSystem *`
 const PLAYER_SYSTEM: usize = 0x0087_119C;
@@ -35,6 +36,51 @@ type InqPlayerCoords =
     extern "thiscall" fn(This: *mut c_void, east: *mut f64, north: *mut f64) -> bool;
 /// `bool CPlayerSystem::IsOutside()`
 type IsOutside = extern "thiscall" fn(This: *mut c_void) -> bool;
+
+/// `static ClientCommunicationSystem *ClientCommunicationSystem::GetCommunicationSystem()`
+type GetCommunicationSystem = extern "cdecl" fn() -> *mut c_void;
+/// `bool ClientCommunicationSystem::OnChatCommand(PStringBase<unsigned short> const &,
+/// unsigned long)`. The number is of the chat window to answer in.
+type OnChatCommand =
+    extern "thiscall" fn(This: *mut c_void, line: *const Text, window: u32) -> bool;
+/// `PStringBase<unsigned short>::PStringBase(unsigned short const *)`
+type NewText = extern "thiscall" fn(This: *mut Text, text: *const u16) -> *mut Text;
+
+/// An answer for any other window doesn't show in this one.
+const MAIN_CHAT_WINDOW: u32 = 0;
+
+/// The client's `PStringBase<unsigned short>`: points at the text in a counted buffer.
+#[repr(transparent)]
+struct Text(*mut u16);
+
+/// What comes before the text, a `PSRefBuffer`.
+#[repr(C)]
+struct TextBuffer {
+    methods: *const extern "thiscall" fn(This: *mut TextBuffer, free: u32) -> *mut c_void,
+    references: AtomicI32,
+    _sizes: [u32; 3],
+}
+
+impl Text {
+    unsafe fn new(text: &str) -> Self {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let mut new = Self(null_mut());
+        unsafe { transmute::<usize, NewText>(0x0040_2730)(&mut new, text.as_ptr()) };
+        new
+    }
+}
+
+impl Drop for Text {
+    /// As the client does everywhere it drops one.
+    fn drop(&mut self) {
+        unsafe {
+            let buffer = self.0.cast::<TextBuffer>().sub(1);
+            if (*buffer).references.fetch_sub(1, Ordering::SeqCst) == 1 {
+                (*(*buffer).methods)(buffer, 1);
+            }
+        }
+    }
+}
 
 #[repr(C)]
 struct Interface {
@@ -90,14 +136,35 @@ unsafe fn player_qualities() -> Option<Reference> {
     }
 }
 
+/// The `CPlayerSystem`, if a character is in the world.
+unsafe fn player_system() -> Option<*mut c_void> {
+    unsafe {
+        let system = *(PLAYER_SYSTEM as *const *mut c_void);
+        let ready = !system.is_null() && *system.byte_add(PLAYER_INITIALIZED).cast::<u8>() != 0;
+        ready.then_some(system)
+    }
+}
+
+/// Do what typing a command into the chat window does. Does nothing if it isn't one, or if
+/// no character is in the world.
+pub unsafe fn type_line(line: &str) {
+    unsafe {
+        if !is_command(line) || player_system().is_none() {
+            return;
+        }
+        let system = transmute::<usize, GetCommunicationSystem>(0x0056_F230)();
+        if system.is_null() {
+            return;
+        }
+        let line = Text::new(line);
+        transmute::<usize, OnChatCommand>(0x0058_21A0)(system, &line, MAIN_CHAT_WINDOW);
+    }
+}
+
 /// None when no character is in the world.
 pub unsafe fn status() -> Option<Status> {
     unsafe {
-        let system = *(PLAYER_SYSTEM as *const *mut c_void);
-        if system.is_null() || *system.byte_add(PLAYER_INITIALIZED).cast::<u8>() == 0 {
-            return None;
-        }
-
+        let system = player_system()?;
         let qualities = player_qualities()?;
         let inquire: InqAttribute2nd = transmute(0x0059_2D20_usize);
         let vital = |max_kind| {
