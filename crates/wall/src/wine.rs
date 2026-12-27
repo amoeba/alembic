@@ -1,11 +1,12 @@
 //! Runs cork under Wine: to launch clients, and to pass them input.
 
-use std::fs::File;
+mod log;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -18,6 +19,7 @@ use libalembic::settings::{Account, ServerInfo};
 
 use crate::Event;
 use crate::message::Message;
+use log::LaunchLog;
 
 /// How long to leave between launches, so that starting many clients doesn't make
 /// them all load at once.
@@ -187,83 +189,68 @@ fn launch_one(
             command.arg("--function").arg(function);
         }
     }
-    run_launch(command)
+    let log = LaunchLog::create(&log::folder()?, &account.password);
+    run_launch(command, log)
 }
 
-/// Run cork until it says which PID the client got.
-fn run_launch(mut command: Command) -> Result<u32> {
+/// Run cork until it says which PID the client got. From then on, everything cork, Wine
+/// and the client print is logged, and so is the client's exit.
+fn run_launch(mut command: Command, log: LaunchLog) -> Result<u32> {
+    let log = Arc::new(log);
+    log.command(&command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
+        .inspect_err(|error| log.note(&format!("failed to start: {error}")))
         .context("Failed to start Wine")?;
-
-    // The moment we launch, start logging everything cork and Wine print, and keep a
-    // handle on the process so the client's status (and eventual exit) is tracked.
-    let log_path = std::env::temp_dir().join(format!("wall-client-{}.log", child.id()));
-    let log = Arc::new(Mutex::new(File::create(&log_path).ok()));
-    log_line(&log, &format!("-- launching {command:?} --"));
-    eprintln!("client launch: logging to {}", log_path.display());
 
     let stdout = child.stdout.take().context("No cork stdout")?;
     let error = find_error(child.stderr.take().context("No cork stderr")?, log.clone());
     let mut lines = BufReader::new(stdout).split(b'\n').map_while(Result::ok);
     while let Some(line) = lines.next() {
-        if let Some(f) = log.lock().unwrap().as_mut() {
-            let _ = f.write_all(&line);
-            let _ = f.write_all(b"\n");
-        }
+        log.output(&line);
         if let Some(pid) = String::from_utf8_lossy(&line).trim().strip_prefix("PID ") {
             let pid = pid.parse().context("Bad PID from cork")?;
-            let log = log.clone();
             std::thread::spawn(move || {
                 // The client inherits this, so keep it from filling up.
                 for line in lines {
-                    if let Some(f) = log.lock().unwrap().as_mut() {
-                        let _ = f.write_all(&line);
-                        let _ = f.write_all(b"\n");
-                    }
+                    log.output(&line);
                 }
-                let status = child.wait();
-                log_line(&log, &format!("-- client (cork PID {pid}) exited: {status:?} --"));
+                log.note(&match child.wait() {
+                    Ok(status) => format!("client (cork PID {pid}) exited: {status}"),
+                    Err(error) => format!("lost track of client (cork PID {pid}): {error}"),
+                });
             });
             return Ok(pid);
         }
     }
-    let _ = child.wait();
+    if let Ok(status) = child.wait() {
+        log.note(&format!("cork exited without a client: {status}"));
+    }
     let error = error.recv_timeout(ERROR_TIME);
     anyhow::bail!("{}", error.unwrap_or("cork failed".into()))
-}
-
-/// Append a line to a client's launch log, if the file opened.
-fn log_line(log: &Arc<Mutex<Option<File>>>, line: &str) {
-    if let Some(f) = log.lock().unwrap().as_mut() {
-        let _ = writeln!(f, "{line}");
-    }
 }
 
 /// Pick cork's error out of what it and Wine write to stderr. Reads until the end, since
 /// they'd get stuck if nobody did.
 fn find_error(
     stderr: impl Read + std::marker::Send + 'static,
-    log: Arc<Mutex<Option<File>>>,
+    log: Arc<LaunchLog>,
 ) -> mpsc::Receiver<String> {
     let (sender, error) = mpsc::channel();
     std::thread::spawn(move || {
         let mut first = None;
         // Not `lines`, which gives up at anything that isn't UTF-8.
         for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-            if let Some(f) = log.lock().unwrap().as_mut() {
-                let _ = f.write_all(&line);
-                let _ = f.write_all(b"\n");
-            }
+            log.output(&line);
             let line = String::from_utf8_lossy(&line);
             let line = line.trim();
             if let Some(error) = line.strip_prefix("Error: ") {
-                let _ = sender.send(error.to_string());
+                let _ = sender.send(log.redact(error));
             } else if first.is_none() && !line.is_empty() {
-                first = Some(line.to_string());
+                first = Some(log.redact(line));
             }
         }
         if let Some(first) = first {
@@ -275,12 +262,31 @@ fn find_error(
 
 #[cfg(test)]
 mod tests {
+    use super::log::tests::TestFolder;
     use super::*;
 
-    fn run(script: &str) -> Result<u32> {
+    const PASSWORD: &str = "made-up";
+
+    fn run_in(test: &TestFolder, script: &str) -> Result<u32> {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", script]);
-        run_launch(command)
+        command.args(["-c", script, "sh", "--password", PASSWORD]);
+        run_launch(command, LaunchLog::create(&test.folder(), PASSWORD))
+    }
+
+    /// Wait for the client to exit, and get everything that was logged.
+    fn read_log(test: &TestFolder) -> String {
+        let logs = test.logs();
+        assert_eq!(logs.len(), 1);
+        let start = Instant::now();
+        loop {
+            let text = std::fs::read(&logs[0]).unwrap();
+            let text = String::from_utf8_lossy(&text).into_owned();
+            if text.contains("exited") {
+                return text;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Far more than a pipe holds, like WINEDEBUG=+all.
@@ -288,11 +294,61 @@ mod tests {
 
     #[test]
     fn launches_despite_noise() {
-        assert_eq!(run(&format!("{NOISE} echo PID 32; {NOISE}")).unwrap(), 32);
+        let test = TestFolder::new("noise");
+        let script = format!("{NOISE} echo PID 32; {NOISE}");
+        assert_eq!(run_in(&test, &script).unwrap(), 32);
+        read_log(&test);
+    }
+
+    #[test]
+    fn keeps_reading_once_the_log_is_full() {
+        let test = TestFolder::new("full");
+        // More than the log takes, to both. The client would get stuck if nobody read it.
+        let noise = "yes 0123456789012345678901234567890123456789 | head -c 12000000";
+        let script = format!("echo PID 32; {noise}; {noise} >&2; exit 3");
+        assert_eq!(run_in(&test, &script).unwrap(), 32);
+        let text = read_log(&test);
+        assert!(text.contains("client (cork PID 32) exited: exit status: 3"));
+        assert_eq!(text.matches("too much output").count(), 1);
+        assert!(text.len() < 9_000_000);
+    }
+
+    #[test]
+    fn logs_a_launch_without_the_password() {
+        let test = TestFolder::new("password");
+        // Prints its arguments, like Wine can.
+        let script = "echo \"$@\"; echo \"got $2\"; echo PID 32; echo \"later $2\"; exit 3";
+        assert_eq!(run_in(&test, script).unwrap(), 32);
+        let text = read_log(&test);
+        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(text.contains("-- launching \"/bin/sh\""), "{text}");
+        for line in [
+            "--password <hidden>",
+            "got <hidden>",
+            "PID 32",
+            "later <hidden>",
+        ] {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in {text}");
+        }
+        assert!(text.contains("exited: exit status: 3"), "{text}");
+    }
+
+    #[test]
+    fn shows_errors_without_the_password() {
+        let test = TestFolder::new("error");
+        let error = run_in(&test, "echo \"Error: bad $2\" >&2; exit 1").unwrap_err();
+        assert_eq!(error.to_string(), "bad <hidden>");
+        assert!(read_log(&test).contains("exited without a client: exit status: 1"));
     }
 
     #[test]
     fn finds_the_error_in_the_noise() {
+        let test = TestFolder::new("errors");
+        let run = |script: &str| {
+            // They'd have the same name if they started at once.
+            std::thread::sleep(Duration::from_millis(2));
+            run_in(&test, script)
+        };
         let error = run(&format!("{NOISE} echo 'Error: no DLL' >&2; exit 1")).unwrap_err();
         assert_eq!(error.to_string(), "no DLL");
         assert_eq!(run("echo oh >&2").unwrap_err().to_string(), "oh");
