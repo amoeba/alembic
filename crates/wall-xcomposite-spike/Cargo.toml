@@ -1,0 +1,14 @@
+[package]
+name = "wall-xcomposite-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike #2: XComposite-capture an X11/Xwayland (Wine) window into pixels on Linux"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+x11rb = { version = "0.13", features = ["composite", "damage"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[workspace]
