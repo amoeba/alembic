@@ -63,6 +63,10 @@ On Linux they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see th
 
 Their characters, and how you set up the client list, are remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
 
+### The test client
+
+`--fake` replaces the whole backend. To exercise the real one (`cork relay`, window capture and input) without the game or a server, use the [test client](../testclient/README.md), a small Direct3D 9 program that runs under Wine.
+
 ### Keys
 
 | macOS           | Linux                             | Action                                     |
