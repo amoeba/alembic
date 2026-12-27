@@ -594,12 +594,16 @@ impl Wall {
                 if !client.links.is_empty() {
                     return;
                 }
-                // What's being typed stays, as it often connects again right away. The relay
-                // says if the character leaves.
                 (client.status, client.looking) = (None, false);
                 client.injecting = false;
-                if !client.open {
+                // It often connects again right away, so what's being typed stays, if the relay
+                // will say when the character leaves.
+                let in_world = |state: &ClientState| state.screen == Screen::World;
+                let (open, watched) = (client.open, client.state.as_ref().is_some_and(in_world));
+                if !open || !watched {
                     self.forget_teller(pid);
+                }
+                if !open {
                     self.chat.remove(pid);
                     // Without a relay, it could also have moved to another launcher. Then
                     // the next relay knows, and we still know whose it is.
@@ -1874,6 +1878,12 @@ mod tests {
         let text = |cx: &mut VisualTestContext| {
             wall.read_with(cx, |wall, cx| wall.line.read(cx).text().to_string())
         };
+        // The relay says who's in the world too.
+        let playing = |selected| {
+            let screen = Screen::World;
+            Event::State(1, ClientState { screen, selected, ..Default::default() })
+        };
+        handle(cx, vec![playing(Some(7))]);
         // As when a line can't be sent.
         handle(cx, vec![Event::ReportsEnded(1, 0)]);
         assert_eq!(text(cx), "@tell Bob, hey");
@@ -1881,12 +1891,7 @@ mod tests {
         assert_eq!(text(cx), "@tell Bob, hey");
         assert!(cx.debug_bounds("reply-1").is_some());
 
-        // The relay still says who's in the world.
-        let playing = |selected| {
-            let screen = Screen::World;
-            Event::State(1, ClientState { screen, selected, ..Default::default() })
-        };
-        handle(cx, vec![playing(Some(7)), Event::ReportsEnded(1, 1), playing(Some(7))]);
+        handle(cx, vec![Event::ReportsEnded(1, 1), playing(Some(7))]);
         assert_eq!(text(cx), "@tell Bob, hey");
         // Another character shouldn't answer for this one.
         handle(cx, vec![Event::State(1, ClientState::default())]);
@@ -1912,8 +1917,12 @@ mod tests {
         assert_eq!(text(cx), "@loc");
         handle(cx, vec![down()]);
         assert_eq!(text(cx), "");
-        handle(cx, up(9));
-        assert!(cx.debug_bounds("reply-1").is_none());
+        // Nor if the relay can't see who it is.
+        cx.simulate_input("@age");
+        handle(cx, vec![Event::Appeared(1), Event::ReportsStarted(1, 3), in_world()]);
+        assert_eq!(text(cx), "@age");
+        handle(cx, vec![Event::ReportsEnded(1, 3)]);
+        assert_eq!(text(cx), "");
     }
 
     #[gpui::test]
