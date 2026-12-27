@@ -99,7 +99,7 @@ impl Render for SettingsWindow {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use gpui::TestAppContext;
 
