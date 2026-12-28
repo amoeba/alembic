@@ -41,7 +41,7 @@ The sidebar lists every account on every server, plus any client that was starte
 
 This only changes the sidebar: the wall always shows every running client, and the number beside a client is its tile's. Your choices are saved in `wall.json`, next to Alembic's `state.json`.
 
-Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them. A DLL chosen in Alembic, like Decal, is still injected.
+Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them, except that turning the camera by holding the right button doesn't work properly, as the client then follows and moves the real mouse. A DLL chosen in Alembic, like Decal, is still injected.
 
 ### Fake clients
 

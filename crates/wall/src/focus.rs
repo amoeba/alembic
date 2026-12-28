@@ -9,18 +9,22 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _};
+use x11rb::protocol::Event as XEvent;
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
+};
 use x11rb::rust_connection::RustConnection;
 
 use crate::Event;
 
-/// How often to look. A change has to last from one look to the next, so that Wine has
-/// heard of it by then, and what we tell the client comes last.
+/// How often to look. We only tell of a change at a later look than the one that found it,
+/// so that Wine has heard of it by then, and what we tell the client comes last.
 const INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait if we can't.
 const RETRY: Duration = Duration::from_secs(5);
 
-/// Send `Event::Focused` when it changes, for as long as anyone listens.
+/// Send `Event::Focused` after focus moves, even if it's soon back where it was, for as
+/// long as anyone listens.
 pub fn watch(events: UnboundedSender<Event>) {
     std::thread::spawn(move || {
         let mut focused = Focused::default();
@@ -39,7 +43,13 @@ fn watch_display(events: &UnboundedSender<Event>, focused: &mut Focused) -> Resu
     let atom = |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
     let active = atom(b"_NET_ACTIVE_WINDOW")?;
     let (name, utf8) = (atom(b"_NET_WM_NAME")?, atom(b"UTF8_STRING")?);
+    let news = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    conn.change_window_attributes(root, &news)?.check()?;
     loop {
+        let mut moved = false;
+        while let Some(event) = conn.poll_for_event()? {
+            moved |= matches!(event, XEvent::PropertyNotify(e) if e.atom == active);
+        }
         // A client only gets its PID in its title a moment after it opens, so look at that
         // again too.
         let window = conn
@@ -59,7 +69,7 @@ fn watch_display(events: &UnboundedSender<Event>, focused: &mut Focused) -> Resu
             });
             client(&title?)
         });
-        if focused.changed(now) && events.unbounded_send(Event::Focused(now)).is_err() {
+        if focused.look(now, moved) && events.unbounded_send(Event::Focused(now)).is_err() {
             return Ok(());
         }
         if events.is_closed() {
@@ -73,15 +83,16 @@ fn watch_display(events: &UnboundedSender<Event>, focused: &mut Focused) -> Resu
 struct Focused {
     /// The client that had focus when we last looked.
     seen: Option<u32>,
-    /// The one we last told the launcher about.
-    told: Option<u32>,
+    /// Whether the launcher has yet to hear of a change.
+    pending: bool,
 }
 
 impl Focused {
-    /// Whether this is news, and was already so the last time.
-    fn changed(&mut self, now: Option<u32>) -> bool {
-        let lasted = std::mem::replace(&mut self.seen, now) == now;
-        lasted && std::mem::replace(&mut self.told, now) != now
+    /// Whether to tell the launcher: once nothing has changed since the last look. `moved`
+    /// is whether focus has changed since then, even if it's back by now.
+    fn look(&mut self, now: Option<u32>, moved: bool) -> bool {
+        let changed = std::mem::replace(&mut self.seen, now) != now || moved;
+        std::mem::replace(&mut self.pending, changed) && !changed
     }
 }
 
@@ -112,14 +123,22 @@ mod tests {
     }
 
     #[test]
-    fn changes_have_to_last() {
+    fn tells_once_changes_are_over() {
         let mut focused = Focused::default();
-        let mut changes = |looks: &[Option<u32>]| -> Vec<bool> {
-            looks.iter().map(|now| focused.changed(*now)).collect()
-        };
-        assert_eq!(changes(&[None, None]), [false, false]);
-        assert_eq!(changes(&[Some(1); 3]), [false, true, false]);
-        assert_eq!(changes(&[Some(2), Some(1), Some(1)]), [false; 3]);
-        assert_eq!(changes(&[None, None, None]), [false, true, false]);
+        assert!(!focused.look(None, false));
+        // It's told once.
+        assert!(!focused.look(Some(1), true));
+        assert!(focused.look(Some(1), false));
+        assert!(!focused.look(Some(1), false));
+        // Not while it's still changing.
+        assert!(!focused.look(Some(2), true));
+        assert!(!focused.look(None, true));
+        assert!(focused.look(None, false));
+        // A client had focus so briefly that we didn't see it.
+        assert!(!focused.look(None, true));
+        assert!(focused.look(None, false));
+        // The window with focus only now says which client it is.
+        assert!(!focused.look(Some(3), false));
+        assert!(focused.look(Some(3), false));
     }
 }

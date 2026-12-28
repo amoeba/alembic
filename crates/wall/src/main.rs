@@ -116,7 +116,7 @@ pub enum Event {
     Failed(String),
     /// Something that had failed with this error works again.
     Recovered(String),
-    /// Which client's own window has the keyboard now, if any.
+    /// Focus has moved. This is which client's own window has the keyboard now, if any.
     #[cfg(any(test, target_os = "linux"))]
     Focused(Option<u32>),
     /// Some client has a new frame.
@@ -781,22 +781,19 @@ impl Wall {
         (self.launch)(accounts, self.view.launch);
     }
 
-    /// Keep a client awake while its own window is in use, as if it was played here.
+    /// Keep a client awake while its own window is in use, as if it was played here. We're
+    /// told after focus moves, even if it's back in the same window.
     #[cfg(any(test, target_os = "linux"))]
     fn focus_client(&mut self, pid: Option<u32>) {
         let before = std::mem::replace(&mut self.focused, pid);
-        if before == pid {
-            return;
+        if let Some(before) = before.filter(|_| before != pid && before != self.playing) {
+            self.input.idle(before);
         }
-        if let Some(before) = before {
-            if self.playing == Some(before) {
-                // Wine has just told it that it's inactive.
-                self.input.wake(before);
-            } else {
-                self.input.idle(before);
-            }
+        // Wine may have just told either that it's inactive.
+        if let Some(playing) = self.playing {
+            self.input.wake(playing);
         }
-        if let Some(pid) = pid {
+        if let Some(pid) = pid.filter(|_| pid != self.playing) {
             self.input.wake(pid);
         }
     }
@@ -1583,15 +1580,17 @@ mod tests {
             wall.update(cx, |wall, _| wall.handle(event));
             log.borrow().clone()
         };
+        // Client 1 is played here, so it has to stay awake too.
+        let both = [&wake[..], &wake[..]].concat();
         assert_eq!(sent(Event::Appeared(2)), idle);
-        assert_eq!(sent(Event::Focused(Some(2))), wake);
-        assert!(sent(Event::Focused(Some(2))).is_empty());
-        assert_eq!(sent(Event::Focused(None)), idle);
+        assert_eq!(sent(Event::Focused(Some(2))), both);
+        assert_eq!(sent(Event::Focused(None)), [&idle[..], &wake[..]].concat());
         // Its window can have focus before we know it.
-        assert_eq!(sent(Event::Focused(Some(3))), wake);
+        assert_eq!(sent(Event::Focused(Some(3))), both);
         assert_eq!(sent(Event::Appeared(3)), wake);
-        // One that's played here stays awake when its own window loses focus.
         assert_eq!(sent(Event::Focused(Some(1))), [&idle[..], &wake[..]].concat());
+        // Its own window losing focus doesn't matter, even if it only had it for a moment.
+        assert_eq!(sent(Event::Focused(None)), wake);
         assert_eq!(sent(Event::Focused(None)), wake);
     }
 
