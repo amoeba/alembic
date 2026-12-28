@@ -111,7 +111,10 @@ impl Backend {
             relay: None,
         }));
         #[cfg(target_os = "linux")]
-        crate::focus::watch(events.clone());
+        {
+            crate::focus::watch(events.clone());
+            crate::stacking::watch();
+        }
         let capture = OnceCell::new();
         Ok(Self {
             send: Box::new({

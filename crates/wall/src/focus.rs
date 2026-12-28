@@ -58,17 +58,7 @@ fn watch_display(events: &UnboundedSender<Event>, focused: &mut Focused) -> Resu
             .value32()
             .and_then(|mut windows| windows.next())
             .filter(|window| *window != x11rb::NONE);
-        let now = window.and_then(|window| {
-            let title = title(&conn, window, name, utf8).or_else(|| {
-                title(
-                    &conn,
-                    window,
-                    AtomEnum::WM_NAME.into(),
-                    AtomEnum::STRING.into(),
-                )
-            });
-            client(&title?)
-        });
+        let now = window.and_then(|window| client_of(&conn, window, name, utf8));
         if focused.look(now, moved) && events.unbounded_send(Event::Focused(now)).is_err() {
             return Ok(());
         }
@@ -94,6 +84,14 @@ impl Focused {
         let changed = std::mem::replace(&mut self.seen, now) != now || moved;
         std::mem::replace(&mut self.pending, changed) && !changed
     }
+}
+
+/// The PID of the client that a window belongs to, if any. `name` and `utf8` are the atoms
+/// `_NET_WM_NAME` and `UTF8_STRING`.
+pub fn client_of(conn: &RustConnection, window: u32, name: Atom, utf8: Atom) -> Option<u32> {
+    let (old_name, string) = (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into());
+    let title = title(conn, window, name, utf8).or_else(|| title(conn, window, old_name, string));
+    client(&title?)
 }
 
 /// None if it has none, or has closed since.
