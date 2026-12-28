@@ -559,7 +559,7 @@ impl Panes {
                 .on_click(move |_, _, _| (sources.ask_to_record)())
                 .into_any_element(),
             muted(
-                "Turn on Alembic, or your terminal if you started it from one, in System Settings → Privacy & Security → Screen Recording. macOS may then ask you to reopen it.",
+                "Turn on Alembic in System Settings → Privacy & Security → Screen Recording. If it isn't listed there, turn on the terminal you started it from. macOS may then ask you to reopen it.",
             ),
         ]
     }
