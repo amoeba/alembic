@@ -101,8 +101,8 @@ jobs:
       - name: Lint xtask
         run: cargo clippy --package xtask --all-targets -- -D warnings
 
-      - name: Test xtask
-        run: cargo test --package xtask
+      - name: Run tests of xtask and libalembic
+        run: cargo test --package xtask --package libalembic
 
       - name: Verify cargo xtask install
         shell: bash

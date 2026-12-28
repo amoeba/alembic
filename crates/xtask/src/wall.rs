@@ -16,17 +16,26 @@ pub const NAME: &str = "Alembic";
 /// the DLL up to date first, as wall uses whichever it finds.
 pub fn run(program: &Path, args: &[OsString]) -> Result<()> {
     if needs_cork(program, args) {
-        build::build(&[Package::Cork, Package::Dll], is_release(program), &[])
-            .context("Can't build cork and dll. To try wall without them, pass --fake")?;
+        let program = std::path::absolute(program)?;
+        // Wall looks for them in the target directory it's in itself.
+        let target_dir = program.ancestors().nth(2);
+        build::build(
+            &[Package::Cork, Package::Dll],
+            is_release(&program),
+            target_dir,
+            &[],
+        )
+        .context("Can't build cork and dll. To try wall without them, pass --fake")?;
     }
     replace_with(Command::new(program).args(args))
 }
 
-/// A build of wall, in its own workspace.
-pub fn cargo_build() -> Command {
+/// A release build of wall, in its own workspace.
+pub fn cargo_build(target_dir: &Path) -> Command {
     let mut cmd = cargo();
     cmd.current_dir(workspace_root().join("crates/wall"))
-        .args(["build", "--locked", "--release"]);
+        .args(["build", "--locked", "--release", "--target-dir"])
+        .arg(target_dir);
     cmd
 }
 

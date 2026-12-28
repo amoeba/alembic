@@ -3,7 +3,8 @@
 target-dir = "../../target"
 
 # Here `cargo run` builds cork and the DLL before it starts wall. They're in the main
-# workspace, so Cargo doesn't know that wall needs them.
+# workspace, so Cargo doesn't know that wall needs them. Only works from crates/wall itself,
+# not from a folder in it.
 [target.'cfg(unix)']
 runner = "cargo xtask run"
 

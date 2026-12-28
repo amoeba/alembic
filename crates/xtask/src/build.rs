@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::process::Command;
+use std::path::Path;
 
 use anyhow::Result;
 use clap::ValueEnum;
@@ -36,8 +36,14 @@ impl Package {
     }
 }
 
-/// Build the given packages, or all that are released if none are given.
-pub fn build(packages: &[Package], release: bool, args: &[OsString]) -> Result<()> {
+/// Build the given packages, or all that are released if none are given. They go in
+/// Cargo's usual target directory unless another is given.
+pub fn build(
+    packages: &[Package],
+    release: bool,
+    target_dir: Option<&Path>,
+    args: &[OsString],
+) -> Result<()> {
     let packages = if packages.is_empty() {
         Package::RELEASED
     } else {
@@ -45,29 +51,31 @@ pub fn build(packages: &[Package], release: bool, args: &[OsString]) -> Result<(
     };
     let (win32, native): (Vec<Package>, Vec<Package>) =
         packages.iter().partition(|package| package.is_win32());
+    let cargo_build = |packages: &[Package]| {
+        let mut cmd = cargo();
+        cmd.arg("build");
+        for package in packages {
+            cmd.args(["--package", package.name()]);
+        }
+        if release {
+            cmd.arg("--release");
+        }
+        if let Some(dir) = target_dir {
+            cmd.arg("--target-dir").arg(dir);
+        }
+        cmd.args(args);
+        cmd
+    };
 
     if !win32.is_empty() {
         println!("Building 32-bit Windows components ({})...", win32::TARGET);
-        let mut cmd = cargo_build(&win32, release, args);
+        let mut cmd = cargo_build(&win32);
         win32::configure(&mut cmd)?;
         run(&mut cmd)?;
     }
     if !native.is_empty() {
         println!("Building native components...");
-        run(&mut cargo_build(&native, release, args))?;
+        run(&mut cargo_build(&native))?;
     }
     Ok(())
-}
-
-fn cargo_build(packages: &[Package], release: bool, args: &[OsString]) -> Command {
-    let mut cmd = cargo();
-    cmd.arg("build");
-    for package in packages {
-        cmd.args(["--package", package.name()]);
-    }
-    if release {
-        cmd.arg("--release");
-    }
-    cmd.args(args);
-    cmd
 }

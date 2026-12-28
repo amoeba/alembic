@@ -18,9 +18,11 @@ pub fn dist(dir: Option<PathBuf>) -> Result<()> {
     };
     fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
 
-    build::build(Package::RELEASED, true, &[])?;
-    let native = root.join("target/release");
-    let win32 = root.join("target").join(win32::TARGET).join("release");
+    // Given to each build, so that these are the files copied, whatever Cargo is set to use.
+    let target_dir = root.join("target");
+    build::build(Package::RELEASED, true, Some(&target_dir), &[])?;
+    let native = target_dir.join("release");
+    let win32 = target_dir.join(win32::TARGET).join("release");
     for name in ["desktop", "alembic"] {
         let name = format!("{name}{EXE_SUFFIX}");
         install_file(&native.join(&name), &dir.join(&name))?;
@@ -34,7 +36,7 @@ pub fn dist(dir: Option<PathBuf>) -> Result<()> {
     // matter there. So it's built once that has been copied, and gets another name.
     if cfg!(unix) {
         println!("Building wall...");
-        run(&mut wall::cargo_build())?;
+        run(&mut wall::cargo_build(&target_dir))?;
         install_file(&native.join(wall::NAME), &dir.join("alembic-wall"))?;
     }
 

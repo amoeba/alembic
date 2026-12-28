@@ -74,7 +74,7 @@ fn main() -> Result<()> {
             packages,
             release,
             args,
-        } => build::build(&packages, release, &args),
+        } => build::build(&packages, release, None, &args),
         Task::Dist { dir } => dist::dist(dir),
         Task::Run { program, args } => wall::run(&program, &args),
     }

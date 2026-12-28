@@ -15,6 +15,8 @@ cargo run --release
 
 This also builds cork and Alembic's DLL, which are in the main workspace, and stops if it can't. `cargo build` doesn't, so if you start the program yourself, run `cargo xtask build -p cork -p dll` first, with `--release` if wall is a release build.
 
+On macOS, wall (`Alembic`) and the command line (`alembic`) have the same file name, as case doesn't matter there. Both are built in `target/debug` or `target/release`, so whichever was built last replaces the other.
+
 Set `WALL_LOG=1` to log events, frame rate and delay. `WALL_LOG=input` also logs every click, key and other input sent to a client, with positions in the client's own pixels. That includes anything you type, even passwords. The [test client](../testclient/README.md#checking-input) prints what it gets in the same words.
 
 What each client you launch prints, and when its output ends, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.
