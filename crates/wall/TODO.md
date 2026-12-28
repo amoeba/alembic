@@ -51,8 +51,6 @@ Still to decide: whether macOS should have them in the title bar too.
 - [ ] Hovering over a picked account in the sidebar hides that it's picked.
 - [ ] A client with Alembic's DLL but started without the launcher exits within about 5
       seconds. Cause unknown.
-- [ ] Building `cork` and `dll` with the current MinGW needs a workaround for unwinding.
-      Find a proper fix.
 - [ ] Alembic has no app icon.
 
 ### Known limits on X11

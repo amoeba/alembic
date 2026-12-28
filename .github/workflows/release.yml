@@ -24,22 +24,8 @@ jobs:
       - name: Add 32-bit Windows target
         run: rustup target add i686-pc-windows-msvc
 
-      - name: Install cargo-make
-        run: cargo install --locked cargo-make
-
       - name: Build release
-        run: cargo make build --profile release
-
-      - name: Create release directory
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path "release" -Force
-          Copy-Item "target/release/desktop.exe" "release/"
-          Copy-Item "target/release/cli.exe" "release/"
-          Copy-Item "target/i686-pc-windows-msvc/release/cork.exe" "release/"
-          Copy-Item "target/i686-pc-windows-msvc/release/alembic.dll" "release/"
-          Copy-Item "README.md" "release/"
-          Copy-Item "LICENSE" "release/"
+        run: cargo xtask dist --dir release
 
       - name: Create Windows archive
         shell: pwsh
@@ -64,16 +50,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release
-        run: cargo build --release --verbose -p desktop -p cli
+      - name: Install MinGW
+        run: brew install mingw-w64
 
-      - name: Create release directory
-        run: |
-          mkdir -p release
-          cp target/release/desktop release/
-          cp target/release/cli release/
-          cp README.md release/
-          cp LICENSE release/
+      - name: Build release
+        run: cargo xtask dist --dir release
 
       - name: Create macOS archive
         run: |
@@ -99,16 +80,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release
-        run: cargo build --release --verbose -p desktop -p cli
-
-      - name: Create release directory
+      - name: Install MinGW and libraries
         run: |
-          mkdir -p release
-          cp target/release/desktop release/
-          cp target/release/cli release/
-          cp README.md release/
-          cp LICENSE release/
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-i686 libfontconfig-dev libwayland-dev libxcb1-dev libxkbcommon-x11-dev
+
+      - name: Build release
+        run: cargo xtask dist --dir release
 
       - name: Create Linux archive
         run: |
