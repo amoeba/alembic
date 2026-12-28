@@ -23,7 +23,7 @@ What each client you launch prints, and when its output ends, is logged to `wall
 
 ### Setting up
 
-The wizard goes through the game client, permission to record the screen, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…**, or change the same things in **Settings**.
+The wizard goes through the game client, permission to record the screen on macOS, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…** on macOS, or change the same things in **Settings**. That's in the **Alembic** menu on macOS. On Linux, click the gear in the title bar, or in the status bar if your desktop draws the title bar or you're in fullscreen.
 
 It looks for `acclient.exe` in:
 
@@ -51,7 +51,7 @@ Right-click for more:
 
 Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them, except that turning the camera by holding the right button doesn't work properly, as the client then follows and moves the real mouse. A DLL chosen in Alembic, like Decal, is still injected.
 
-On Linux, **Graphics** is what draws the game in clients you launch:
+On Linux, **Graphics**, under **Game Client** in **Settings**, is what draws the game in clients you launch:
 
 - **Automatic** follows any `d3d9` override you set in Wine or in the client's launch settings. If there's none, it uses DXVK if that's installed in the Wine prefix, as Lutris does by default, and otherwise Wine's own Direct3D. If DXVK is installed but doesn't work on your GPU, choose **Wine**.
 - **DXVK** always uses DXVK. It has to be installed in the prefix already, as Alembic doesn't install it, and your GPU needs a 32-bit Vulkan driver.
@@ -86,7 +86,9 @@ How you set up the client list is remembered only until you quit. The clients ar
 | `⌘[` and `⌘]`   | `Ctrl+Alt+[` and `Ctrl+Alt+]`     | Previous and next client                   |
 | `⌘W`            | `Ctrl+Alt+W`                      | Close the client being played              |
 | `⌘L`            | `Ctrl+Alt+L`                      | Launch the accounts you've picked          |
-| `⌘,`            |                                   | Settings                                   |
+| `⌘,`            | `Ctrl+Alt+,`                      | Settings                                   |
+
+`⌘W` closes Settings when that's in front. On Linux, `Ctrl+Alt+W` does.
 
 **All Clients** also goes back to the wall, and **Vitals** and **Chat** beside it open [those](#vitals-coordinates-and-chat). They're in the title bar on Linux, and in the status bar on macOS and in fullscreen.
 

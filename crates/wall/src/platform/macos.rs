@@ -14,6 +14,10 @@ use crate::menu;
 /// The shortcuts to show in the status bar.
 pub const PLAYING_HINT: &str = "⌘E wall   ⌘[ ⌘] switch";
 pub const WALL_HINT: &str = "⌘1–9 play";
+pub const SETTINGS_KEYS: &str = "⌘,";
+
+/// What the desktop knows our windows by, which macOS doesn't need.
+pub const APP_ID: &str = "alembic-wall";
 
 /// The native window handle the input watcher needs.
 pub type NativeView = Retained<NSView>;

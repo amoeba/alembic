@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::LaunchOptions;
 use crate::context_menu::Target;
 use crate::graphics::Graphics;
+use crate::platform::SETTINGS_KEYS;
 use crate::ui::{ACCENT, CHOSEN, HOVER, MUTED, pill};
 use crate::{Client, SIDEBAR, STATUS_BAR, Wall};
 
@@ -76,6 +77,14 @@ impl View {
         Self {
             path: Some(path.into()),
             ..view
+        }
+    }
+
+    /// Launch clients with this from now on.
+    pub fn choose_graphics(&mut self, graphics: Graphics) {
+        if self.launch.graphics != graphics {
+            self.launch.graphics = graphics;
+            self.save();
         }
     }
 
@@ -309,9 +318,11 @@ impl Wall {
                     .children(list)
                     .when(empty, |list| {
                         let text = match self.view.show {
-                            Show::Running => "No clients are running.",
-                            Show::Stopped => "Every account is running.",
-                            Show::All => "No accounts yet. Add one in Settings (⌘,).",
+                            Show::Running => "No clients are running.".into(),
+                            Show::Stopped => "Every account is running.".into(),
+                            Show::All => {
+                                format!("No accounts yet. Add one in Settings ({SETTINGS_KEYS}).")
+                            }
                         };
                         list.child(div().pt_3().px_2().text_color(rgb(MUTED)).child(text))
                     }),
@@ -319,9 +330,6 @@ impl Wall {
             // Nothing can be picked while only running clients are listed.
             .when(self.view.show != Show::Running, |sidebar| {
                 sidebar
-                    .when(cfg!(target_os = "linux"), |sidebar| {
-                        sidebar.child(self.graphics_choice(cx))
-                    })
                     .child(self.relay_choice(cx))
                     .child(self.launch_button(cx))
             })
@@ -539,32 +547,6 @@ impl Wall {
         entries.iter().any(|e| e.account == Some(i) && e.pid.is_none())
     }
 
-    fn graphics_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let choice = |label: &'static str, graphics: Graphics| {
-            let chosen = self.view.launch.graphics == graphics;
-            pill(("graphics", graphics as usize), chosen)
-                .child(label)
-                .on_click(cx.listener(move |wall, _, _, cx| {
-                    wall.set_view(|view| view.launch.graphics = graphics, cx);
-                }))
-        };
-        div()
-            .flex_none()
-            .mx_3()
-            .mt_2()
-            .px_2()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_xs()
-            .child(div().text_color(rgb(MUTED)).child("Graphics"))
-            .child(div().flex().gap_1().children([
-                choice("Automatic", Graphics::Automatic),
-                choice("DXVK", Graphics::Dxvk),
-                choice("Wine", Graphics::Wine),
-            ]))
-    }
-
     fn relay_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let without = self.view.launch.without_relay;
         div()
@@ -683,6 +665,7 @@ mod tests {
     use super::*;
     use crate::backend::Backend;
     use crate::capture::Frames;
+    use crate::config::Config;
     use crate::{CloseClient, Event, LaunchPicked, ShowWall, fake};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -712,9 +695,7 @@ mod tests {
                     let names = accounts.into_iter().map(|(s, a)| (s.name, a.username));
                     launched.borrow_mut().extend(names);
                     assert!(options.without_relay);
-                    if cfg!(target_os = "linux") {
-                        assert_eq!(options.graphics, Graphics::Wine);
-                    }
+                    assert_eq!(options.graphics, Graphics::Wine);
                 }
             }),
         };
@@ -751,9 +732,10 @@ mod tests {
         click(cx, "heading-0");
         assert!(cx.debug_bounds("account-1").is_none());
         click(cx, "account-13");
-        if cfg!(target_os = "linux") {
-            click(cx, "graphics-2");
-        }
+        // As Settings does.
+        cx.update(|_, cx| {
+            Config::shared(cx).update(cx, |config, cx| config.choose_graphics(Graphics::Wine, cx))
+        });
         click(cx, "without-relay");
         click(cx, "launch");
         assert_eq!(

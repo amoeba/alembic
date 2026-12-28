@@ -248,8 +248,7 @@ mod tests {
     use gpui::{TestAppContext, size};
 
     use super::*;
-    #[cfg(target_os = "macos")]
-    use crate::menu;
+    use crate::platform;
 
     #[gpui::test]
     fn keeps_the_cursor_in_sight(cx: &mut TestAppContext) {
@@ -274,12 +273,9 @@ mod tests {
         assert!(cursor(cx) > px(150.0));
     }
 
-    // These edits are driven by the macOS menu bar's key bindings (menu::init), which
-    // don't exist on Linux yet.
-    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn edits_text(cx: &mut TestAppContext) {
-        cx.update(menu::init);
+        cx.update(platform::init_menu);
         let (field, cx) = cx.add_window_view(|window, cx| {
             let field = TextField::new("", cx);
             field.focus(window, cx);
@@ -295,19 +291,19 @@ mod tests {
         cx.simulate_input("!");
         assert_eq!(text(cx), "bc!");
 
-        cx.simulate_keystrokes("cmd-a cmd-c cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-c secondary-x");
         assert_eq!(text(cx), "");
-        cx.simulate_keystrokes("cmd-v cmd-v");
+        cx.simulate_keystrokes("secondary-v secondary-v");
         assert_eq!(text(cx), "bc!bc!");
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("z");
         assert_eq!(text(cx), "z");
 
         // A secret can be replaced, but not copied.
         field.update(cx, |field, _| field.secret = true);
-        cx.simulate_keystrokes("cmd-a cmd-c cmd-x");
+        cx.simulate_keystrokes("secondary-a secondary-c secondary-x");
         assert_eq!(text(cx), "z");
-        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_keystrokes("secondary-v");
         assert_eq!(text(cx), "bc!");
     }
 }
