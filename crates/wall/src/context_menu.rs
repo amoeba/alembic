@@ -8,7 +8,7 @@ use gpui::{
 use crate::Wall;
 use crate::backend::LaunchOptions;
 use crate::pages::{Page, RECALLS};
-use crate::ui::{BAD, BORDER, HOVER};
+use crate::ui::{BAD, BORDER, HOVER, MUTED};
 
 /// What was clicked.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +23,9 @@ pub struct Menu {
     target: Target,
     /// Where in the window.
     at: Point<Pixels>,
+    /// What it offered when it was opened, in groups. These stay where they are while it's
+    /// open, so that nothing else moves under the pointer.
+    groups: Vec<Vec<Item>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,10 +43,15 @@ type Item = (SharedString, Action);
 
 impl Wall {
     pub fn open_menu(&mut self, target: Target, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.playing.is_some() {
+            // It's zooming in, and is about to cover this and take its input.
+            return;
+        }
         self.view_open = false;
         self.menu = Some(Menu {
             target,
             at: event.position,
+            groups: self.menu_items(target),
         });
         cx.notify();
     }
@@ -111,9 +119,17 @@ impl Wall {
         }
     }
 
-    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
-        self.menu = None;
-        match action {
+    /// Do what was chosen, unless it can't be done any more.
+    fn choose(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        cx.notify();
+        let now = self.menu_items(menu.target);
+        if !now.iter().flatten().any(|now| now == item) {
+            return;
+        }
+        match item.1 {
             Action::Play(pid) => self.play(Some(pid)),
             Action::Chat(pid) => {
                 self.show(Page::Chat);
@@ -130,15 +146,15 @@ impl Wall {
             }
             Action::Pick(i) => self.toggle_picked(i),
         }
-        cx.notify();
     }
 
     /// The menu that's open, over everything else.
     pub fn context_menu(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let menu = self.menu.as_ref()?;
         let at = menu.at;
-        let groups = self.menu_items(menu.target);
-        if groups.is_empty() {
+        let groups = menu.groups.clone();
+        let now: Vec<Item> = self.menu_items(menu.target).into_iter().flatten().collect();
+        if now.is_empty() {
             // It's gone.
             self.menu = None;
             return None;
@@ -149,7 +165,8 @@ impl Wall {
             if i > 0 {
                 rows.push(div().my_1().h(px(1.0)).bg(rgb(BORDER)).into_any_element());
             }
-            for (label, action) in group {
+            for item in group {
+                let label = item.0.clone();
                 let row = div()
                     .id(("menu-item", n))
                     .debug_selector({
@@ -159,13 +176,18 @@ impl Wall {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .cursor_pointer()
-                    .hover(|row| row.bg(rgb(HOVER)))
-                    .when(matches!(action, Action::Close(_)), |row| {
+                    .when(matches!(item.1, Action::Close(_)), |row| {
                         row.text_color(rgb(BAD))
                     })
                     .child(label)
-                    .on_click(cx.listener(move |wall, _, _, cx| wall.act(action, cx)));
+                    .map(|row| {
+                        if !now.contains(&item) {
+                            return row.text_color(rgb(MUTED));
+                        }
+                        row.cursor_pointer()
+                            .hover(|row| row.bg(rgb(HOVER)))
+                            .on_click(cx.listener(move |wall, _, _, cx| wall.choose(&item, cx)))
+                    });
                 rows.push(row.into_any_element());
                 n += 1;
             }
@@ -344,6 +366,88 @@ mod tests {
         cx.run_until_parked();
         pick(cx, "tile-7", "menu-Play");
         wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(7)));
+    }
+
+    /// A client whose character is in the world.
+    fn in_world(wall: &Entity<Wall>, cx: &mut VisualTestContext) {
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Appeared(7));
+            wall.handle(Event::ReportsStarted(7, 1));
+            wall.handle(Event::Report(7, Report::Status(Some(Status::default()))));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn stays_put_when_the_client_changes(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        in_world(&wall, cx);
+        press(cx, "tile-7", MouseButton::Right);
+        let close = cx.debug_bounds("menu-Close Client");
+        let recall = cx.debug_bounds("menu-Recall to Marketplace");
+        let recall = recall.unwrap().center();
+        cx.simulate_mouse_down(recall, MouseButton::Left, Modifiers::default());
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(7, Report::Status(None)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(recall, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(log.borrow().is_empty());
+        assert_eq!(cx.debug_bounds("menu-Close Client"), close);
+        // The rest still works.
+        press(cx, "menu-Close Client", MouseButton::Left);
+        assert_eq!(*log.borrow(), ["close 7"]);
+    }
+
+    #[gpui::test]
+    fn does_only_what_can_still_be_done(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        in_world(&wall, cx);
+        press(cx, "tile-7", MouseButton::Right);
+        wall.update(cx, |wall, cx| {
+            // Before it's drawn again.
+            wall.handle(Event::Report(7, Report::Status(None)));
+            wall.choose(
+                &("Recall to House".into(), Action::Type(7, "@house recall")),
+                cx,
+            );
+            assert!(wall.menu.is_none());
+        });
+        assert!(log.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn goes_away_with_what_is_under_it(cx: &mut TestAppContext) {
+        let (wall, _, cx) = open(cx);
+        in_world(&wall, cx);
+        press(cx, "tile-7", MouseButton::Right);
+        wall.update(cx, |wall, cx| {
+            wall.show(Page::Vitals);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu").is_none());
+
+        press(cx, "account-1", MouseButton::Right);
+        assert!(cx.debug_bounds("context-menu").is_some());
+        wall.update_in(cx, |wall, window, cx| {
+            wall.open_setup(window, cx);
+            assert!(wall.menu.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn does_not_open_over_a_client_being_played(cx: &mut TestAppContext) {
+        let (wall, _, cx) = open(cx);
+        in_world(&wall, cx);
+        wall.update(cx, |wall, cx| {
+            wall.play(Some(7));
+            wall.open_menu(Target::Account(1), &MouseDownEvent::default(), cx);
+            assert!(wall.menu.is_none());
+        });
     }
 
     #[gpui::test]

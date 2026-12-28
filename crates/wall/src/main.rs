@@ -691,6 +691,8 @@ impl Wall {
 
     /// Play a client, or go back to the wall.
     fn play(&mut self, pid: Option<u32>) {
+        // Every change of page comes through here too, even with nothing being played.
+        self.menu = None;
         if self.playing == pid {
             return;
         }
@@ -709,7 +711,6 @@ impl Wall {
             self.page = Page::Clients;
         }
         self.view_open = false;
-        self.menu = None;
         self.stats = Stats::default();
         self.input.play(pid);
         if let Some(before) = before.filter(|_| before == self.focused) {
