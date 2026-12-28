@@ -1065,8 +1065,8 @@ mod tests {
                 selected_dll: None,
             })
         };
-        let default = std::env::home_dir().unwrap().join(".wine");
         let by_hand = wine(LaunchCommand::new("wine"));
+        let default = by_hand.wine_prefix().unwrap();
         let default = LaunchCommand::new("wine").env("WINEPREFIX", default.display().to_string());
         assert!(by_hand.is_same(&wine(default)));
         assert!(!by_hand.is_same(&wine(LaunchCommand::new("wine").env("WINEPREFIX", "/a"))));

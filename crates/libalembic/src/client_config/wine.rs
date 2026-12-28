@@ -4,6 +4,7 @@ use crate::validation::{
     ValidationResult, is_windows_path, validate_native_path, validate_wine_path,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,9 +74,17 @@ impl ClientConfig for WineClientConfig {
 }
 
 impl WineClientConfig {
-    /// The Wine prefix that this runs in, which is Wine's default if it isn't set.
+    /// The Wine prefix that this runs in. If it isn't set, that's the one in our own
+    /// environment, which Wine inherits, or else Wine's default.
     pub fn prefix(&self) -> PathBuf {
-        match self.launch_command.env.get("WINEPREFIX") {
+        self.prefix_or(std::env::var_os("WINEPREFIX"))
+    }
+
+    fn prefix_or(&self, inherited: Option<OsString>) -> PathBuf {
+        if let Some(prefix) = self.launch_command.env.get("WINEPREFIX") {
+            return prefix.into();
+        }
+        match inherited.filter(|prefix| !prefix.is_empty()) {
             Some(prefix) => prefix.into(),
             None => std::env::home_dir().unwrap_or_default().join(".wine"),
         }
@@ -99,5 +108,28 @@ impl WineClientConfig {
 impl std::fmt::Display for WineClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         ClientConfig::fmt_display(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_prefix_that_wine_will_use() {
+        let mut client = WineClientConfig {
+            name: "A".into(),
+            client_path: r"C:\AC\acclient.exe".into(),
+            launch_command: LaunchCommand::new("wine"),
+            dlls: vec![],
+            selected_dll: None,
+        };
+        let default = std::env::home_dir().unwrap().join(".wine");
+        assert_eq!(client.prefix_or(None), default);
+        assert_eq!(client.prefix_or(Some("".into())), default);
+        assert_eq!(client.prefix_or(Some("/ours".into())), Path::new("/ours"));
+
+        client.launch_command = client.launch_command.env("WINEPREFIX", "/its");
+        assert_eq!(client.prefix_or(Some("/ours".into())), Path::new("/its"));
     }
 }

@@ -7,6 +7,7 @@ mod config;
 mod fake;
 #[cfg(target_os = "linux")]
 mod focus;
+mod graphics;
 mod http;
 mod input;
 mod link;

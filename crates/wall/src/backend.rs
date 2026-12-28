@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Event;
 use crate::capture::{self, Frames};
+use crate::graphics::Graphics;
 use crate::link::{self, Links};
 use crate::message::Message;
 use crate::wine::{self, Relay, RelayStatus};
@@ -21,6 +22,8 @@ use crate::wine::{self, Relay, RelayStatus};
 pub struct LaunchOptions {
     /// Leave out Alembic's DLL, to see what they do without it.
     pub without_relay: bool,
+    /// Only used on Linux.
+    pub graphics: Graphics,
 }
 
 pub type Send = Box<dyn Fn(Message)>;
@@ -127,7 +130,8 @@ impl Backend {
                     let (address, live) = (current.links.address, current.links.live.clone());
                     // Without an address, it has nothing to report to.
                     let address = (!options.without_relay).then_some(address);
-                    wine::launch(client, address, live, accounts, events.clone());
+                    let graphics = options.graphics;
+                    wine::launch(client, address, graphics, live, accounts, events.clone());
                 }
             }),
             inject: Box::new({
