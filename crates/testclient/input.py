@@ -105,16 +105,18 @@ def is_focus(line):
     return line.endswith(("active", "focus"))
 
 
+close = f"input {pid} close"
+if close not in client.lines:
+    sys.exit("FAILED: it didn't get 'close'")
+# Closing its window can take its focus too, after everything we sent.
+got = client.lines[: client.lines.index(close) + 1]
 expected = [f"input {pid} {words}" for *_, words in STEPS]
-got = [line for line in client.lines if line.startswith("input ")]
-for line in filter(is_focus, expected):
-    if line not in got:
-        sys.exit(f"FAILED: sent {line!r}, but it didn't arrive")
-expected = [line for line in expected if not is_focus(line)]
-got = [line for line in got if not is_focus(line)]
-for sent, arrived in zip(expected, got + ["nothing"] * len(expected)):
-    if sent != arrived:
-        sys.exit(f"FAILED: sent {sent!r}, but it got {arrived!r}")
-if len(got) > len(expected):
-    sys.exit(f"FAILED: it also got {got[len(expected)]!r}")
+for line in got:
+    if expected and line == expected[0]:
+        expected.pop(0)
+    elif line.startswith("input ") and not is_focus(line):
+        sent = expected[0] if expected else "nothing"
+        sys.exit(f"FAILED: sent {sent!r}, but it got {line!r}")
+if expected:
+    sys.exit(f"FAILED: sent {expected[0]!r}, but it didn't arrive")
 print(f"All {len(STEPS)} messages arrived as they were sent")
