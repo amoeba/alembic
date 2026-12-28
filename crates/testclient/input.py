@@ -1,5 +1,5 @@
 """Sends a test client every kind of input through cork's relay, and checks that it arrives.
-See the README.
+See the README. Keep the mouse off the client's window meanwhile, as it prints that too.
 """
 
 import os
@@ -100,10 +100,21 @@ wait(lambda: f"gone {pid}" in relay.lines, "closing")
 relay.process.stdin.close()
 client.process.wait(10)
 
+def is_focus(line):
+    # Windows sends it these itself too, such as when another window is clicked.
+    return line.endswith(("active", "focus"))
+
+
 expected = [f"input {pid} {words}" for *_, words in STEPS]
-# Closing its window can take its focus too, after everything we sent.
-got = [line for line in client.lines if line.startswith("input ")][: len(expected)]
+got = [line for line in client.lines if line.startswith("input ")]
+for line in filter(is_focus, expected):
+    if line not in got:
+        sys.exit(f"FAILED: sent {line!r}, but it didn't arrive")
+expected = [line for line in expected if not is_focus(line)]
+got = [line for line in got if not is_focus(line)]
 for sent, arrived in zip(expected, got + ["nothing"] * len(expected)):
     if sent != arrived:
         sys.exit(f"FAILED: sent {sent!r}, but it got {arrived!r}")
-print(f"All {len(expected)} messages arrived as they were sent")
+if len(got) > len(expected):
+    sys.exit(f"FAILED: it also got {got[len(expected)]!r}")
+print(f"All {len(STEPS)} messages arrived as they were sent")

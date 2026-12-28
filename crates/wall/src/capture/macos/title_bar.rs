@@ -13,8 +13,9 @@ use objc2_screen_capture_kit::SCWindow;
 
 const OLD: f64 = 28.0;
 const NEW: f64 = 32.0;
-/// The first version of macOS with the new ones.
-const NEW_SYSTEM: isize = 26;
+/// The first version of macOS with the new ones is 26, which followed 15. But it says it's
+/// 16 if we're built with an older SDK.
+const NEW_SYSTEM: isize = 16;
 /// The last SDK that keeps the old ones. The next was 26, but it's anything above this
 /// that counts.
 const OLD_SDK: u32 = 15;
