@@ -43,6 +43,12 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// before the GPU is done, and the last frame has to be a finished one.
 const SETTLE_TIME: Duration = Duration::from_millis(30);
 
+/// Whether the last copy was started late enough to have all of what was last drawn. It
+/// isn't enough that it was drawn a while ago: copying can be held up for longer.
+fn settled(drawn: Instant, copied: Option<Instant>) -> bool {
+    copied.is_some_and(|copied| copied >= drawn + SETTLE_TIME)
+}
+
 /// A captured client tile: its client-area size (for layout) and, once capture
 /// is running, the interop surface the UI paints plus when it last presented.
 pub struct Captured {
@@ -332,6 +338,8 @@ fn capture_loop(
     let mut pending_rebind = true;
     let mut pace = Pace::new(Instant::now());
     let mut drawn = Instant::now();
+    // When the last copy was started.
+    let mut copied = None;
 
     while !stop.load(Ordering::Relaxed) {
         let mut reconfigured = false;
@@ -390,7 +398,7 @@ fn capture_loop(
             }
         }
         let b = bound.as_mut().unwrap();
-        if b.shown && drawn.elapsed() > SETTLE_TIME {
+        if b.shown && settled(drawn, copied) {
             std::thread::sleep(pace.wait(Instant::now()));
             continue;
         }
@@ -403,9 +411,11 @@ fn capture_loop(
             }
             Err(error) => bail!("acquire slot: {error}"),
         };
+        let started = Instant::now();
         let dst = b.target.texture(&slot).context("slot texture")?;
         let cmd = copy.encode(&engine.device, &b.src_view, &b.crop, &dst, b.slot_size);
         b.target.present(slot, [cmd]).context("present")?;
+        copied = Some(started);
         last_frame.store(now().to_bits(), Ordering::Relaxed);
         if !b.shown {
             // Not before now: without a frame, the tile would flash black.
@@ -1189,6 +1199,19 @@ mod tests {
             let refreshes = (hertz * 10.0) as i32;
             assert!((refreshes - 3..=refreshes + 2).contains(&frames), "{hertz} Hz: {frames}");
         }
+    }
+
+    #[test]
+    fn the_last_frame_is_copied_once_finished() {
+        let drawn = Instant::now();
+        let after = |ms| Some(drawn + Duration::from_millis(ms));
+        assert!(!settled(drawn, None));
+        // However long ago these were.
+        assert!(!settled(drawn, Some(drawn)));
+        assert!(!settled(drawn, after(29)));
+        assert!(settled(drawn, after(30)));
+        // Drawn to again since.
+        assert!(!settled(drawn + Duration::from_millis(50), after(60)));
     }
 
     #[test]

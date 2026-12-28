@@ -39,9 +39,9 @@ The sidebar lists every account on every server, plus any client that was starte
 - **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
 - Click a group's heading to fold it.
 
-Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them. A DLL chosen in Alembic, like Decal, is still injected.
-
 This only changes the sidebar: the wall always shows every running client, and the number beside a client is its tile's. Your choices are saved in `wall.json`, next to Alembic's `state.json`.
+
+Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them. A DLL chosen in Alembic, like Decal, is still injected.
 
 ### Fake clients
 
@@ -106,6 +106,6 @@ Ejecting fails if another DLL has since hooked the same functions, and changes n
 - **Data from the game:** `cork launch --alembic-dll` injects Alembic's DLL, alongside any DLL chosen in Alembic. The DLL connects to a local port that the launcher passes in `ALEMBIC_LINK`, and sends the reports in `libalembic/src/link.rs`. Clients outlive the launcher, so when it starts again, its relay tells the DLL in each of them the new port. A DLL that another launcher is using stays with that one until you click **Inject**. For the final (2016) `acclient.exe` only.
 - **Commands and tells:** the launcher sends the DLL commands over the same connection, and the DLL has the game's own chat box code run them, one a frame. For tells, the DLL passes on the server's message as it is, and the launcher reads it with [asheron-rs](https://github.com/amoeba/asheron-rs).
 - **Injecting into a running client:** only the client's main thread can safely change its code. So the DLL first steps in front of the window procedure, and adds its hooks when the relay's message gets there. To leave, it removes them from the main thread too, and unloads once nothing can be running its code. Each time takes a few of the client's 1088 TLS slots for good, so after about 150 times in the same client the DLL refuses to load.
-- **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is. On Linux, a client whose own window you click is told it's active too.
+- **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is. On Linux, a client whose own window you click is told it's active too. For that to work, clients there open as usual, not in the background, so each one you launch can take the keyboard from the client you're playing.
 
 Client windows have to stay open behind the launcher. Minimizing one stops its picture.

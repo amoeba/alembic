@@ -688,7 +688,7 @@ impl Wall {
             (Some(pid), None) | (None, Some(pid)) => Some((pid, Instant::now(), zoomed)),
             (None, None) => None,
         };
-        self.playing = pid;
+        let before = std::mem::replace(&mut self.playing, pid);
         if pid.is_some() {
             // Which is what there is to go back to.
             self.page = Page::Clients;
@@ -696,6 +696,10 @@ impl Wall {
         self.view_open = false;
         self.stats = Stats::default();
         self.input.play(pid);
+        if let Some(before) = before.filter(|_| before == self.focused) {
+            // That told it that it's inactive, but its own window is in use.
+            self.input.wake(before);
+        }
         self.look();
         // Zooming out, the client stays sharp until `end_zoom`.
         if pid.is_some() {
@@ -1589,6 +1593,19 @@ mod tests {
         // One that's played here stays awake when its own window loses focus.
         assert_eq!(sent(Event::Focused(Some(1))), [&idle[..], &wake[..]].concat());
         assert_eq!(sent(Event::Focused(None)), wake);
+    }
+
+    #[gpui::test]
+    fn a_focused_client_stays_awake_when_let_go(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, _| wall.handle(Event::Focused(Some(1))));
+        log.borrow_mut().clear();
+        // Such as from the dock, which doesn't give the launcher focus.
+        cx.cx.update(|cx| cx.shutdown());
+        let messages = [WM_KEYUP, WM_KILLFOCUS, WM_ACTIVATE, WM_ACTIVATE, WM_SETFOCUS];
+        let mut expected: Vec<_> = messages.iter().map(|id| format!("{id:#x}")).collect();
+        expected.push("stop".into());
+        assert_eq!(*log.borrow(), expected);
     }
 
     #[gpui::test]

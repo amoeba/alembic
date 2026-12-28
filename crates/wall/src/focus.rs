@@ -14,8 +14,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::Event;
 
-/// How often to look. Wine hears of the change itself in the meantime, so that what we
-/// tell the client comes last.
+/// How often to look. A change has to last from one look to the next, so that Wine has
+/// heard of it by then, and what we tell the client comes last.
 const INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait if we can't.
 const RETRY: Duration = Duration::from_secs(5);
@@ -23,7 +23,7 @@ const RETRY: Duration = Duration::from_secs(5);
 /// Send `Event::Focused` when it changes, for as long as anyone listens.
 pub fn watch(events: UnboundedSender<Event>) {
     std::thread::spawn(move || {
-        let mut focused = None;
+        let mut focused = Focused::default();
         while !events.is_closed() {
             if let Err(error) = watch_display(&events, &mut focused) {
                 eprintln!("Can't tell which window has focus: {error:#}");
@@ -33,7 +33,7 @@ pub fn watch(events: UnboundedSender<Event>) {
     });
 }
 
-fn watch_display(events: &UnboundedSender<Event>, focused: &mut Option<u32>) -> Result<()> {
+fn watch_display(events: &UnboundedSender<Event>, focused: &mut Focused) -> Result<()> {
     let (conn, screen) = x11rb::connect(None).context("connect to X")?;
     let root = conn.setup().roots[screen].root;
     let atom = |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
@@ -59,16 +59,29 @@ fn watch_display(events: &UnboundedSender<Event>, focused: &mut Option<u32>) -> 
             });
             client(&title?)
         });
-        if now != *focused {
-            *focused = now;
-            if events.unbounded_send(Event::Focused(now)).is_err() {
-                return Ok(());
-            }
+        if focused.changed(now) && events.unbounded_send(Event::Focused(now)).is_err() {
+            return Ok(());
         }
         if events.is_closed() {
             return Ok(());
         }
         std::thread::sleep(INTERVAL);
+    }
+}
+
+#[derive(Default)]
+struct Focused {
+    /// The client that had focus when we last looked.
+    seen: Option<u32>,
+    /// The one we last told the launcher about.
+    told: Option<u32>,
+}
+
+impl Focused {
+    /// Whether this is news, and was already so the last time.
+    fn changed(&mut self, now: Option<u32>) -> bool {
+        let lasted = std::mem::replace(&mut self.seen, now) == now;
+        lasted && std::mem::replace(&mut self.told, now) != now
     }
 }
 
@@ -89,12 +102,24 @@ fn client(title: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::client;
+    use super::{Focused, client};
 
     #[test]
     fn finds_clients_by_title() {
         assert_eq!(client("Asheron's Call #236"), Some(236));
         assert_eq!(client("Asheron's Call"), None);
         assert_eq!(client("Alembic"), None);
+    }
+
+    #[test]
+    fn changes_have_to_last() {
+        let mut focused = Focused::default();
+        let mut changes = |looks: &[Option<u32>]| -> Vec<bool> {
+            looks.iter().map(|now| focused.changed(*now)).collect()
+        };
+        assert_eq!(changes(&[None, None]), [false, false]);
+        assert_eq!(changes(&[Some(1); 3]), [false, true, false]);
+        assert_eq!(changes(&[Some(2), Some(1), Some(1)]), [false; 3]);
+        assert_eq!(changes(&[None, None, None]), [false, true, false]);
     }
 }

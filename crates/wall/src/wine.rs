@@ -255,8 +255,9 @@ fn launch_one(
 ) -> Result<u32> {
     let mut command = cork_command(client)?;
     command.args(["launch", "--multi"]);
-    // Needed there to not bring the client to the front. Elsewhere, it would only keep the
-    // client's own window from being used.
+    // It also keeps clicks on the client's own window from activating it, which leaves the
+    // client slow there. So on Linux we do without, though then each client that opens can
+    // take the keyboard from the one being played.
     if cfg!(target_os = "macos") {
         command.arg("--background");
     }
