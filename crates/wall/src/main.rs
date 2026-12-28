@@ -11,7 +11,7 @@ mod close_prompt;
 mod config;
 mod context_menu;
 mod fake;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 mod focus;
 mod graphics;
 mod http;
@@ -142,7 +142,7 @@ pub enum Event {
     /// Something that had failed with this error works again.
     Recovered(String),
     /// Focus has moved. This is which client's own window has the keyboard now, if any.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, not(target_os = "macos")))]
     Focused(Option<u32>),
     /// Some client has a new frame.
     Frame,
@@ -325,7 +325,7 @@ struct Wall {
     /// Whether the title bar is pressed, but hasn't been dragged yet.
     grabbed: bool,
     playing: Option<u32>,
-    /// The client whose own window has the keyboard. Only known on Linux.
+    /// The client whose own window has the keyboard. Not known on macOS.
     focused: Option<u32>,
     /// The client zooming in or out, when that started, and where it started from.
     zoom: Option<(u32, Instant, f32)>,
@@ -555,7 +555,7 @@ impl Wall {
                     self.input.idle(pid);
                 }
             }
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(any(test, not(target_os = "macos")))]
             Event::Focused(pid) => self.focus_client(pid),
             Event::Resized(pid, size) => self.client(pid).size = Some(size),
             Event::Gone(pid) => {
@@ -869,7 +869,7 @@ impl Wall {
 
     /// Keep a client awake while its own window is in use, as if it was played here. We're
     /// told after focus moves, even if it's back in the same window.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, not(target_os = "macos")))]
     fn focus_client(&mut self, pid: Option<u32>) {
         let before = std::mem::replace(&mut self.focused, pid);
         if let Some(before) = before.filter(|_| before != pid && before != self.playing) {
