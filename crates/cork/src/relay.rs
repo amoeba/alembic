@@ -16,7 +16,7 @@
 //!     ready
 //!     scanned
 //!     client <pid>
-//!     enlarged <pid> <factor>
+//!     size <pid> <width> <height>
 //!     gone <pid>
 //!     state <pid> <json>
 //!     done <pid>
@@ -24,9 +24,10 @@
 //!
 //! Each `inject` and `eject` gets a `done` or `failed`.
 //!
-//! `enlarged` follows `client` if Wine draws its window larger than the client knows, as
-//! newer versions do when the prefix has a high DPI. Mouse messages still have to use the
-//! client's own pixels.
+//! `size` follows `client`, and comes again whenever it changes. It's the client area in the
+//! client's own pixels, which mouse messages use. The window can be larger on the host:
+//! newer versions of Wine enlarge it, without telling the client, if the prefix has a high
+//! DPI.
 //!
 //! `scanned` comes once, after every client that was running already.
 //!
@@ -46,13 +47,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use libalembic::characters::ClientState;
 use libalembic::link::ADDRESS_VARIABLE;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, GetDpiForWindow,
-    SetThreadDpiAwarenessContext,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SendNotifyMessageW, SetWindowTextW,
+    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, SendNotifyMessageW,
+    SetWindowTextW,
 };
 use windows::core::{BOOL, HSTRING};
 
@@ -80,11 +79,11 @@ pub fn run() -> Result<()> {
     out.flush()?;
 
     std::thread::spawn(move || {
-        let mut states = HashMap::new();
+        let (mut sizes, mut states) = (HashMap::new(), HashMap::new());
         let mut scanned = false;
         loop {
             // Stdout closing means the program has gone, and stdin will follow.
-            if watch_clients(&mut states, port).is_err() {
+            if watch_clients(&mut sizes, &mut states, port).is_err() {
                 return;
             }
             if !scanned {
@@ -167,9 +166,13 @@ fn parse(line: &str) -> Option<Command> {
     parts.next().is_none().then_some(parsed)
 }
 
-/// Update `CLIENTS` and `states`, report what changed, tag new clients' titles, and have
+/// Update `CLIENTS`, `sizes` and `states`, report what changed, tag new clients' titles, and have
 /// their DLL report to this port.
-fn watch_clients(states: &mut HashMap<u32, ClientState>, port: Option<u16>) -> std::io::Result<()> {
+fn watch_clients(
+    sizes: &mut HashMap<u32, (i32, i32)>,
+    states: &mut HashMap<u32, ClientState>,
+    port: Option<u16>,
+) -> std::io::Result<()> {
     let mut found: HashMap<u32, isize> = HashMap::new();
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut _ as isize)) };
 
@@ -182,9 +185,15 @@ fn watch_clients(states: &mut HashMap<u32, ClientState>, port: Option<u16>) -> s
         let title = HSTRING::from(format!("{TITLE} #{pid}"));
         let _ = unsafe { SetWindowTextW(HWND(*window as *mut _), &title) };
         writeln!(out, "client {pid}")?;
-        let factor = enlarged(HWND(*window as *mut _));
-        if factor != 1.0 {
-            writeln!(out, "enlarged {pid} {factor}")?;
+    }
+
+    sizes.retain(|pid, _| found.contains_key(pid));
+    for (pid, window) in &found {
+        let Some(size) = client_size(HWND(*window as *mut _)) else {
+            continue;
+        };
+        if sizes.insert(*pid, size) != Some(size) {
+            writeln!(out, "size {pid} {} {}", size.0, size.1)?;
         }
     }
 
@@ -208,19 +217,18 @@ fn watch_clients(states: &mut HashMap<u32, ClientState>, port: Option<u16>) -> s
     out.flush()
 }
 
-/// How many times larger than the client knows its window is on the screen. Older versions
-/// of Wine never enlarge windows, and say that every window has the system's DPI.
-fn enlarged(window: HWND) -> f64 {
+/// Size of the client area in the client's own pixels. `None` if it has closed or is
+/// minimized.
+fn client_size(window: HWND) -> Option<(i32, i32)> {
+    let mut rect = RECT::default();
     unsafe {
-        // We'd be told 96 too, unless we say that we can handle more.
-        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-        let (system, client) = (GetDpiForSystem(), GetDpiForWindow(window));
+        // We're told sizes in the pixels of our own thread, so handle DPI as the client does.
+        let before = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
+        let result = GetClientRect(window, &mut rect);
         SetThreadDpiAwarenessContext(before);
-        if system == 0 || client == 0 {
-            return 1.0;
-        }
-        f64::from(system) / f64::from(client)
+        result.ok()?;
     }
+    (rect.right > 0 && rect.bottom > 0).then_some((rect.right, rect.bottom))
 }
 
 unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {

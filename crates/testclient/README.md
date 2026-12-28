@@ -49,7 +49,7 @@ diff <(grep '^input 32 ' wall.log | grep -v -e active -e focus) \
 
 That leaves out focus, since Windows sends the client some of those messages itself. Keep the mouse off the client's own window, since it also prints what it gets from there.
 
-`input.py` checks the way there without a launcher. It starts a client and the real relay, sends every kind of input, and fails if anything arrives differently:
+`input.py` checks the way there without a launcher. It starts a client and the real relay, sends every kind of input, and fails if anything arrives differently or the relay gets its size wrong. A high DPI in the prefix checks that with newer versions of Wine, which enlarge its window:
 
 ```sh
 python3 crates/testclient/input.py

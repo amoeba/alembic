@@ -92,6 +92,21 @@ def new():
 
 wait(new, "finding the client")
 pid = new()[0].split()[1]
+
+
+def press_f2(size):
+    before = len(relay.lines)
+    for message, lparam in ((0x100, 0x003C0001), (0x101, 0xC03C0001 - (1 << 32))):
+        relay.process.stdin.write(f"{pid} {message} {0x71} {lparam}\n")
+    relay.process.stdin.flush()
+    expected = f"size {pid} {size}"
+    wait(lambda: expected in relay.lines[before:], f"hearing {expected!r}")
+
+
+# The relay says its size in its own pixels, even if Wine enlarges its window.
+wait(lambda: f"size {pid} 800 600" in relay.lines, "hearing its size")
+press_f2("1024 768")
+press_f2("800 600")
 # Opening its window can give it some of its own.
 time.sleep(1)
 client.lines.clear()
@@ -122,4 +137,4 @@ for line in got:
         sys.exit(f"FAILED: sent {sent!r}, but it got {line!r}")
 if expected:
     sys.exit(f"FAILED: sent {expected[0]!r}, but it didn't arrive")
-print(f"All {len(STEPS)} messages arrived as they were sent")
+print(f"All {len(STEPS)} messages arrived as they were sent, and its size was right")

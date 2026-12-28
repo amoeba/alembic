@@ -88,8 +88,8 @@ pub enum Event {
     /// A client's window appeared or went away.
     Appeared(u32),
     Gone(u32),
-    /// Wine draws a client's window this many times larger than the client knows.
-    Enlarged(u32, f64),
+    /// The size of a client, in its own pixels.
+    Resized(u32, (f64, f64)),
     /// We've lost touch with every client. Any that are still running appear again once
     /// there's a new relay, which there will be if `retrying`.
     Disconnected {
@@ -247,8 +247,9 @@ struct Client {
     links: HashSet<usize>,
     /// Whether the DLL is on its way in or out.
     injecting: bool,
-    /// How many times larger than it knows its window is, if Wine enlarges it.
-    enlarged: Option<f64>,
+    /// Its size in its own pixels, which Wine can show larger. Older versions of cork don't
+    /// tell us.
+    size: Option<(f64, f64)>,
 }
 
 struct Wall {
@@ -498,6 +499,8 @@ impl Wall {
                 let first = self.open_clients().next().is_none();
                 let client = self.client(pid);
                 (client.open, client.opened) = (true, true);
+                // It can be another client with the same PID.
+                client.size = None;
                 if first {
                     // There's nothing to capture until now.
                     (self.watch)(self.playing);
@@ -510,7 +513,7 @@ impl Wall {
             }
             #[cfg(any(test, target_os = "linux"))]
             Event::Focused(pid) => self.focus_client(pid),
-            Event::Enlarged(pid, factor) => self.client(pid).enlarged = Some(factor),
+            Event::Resized(pid, size) => self.client(pid).size = Some(size),
             Event::Gone(pid) => {
                 self.clients.remove(&pid);
                 self.chat.remove(pid);
@@ -1037,15 +1040,14 @@ impl Render for Wall {
             let from = pids.iter().position(|p| *p == pid).map(|i| tiles[i]);
             let at = from.unwrap_or(target).towards(target, zoomed);
             if self.playing == Some(pid) {
-                // It takes the mouse in the pixels that it knows of.
-                let enlarged = self.clients.get(&pid).and_then(|c| c.enlarged);
-                let enlarged = enlarged.unwrap_or(1.0);
+                // It takes the mouse in its own pixels, not those of its window here.
+                let own = self.clients.get(&pid).and_then(|client| client.size);
                 self.input.set_viewport(Viewport {
                     x: (content.x + at.x).into(),
                     y: (content.y + at.y).into(),
                     width: at.w.into(),
                     height: at.h.into(),
-                    client: (client.0 / enlarged, client.1 / enlarged),
+                    client: own.unwrap_or(client),
                 });
                 if let Some(time) = crate::capture::frame_time(&self.frames, pid) {
                     self.stats.record(time);
@@ -2196,6 +2198,32 @@ mod tests {
             assert!(close(drawn.size.width, viewport.width), "{decorated}");
             assert!(close(drawn.size.height, viewport.height), "{decorated}");
         }
+    }
+
+    #[gpui::test]
+    fn the_mouse_uses_the_pixels_of_the_client(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let mut after = |event: Option<Event>| {
+            wall.update(cx, |wall, cx| {
+                wall.zoom = None;
+                event.into_iter().for_each(|event| wall.handle(event));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let viewport = wall.read_with(cx, |wall, _| wall.input.viewport());
+            ((viewport.width, viewport.height), viewport.client)
+        };
+        // Older versions of cork don't say, so it's the size of the window.
+        let (drawn, client) = after(None);
+        assert_eq!(client, (800.0, 600.0));
+
+        // Neither another client's size nor being enlarged changes where it's drawn.
+        assert_eq!(after(Some(Event::Resized(2, (640.0, 480.0)))), (drawn, client));
+        assert_eq!(after(Some(Event::Resized(1, (400.0, 300.0)))), (drawn, (400.0, 300.0)));
+        assert_eq!(after(Some(Event::Resized(1, (512.0, 384.0)))), (drawn, (512.0, 384.0)));
+
+        // This may be another client, from a relay that doesn't say.
+        assert_eq!(after(Some(Event::Appeared(1))), (drawn, client));
     }
 
     #[test]
