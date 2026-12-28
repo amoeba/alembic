@@ -262,11 +262,77 @@ const SHOW_IN_BACKGROUND: [u8; 47] = [
 /// client to the front. The style stops that. Clicks on the window don't activate it
 /// then, either.
 pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
-    let patches: [(usize, &[u8], &[u8]); 2] = [
-        (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
-        (CREATE_WINDOW_ADDRESS, &CREATE_WINDOW, &CREATE_IN_BACKGROUND),
-    ];
-    for (address, original, _) in patches {
+    patch_opening(
+        process_handle,
+        &[
+            (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
+            (CREATE_WINDOW_ADDRESS, &CREATE_WINDOW, &CREATE_IN_BACKGROUND),
+        ],
+    )
+}
+
+/// Where it adds WS_VISIBLE to its new window's style, soon before it makes it.
+const ADD_VISIBLE_ADDRESS: usize = 0x0043_bc21;
+/// `or eax, WS_VISIBLE`.
+const ADD_VISIBLE: [u8; 5] = [0x0d, 0x00, 0x00, 0x00, 0x10];
+/// `or eax, WS_DISABLED`.
+const ADD_DISABLED: [u8; 5] = [0x0d, 0x00, 0x00, 0x00, 0x08];
+
+/// Where it updates its window's frame when it changes size, such as when a character
+/// enters the world.
+const UPDATE_FRAME_ADDRESS: usize = 0x0043_a591;
+/// `push SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE`, for `SetWindowPos`.
+const UPDATE_FRAME: [u8; 2] = [0x6a, 0x27];
+/// The same with SWP_NOACTIVATE.
+const UPDATE_FRAME_INACTIVE: [u8; 2] = [0x6a, 0x37];
+/// Where it then gives the window its new size.
+const RESIZE_ADDRESS: usize = 0x0043_a6f5;
+/// `push SWP_NOCOPYBITS`, for `SetWindowPos`.
+const RESIZE: [u8; 5] = [0x68, 0x00, 0x01, 0x00, 0x00];
+/// The same with SWP_NOACTIVATE.
+const RESIZE_INACTIVE: [u8; 5] = [0x68, 0x10, 0x01, 0x00, 0x00];
+
+/// Where it focuses its window when a mouse button goes down there.
+const FOCUS_ADDRESS: usize = 0x0043_9ab4;
+/// `SetFocus(window)`.
+const FOCUS: [u8; 12] = [
+    0xa1, 0xa4, 0x81, 0x83, 0x00, 0x50, 0xff, 0x15, 0x54, 0x34, 0x79, 0x00,
+];
+/// A `jmp` past it.
+const SKIP_FOCUS: [u8; 12] = [
+    0xeb, 0x0a, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+];
+
+/// Make a suspended client open its window without taking the keyboard, in a way that lets
+/// it become active later. Its window is disabled, so the caller has to enable it once it
+/// has been open for a moment. Fails without changing anything if the client isn't the build
+/// we know.
+///
+/// Not activating the window isn't enough under Wine on Linux. Window managers focus new
+/// windows themselves, and older versions of Wine don't tell them not to. But they leave
+/// disabled windows alone, as Wine says those don't take input.
+///
+/// Later, the client only activates its window when that's clicked, which Wine does itself.
+/// The client would also do it when it changes size and, with newer versions of Wine, when it's
+/// sent a click by the launcher.
+pub fn open_inactive(process_handle: HANDLE) -> Result<()> {
+    patch_opening(
+        process_handle,
+        &[
+            (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
+            (UPDATE_FRAME_ADDRESS, &UPDATE_FRAME, &UPDATE_FRAME_INACTIVE),
+            (RESIZE_ADDRESS, &RESIZE, &RESIZE_INACTIVE),
+            (FOCUS_ADDRESS, &FOCUS, &SKIP_FOCUS),
+            // Last, so that the window is only disabled if all of this worked.
+            (ADD_VISIBLE_ADDRESS, &ADD_VISIBLE, &ADD_DISABLED),
+        ],
+    )
+}
+
+/// Replace code in how the client opens its window, given as an address, what's there, and
+/// what to put there. Changes nothing unless all of it is as expected.
+fn patch_opening(process_handle: HANDLE, patches: &[(usize, &[u8], &[u8])]) -> Result<()> {
+    for &(address, original, _) in patches {
         let mut found = vec![0u8; original.len()];
         unsafe {
             ReadProcessMemory(
@@ -283,7 +349,7 @@ pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
             "Unknown acclient.exe build: can't open it in the background"
         );
     }
-    for (address, _, patched) in patches {
+    for &(address, _, patched) in patches {
         unsafe {
             WriteProcessMemory(
                 process_handle,

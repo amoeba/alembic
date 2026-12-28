@@ -173,9 +173,7 @@ fn watch_clients(
     states: &mut HashMap<u32, ClientState>,
     port: Option<u16>,
 ) -> std::io::Result<()> {
-    let mut found: HashMap<u32, isize> = HashMap::new();
-    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut _ as isize)) };
-
+    let found = client_windows();
     let old = std::mem::replace(&mut *CLIENTS.lock().unwrap(), found.clone());
     let mut out = std::io::stdout().lock();
     for pid in old.keys().filter(|pid| !found.contains_key(pid)) {
@@ -215,6 +213,13 @@ fn watch_clients(
         }
     }
     out.flush()
+}
+
+/// The windows of all running clients, by PID.
+pub fn client_windows() -> HashMap<u32, isize> {
+    let mut found: HashMap<u32, isize> = HashMap::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut found as *mut _ as isize)) };
+    found
 }
 
 /// Size of the client area in the client's own pixels. `None` if it has closed or is
