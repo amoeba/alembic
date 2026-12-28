@@ -186,6 +186,9 @@ unsafe extern "system" fn window_proc(
         // Nobody has to be listening.
         let _ = writeln!(std::io::stdout(), "{line}");
     }
+    if message == WM_SIZE {
+        let _ = writeln!(std::io::stdout(), "size {} {}", l & 0xffff, l >> 16);
+    }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 

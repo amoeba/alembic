@@ -83,7 +83,7 @@ def wait(done, what):
 relay = Program(BUILD / "cork.exe", "relay")
 wait(lambda: "scanned" in relay.lines, "starting the relay")
 others = {line for line in relay.lines if line.startswith("client ")}
-client = Program(BUILD / "testclient.exe", "-a", "input.py")
+client = Program(BUILD / "testclient.exe", "-a", "input.py", "-size", "320x240")
 
 
 def new():
@@ -94,19 +94,26 @@ wait(new, "finding the client")
 pid = new()[0].split()[1]
 
 
-def press_f2(size):
-    before = len(relay.lines)
-    for message, lparam in ((0x100, 0x003C0001), (0x101, 0xC03C0001 - (1 << 32))):
-        relay.process.stdin.write(f"{pid} {message} {0x71} {lparam}\n")
-    relay.process.stdin.flush()
-    expected = f"size {pid} {size}"
-    wait(lambda: expected in relay.lines[before:], f"hearing {expected!r}")
+def size(lines, start):
+    """The last size in these lines, from the client itself or the relay."""
+    sizes = [x[len(start) :] for x in list(lines) if x.startswith(start)]
+    return sizes[-1] if sizes else None
 
 
-# The relay says its size in its own pixels, even if Wine enlarges its window.
-wait(lambda: f"size {pid} 800 600" in relay.lines, "hearing its size")
-press_f2("1024 768")
-press_f2("800 600")
+def sizes_match(but=None):
+    own = size(client.lines, "size ")
+    return own not in (None, but) and size(relay.lines, f"size {pid} ") == own
+
+
+# The relay says its size in its own pixels, even if Wine enlarges its window. That can be
+# less than asked for, to fit the screen.
+wait(sizes_match, "hearing its size")
+before = size(client.lines, "size ")
+# F2 changes it.
+relay.process.stdin.write(f"{pid} 256 113 {0x003C0001}\n")
+relay.process.stdin.write(f"{pid} 257 113 {0xC03C0001 - (1 << 32)}\n")
+relay.process.stdin.flush()
+wait(lambda: sizes_match(before), "hearing its new size")
 # Opening its window can give it some of its own.
 time.sleep(1)
 client.lines.clear()

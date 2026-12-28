@@ -38,7 +38,7 @@ It ignores the game's other arguments.
 
 ## Checking input
 
-It prints every input message it gets, such as `input 32 left down 400,300`: its PID, and what happened where, in its own pixels. The gpui launcher logs what it sends in the same words, so whatever differs was lost or changed on the way:
+It prints its size whenever that changes, such as `size 800 600`, and every input message it gets, such as `input 32 left down 400,300`: its PID, and what happened where, in its own pixels. The gpui launcher logs what it sends in the same words, so whatever differs was lost or changed on the way:
 
 ```sh
 wine target/i686-pc-windows-gnu/debug/testclient.exe > client.log
