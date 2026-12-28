@@ -6,7 +6,7 @@ name = "wall"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Prototype gpui launcher with a live wall of game clients (macOS and Linux)"
+description = "Prototype gpui launcher with a live wall of game clients (macOS, Linux and Windows)"
 license = "MIT"
 
 # On macOS, `cargo xtask run` puts this in a bundle of the same name.
@@ -58,6 +58,33 @@ libc = "0.2"
 wayland-client = "0.31"
 xkbcommon = { version = "0.8", features = ["x11"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Zero-copy GPU frames into gpui windows (shared Direct3D 12 textures and fence).
+xgpui-gpu-interop = { version = "0.9.0", features = ["wgpu"] }
+# Capture, input and Direct3D. The same version as wgpu's and gpui's, whose types we use.
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Graphics_Capture",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_Threading",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 gpui = { package = "xgpui", version = "9.0.1", features = ["test-support"] }

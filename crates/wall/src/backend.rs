@@ -5,7 +5,6 @@ use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::AccountKey;
-use libalembic::client_config::WineClientConfig;
 use libalembic::link::Command;
 use libalembic::settings::{Account, ClientConfigType, ServerInfo};
 use serde::{Deserialize, Serialize};
@@ -54,10 +53,11 @@ pub struct Backend {
     pub type_line: TypeLine,
 }
 
-/// The game client in use, and what connects us to the ones in its Wine prefix.
+/// The game client in use, and what connects us to the ones where it
+/// runs: its Wine prefix, or this Windows computer.
 struct Current {
     links: Links,
-    client: Option<WineClientConfig>,
+    client: Option<ClientConfigType>,
     relay: Option<Relay>,
 }
 
@@ -99,7 +99,7 @@ impl Backend {
         }
     }
 
-    /// Real clients, run by cork and captured by ScreenCaptureKit.
+    /// Real clients, run by cork and captured by `capture`.
     pub fn real(
         title_bar: f64,
         frames: Frames,
@@ -176,12 +176,8 @@ impl Backend {
                 }
             }),
             configure: Box::new(move |client| {
-                let client = match client {
-                    Some(ClientConfigType::Wine(client)) => Some(client),
-                    _ => None,
-                };
                 let mut current = current.borrow_mut();
-                let command = |client: &WineClientConfig| client.launch_command.clone();
+                let command = |client: &ClientConfigType| client.launch_command().cloned();
                 let changed = current.client.as_ref().map(command) != client.map(command);
                 current.client = client.cloned();
                 if changed {

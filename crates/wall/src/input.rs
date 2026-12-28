@@ -2,7 +2,8 @@
 //! being played.
 //!
 //! On macOS, this watches AppKit's events rather than gpui's, to get raw key codes and to
-//! handle input before gpui does any work. Linux has its own way, in `input/linux.rs`.
+//! handle input before gpui does any work. Linux has its own way, in `input/linux.rs`,
+//! and Windows in `input/windows.rs`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,12 +34,16 @@ use crate::message::*;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
 
+#[cfg(any(not(target_os = "windows"), test))]
 const KEYPAD_ENTER: u16 = 76;
 
 /// One notch of a mouse wheel.
 const WHEEL_DELTA: f64 = 120.0;
 /// How far to scroll a trackpad for one notch, in points.
+#[cfg(not(target_os = "windows"))]
 const POINTS_PER_NOTCH: f64 = 30.0;
 
 /// Where the client is shown, in points from the top left of the window's content.
@@ -150,6 +155,8 @@ pub struct Input {
     log: bool,
     #[cfg(target_os = "linux")]
     native: Rc<RefCell<linux::Native>>,
+    #[cfg(target_os = "windows")]
+    native: Rc<RefCell<windows::Native>>,
 }
 
 impl Input {
@@ -158,7 +165,7 @@ impl Input {
             send: Rc::new(send),
             state: Default::default(),
             log: std::env::var_os("WALL_LOG").is_some_and(|log| log == "input"),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             native: Default::default(),
         }
     }
@@ -212,7 +219,7 @@ impl Input {
         state.position = None;
         #[cfg(target_os = "macos")]
         hold_pointer(on);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.hold_pointer(on);
     }
 
@@ -526,6 +533,7 @@ impl Key {
         Some((Self { vk, scan }, flag))
     }
 
+    #[cfg(any(not(target_os = "windows"), test))]
     fn from_mac(code: u16) -> Option<Self> {
         let (vk, scan) = match code {
             0 => (0x41, 0x1e),   // A

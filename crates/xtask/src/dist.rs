@@ -32,7 +32,7 @@ pub fn dist(dir: Option<PathBuf>) -> Result<()> {
         install_file(&win32.join(name), &dir.join(name))?;
     }
 
-    // It only runs on macOS and Linux. On macOS, its name is the CLI's, as case doesn't
+    // It isn't released for Windows yet. On macOS, its name is the CLI's, as case doesn't
     // matter there. So it's built once that has been copied, and gets another name.
     if cfg!(unix) {
         println!("Building wall...");

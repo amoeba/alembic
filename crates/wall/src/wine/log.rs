@@ -2,9 +2,8 @@
 //! a private folder, without the account's password, and never growing forever.
 
 use std::borrow::Cow;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -100,14 +99,28 @@ impl LaunchLog {
     }
 }
 
-/// Create a log that only we can read. It stays locked for as long as it's open.
+/// Create a log that only we can read. On Windows, that comes from being in the user's
+/// own folder. `is_unused` can tell for as long as it's open.
 fn create_file(folder: &Path) -> io::Result<(File, PathBuf)> {
     if let Some(parent) = folder.parent() {
         fs::create_dir_all(parent)?;
     }
-    match DirBuilder::new().mode(0o700).create(folder) {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        builder.mode(0o700);
+        options.mode(0o600);
+    }
+    match builder.create(folder) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            fs::set_permissions(folder, Permissions::from_mode(0o700))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+            }
         }
         result => result?,
     }
@@ -116,13 +129,17 @@ fn create_file(folder: &Path) -> io::Result<(File, PathBuf)> {
     // The names sort by age.
     let path = folder.join(format!("client-{time:013}-{}.log", std::process::id()));
     // This never follows a link or opens a file that's already there.
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    // Only tells `delete_old` that it's in use, so it's fine without. Waits, since
-    // another launcher's `delete_old` can have it locked for a moment.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Others can read it meanwhile, but not write or delete it. A lock would keep them
+        // from reading it too.
+        options.share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0);
+    }
+    let file = options.write(true).create_new(true).open(&path)?;
+    // Only tells `is_unused` that it's in use, so it's fine without. Waits, since another
+    // launcher's `is_unused` can have it locked for a moment.
+    #[cfg(unix)]
     let _ = file.lock();
     Ok((file, path))
 }
@@ -139,10 +156,7 @@ fn delete_old(folder: &Path, keep: usize) -> io::Result<()> {
             logs.push(entry.path());
         }
     }
-    // Closing isn't enough to unlock one while a process that we're just starting has a
-    // copy of it.
-    let is_unused = |log: File| log.try_lock().is_ok() && log.unlock().is_ok();
-    logs.retain(|path| File::open(path).is_ok_and(is_unused));
+    logs.retain(|path| is_unused(path));
     logs.sort();
     logs.truncate(logs.len().saturating_sub(keep));
     for path in logs {
@@ -150,6 +164,22 @@ fn delete_old(folder: &Path, keep: usize) -> io::Result<()> {
         let _ = fs::remove_file(path);
     }
     Ok(())
+}
+
+/// Whether nobody is still writing this log.
+fn is_unused(log: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        // Closing isn't enough to unlock one while a process that we're just starting has a
+        // copy of it.
+        let is_unused = |log: File| log.try_lock().is_ok() && log.unlock().is_ok();
+        File::open(log).is_ok_and(is_unused)
+    }
+    #[cfg(windows)]
+    {
+        // See `create_file`.
+        OpenOptions::new().write(true).open(log).is_ok()
+    }
 }
 
 /// A password, in every way that cork or Wine might print it.
@@ -371,8 +401,12 @@ pub mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_owner_can_read_logs() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
         let test = TestFolder::new("private");
         fs::create_dir(test.folder()).unwrap();
         fs::set_permissions(test.folder(), Permissions::from_mode(0o755)).unwrap();
@@ -380,6 +414,20 @@ pub mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&test.folder()), 0o700);
         assert_eq!(mode(&path), 0o600);
+    }
+
+    /// Open a log as if a client is still running.
+    fn run(path: &Path) -> File {
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0);
+        }
+        let log = options.write(true).open(path).unwrap();
+        #[cfg(unix)]
+        log.try_lock().unwrap();
+        log
     }
 
     #[test]
@@ -391,10 +439,7 @@ pub mod tests {
             fs::write(path(i), "").unwrap();
         }
         // The newest are all running. 3 has just crashed.
-        let running = [4, 5, 6].map(|i| File::open(path(i)).unwrap());
-        for log in &running {
-            log.try_lock().unwrap();
-        }
+        let _running = [4, 5, 6].map(|i| run(&path(i)));
         delete_old(&test.folder(), 2).unwrap();
         assert_eq!(test.logs(), [2, 3, 4, 5, 6].map(path));
     }
@@ -408,8 +453,7 @@ pub mod tests {
             fs::write(path(&format!("client-{i}.log")), "").unwrap();
         }
         fs::write(path("another.txt"), "").unwrap();
-        let running = File::open(path("client-1.log")).unwrap();
-        running.try_lock().unwrap();
+        let running = run(&path("client-1.log"));
         delete_old(&test.folder(), 2).unwrap();
         let left = [
             "another.txt",
@@ -418,7 +462,7 @@ pub mod tests {
             "client-5.log",
         ];
         assert_eq!(test.logs(), left.map(path));
-        running.unlock().unwrap();
+        drop(running);
         delete_old(&test.folder(), 2).unwrap();
         assert!(!path("client-1.log").exists());
     }

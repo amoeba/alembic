@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(windows, not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! Prototype launcher that shows every running client live, like a wall of security
 //! cameras. Click one to play it in place.
 
@@ -126,6 +130,9 @@ pub enum Event {
     /// Why Alembic's DLL couldn't be put into a running client, or taken out.
     InjectFailed(u32, String),
     Failed(String),
+    /// Why no client can be shown, for as long as we're running.
+    #[cfg(any(test, not(target_os = "macos")))]
+    CantShow(String),
     /// Why a client couldn't be launched for this account.
     LaunchFailed(AccountKey, String),
     /// Something that had failed with this error works again.
@@ -293,7 +300,7 @@ struct Wall {
     inject: Inject,
     type_line: TypeLine,
     /// Keeps held keys from repeating shortcuts while the window is open.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     _shortcuts: Option<gpui::Subscription>,
     /// Keeps the macOS raw-input event monitor alive while the window is open.
     #[cfg(target_os = "macos")]
@@ -321,6 +328,8 @@ struct Wall {
     /// How the relay is doing, and since when.
     relay: (RelayStatus, Instant),
     error: Option<SharedString>,
+    /// Why no client can be shown, if so. Unlike `error`, this lasts.
+    cant_show: Option<SharedString>,
     focus: FocusHandle,
     /// Log events and statistics to stderr, if WALL_LOG is set.
     log: bool,
@@ -337,7 +346,7 @@ impl Wall {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = Input::new(backend.send);
-        // Linux watches the window itself, below.
+        // The others watch the window itself, below.
         #[cfg(not(target_os = "macos"))]
         let _ = view;
 
@@ -445,7 +454,7 @@ impl Wall {
             frames,
             #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             _shortcuts: None,
             input,
             watch: backend.watch,
@@ -467,10 +476,11 @@ impl Wall {
             stats: Stats::default(),
             relay: (RelayStatus::Unused, Instant::now()),
             error: None,
+            cant_show: None,
             focus,
             log: std::env::var_os("WALL_LOG").is_some(),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             wall._shortcuts = Some(wall.input.guard_shortcuts(window, cx));
             wall.input.watch(window, cx);
@@ -687,6 +697,11 @@ impl Wall {
                 eprintln!("{error}");
                 self.error = Some(error.into());
             }
+            #[cfg(any(test, not(target_os = "macos")))]
+            Event::CantShow(error) => {
+                eprintln!("{error}");
+                self.cant_show = Some(error.into());
+            }
             Event::Recovered(error) => {
                 if self.error.as_ref().is_some_and(|shown| *shown == error) {
                     self.error = None;
@@ -779,7 +794,7 @@ impl Wall {
     fn stop(&mut self) {
         self.play(None);
         self.end_zoom();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.input.unwatch();
         (self.configure)(None);
     }
@@ -929,10 +944,20 @@ impl Wall {
             }))
     }
 
-    /// Pass on input to the client played. macOS does that before gpui hears of any.
-    #[cfg(not(target_os = "linux"))]
+    /// Pass on input to the client played. macOS and Windows do that before gpui
+    /// hears of any.
+    #[cfg(target_os = "macos")]
     fn with_input(&self, root: gpui::Div, _: &mut Context<Self>) -> gpui::Div {
         root
+    }
+
+    #[cfg(target_os = "windows")]
+    fn with_input(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        root.capture_key_down(cx.listener(|wall, _, _, cx| {
+            if wall.input.take_alt_gr() {
+                cx.propagate();
+            }
+        }))
     }
 
     #[cfg(target_os = "linux")]
@@ -1006,7 +1031,7 @@ impl Wall {
 
     /// The latest error, or one that lasts.
     fn shown_error(&self) -> Option<SharedString> {
-        let error = self.error.clone();
+        let error = self.error.clone().or_else(|| self.cant_show.clone());
         #[cfg(target_os = "linux")]
         let error = error.or_else(|| self.input.problem().map(SharedString::from));
         error
@@ -1336,8 +1361,8 @@ macro_rules! shortcut {
     };
 }
 
-/// Desktops keep most of Super's shortcuts to themselves.
-#[cfg(target_os = "linux")]
+/// Desktops keep most of Super's shortcuts to themselves, and Windows all of them.
+#[cfg(not(target_os = "macos"))]
 macro_rules! shortcut {
     ($key:literal) => {
         concat!("ctrl-alt-", $key)
@@ -1374,6 +1399,8 @@ fn bind_shortcuts(cx: &mut App) {
 fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     platform::own_permissions();
+    #[cfg(target_os = "windows")]
+    platform::use_console();
 
     let (sender, events) = unbounded();
     let frames = Frames::default();
@@ -1402,6 +1429,8 @@ fn main() -> Result<()> {
         platform::show_menu(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(860.0)), cx);
+        #[cfg(target_os = "windows")]
+        let bounds = platform::below_title_bar(bounds, cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2374,6 +2403,61 @@ mod tests {
         assert_eq!(playing(cx), None);
         let_go(&wall, cx, 18);
         press(&wall, cx, 18, "ctrl-alt-e");
+        assert_eq!(playing(cx), Some(1));
+    }
+
+    #[gpui::test]
+    fn keeps_saying_that_clients_cannot_be_shown(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::CantShow("no GPU".into()));
+            wall.handle(Event::Failed("no room".into()));
+            assert_eq!(wall.shown_error().as_deref(), Some("no room"));
+            // As launching another client does.
+            wall.error = None;
+            assert_eq!(wall.shown_error().as_deref(), Some("no GPU"));
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn alt_gr_types_in_the_client(cx: &mut TestAppContext) {
+        use ::windows::Win32::UI::Input::KeyboardAndMouse::{
+            SetKeyboardState, VK_CONTROL, VK_LMENU, VK_MENU, VK_RMENU,
+        };
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        // Returns whether Windows gets to say what it types.
+        let press = |cx: &mut VisualTestContext, alt, key: &'static str, types: Option<&str>| {
+            let mut keys = [0; 256];
+            for key in [VK_CONTROL, VK_MENU, alt] {
+                keys[usize::from(key.0)] = 0x80;
+            }
+            // Only for this thread.
+            unsafe { SetKeyboardState(&keys) }.unwrap();
+            let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+            keystroke.key_char = types.map(Into::into);
+            let event = gpui::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: types.is_some(),
+            };
+            cx.update(|window, cx| {
+                window
+                    .dispatch_event(gpui::PlatformInput::KeyDown(event), cx)
+                    .propagate
+            })
+        };
+        let playing = |cx: &mut VisualTestContext| wall.read_with(cx, |wall, _| wall.playing);
+        for _ in 0..2 {
+            assert!(press(cx, VK_RMENU, "ctrl-alt-e", Some("€")));
+            assert_eq!(playing(cx), Some(1));
+        }
+        // The same keys, but with the left Alt.
+        assert!(!press(cx, VK_LMENU, "ctrl-alt-e", Some("€")));
+        assert_eq!(playing(cx), None);
+        // The right one types nothing on a US keyboard.
+        assert!(!press(cx, VK_RMENU, "ctrl-alt-1", None));
         assert_eq!(playing(cx), Some(1));
     }
 

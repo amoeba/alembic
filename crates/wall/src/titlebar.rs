@@ -315,7 +315,7 @@ impl Wall {
     pub fn settings_button(&self) -> Option<impl IntoElement + use<>> {
         // The close prompt doesn't cover the title bar.
         let asking = self.closing.is_some();
-        cfg!(target_os = "linux").then(|| {
+        cfg!(not(target_os = "macos")).then(|| {
             control("settings")
                 .size(px(24.0))
                 .rounded_md()

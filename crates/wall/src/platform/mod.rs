@@ -3,7 +3,7 @@
 //!
 //! macOS reaches into AppKit for the native view (so raw input can be watched),
 //! the title-bar height (left out of captures), the screen-recording permission,
-//! and a full menu bar. Linux has none of that yet: the native view is nothing,
+//! and a full menu bar. Linux and Windows have none of that yet: the native view is nothing,
 //! the title bar is zero, recording is always allowed, and instead of a menu there are
 //! only its shortcuts.
 //!
@@ -22,6 +22,11 @@
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::*;
 
 #[cfg(target_os = "linux")]
 mod linux;

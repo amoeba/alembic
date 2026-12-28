@@ -1,4 +1,4 @@
-//! The Linux fake clients. Phase 1 stub: it announces a handful of clients so
+//! The fake clients on Linux and Windows. It announces a handful of clients so
 //! the wall shows populated-but-blank tiles (name, characters and vitals, no
 //! live picture yet). Set WALL_LOG to see the messages they get. The only one they
 //! act on is the right button, for mouse look.

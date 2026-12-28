@@ -5971,6 +5971,7 @@ dependencies = [
  "ureq",
  "wayland-client",
  "wayland-protocols",
+ "windows 0.62.2",
  "x11rb",
  "xgpui",
  "xgpui-gpu-interop",

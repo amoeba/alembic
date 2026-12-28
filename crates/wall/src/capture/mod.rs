@@ -10,8 +10,9 @@
 //!   client's latest frame, or `None` for a blank tile.
 //!
 //! macOS captures with ScreenCaptureKit and paints a `CVPixelBuffer` via gpui's
-//! `surface()` element. Linux captures redirected X11/Xwayland windows and (in a
-//! later step) composites them zero-copy through `xgpui-gpu-interop`.
+//! `surface()` element. Linux captures redirected X11/Xwayland windows, Windows uses
+//! Windows.Graphics.Capture, and both composite them zero-copy through
+//! `xgpui-gpu-interop`.
 
 /// The widest a client that isn't being played is captured. Tiles are at most about
 /// 320 logical pixels wide, so this covers them pixel for pixel on a 2x display.
@@ -24,7 +25,7 @@ const TILE_WIDTH: f64 = 640.0;
 /// The most frames a second to capture from a client, even on faster displays.
 const MAX_FPS: i32 = 60;
 
-/// The size of the frames to show a client with, in pixels. Shared by both
+/// The size of the frames to show a client with, in pixels. Shared by all
 /// backends so the wall looks the same everywhere.
 ///
 /// Never larger than the client, except that neither side is ever zero.
@@ -49,10 +50,17 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{Captured, Frame, Frames, frame_time, now, start, tile_child};
 
+// These two capture in their own way, and share the rest.
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::{Captured, Frames, frame_time, now, start, tile_child};
+#[path = "linux.rs"]
+mod native;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod native;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod shared;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use shared::{Captured, Frames, frame_time, now, start, tile_child};
 
 #[cfg(test)]
 mod tests {

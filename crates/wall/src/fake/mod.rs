@@ -3,14 +3,14 @@
 //!
 //! The servers, accounts and settings are shared; how the clients are simulated
 //! and drawn is per-platform. macOS runs the full fake world and paints each
-//! client into a `CVPixelBuffer`. Linux (phase 1) just announces a handful of
+//! client into a `CVPixelBuffer`. Linux and Windows just announce a handful of
 //! clients so the wall shows blank tiles.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
-use libalembic::client_config::{LaunchCommand, WineClientConfig};
+use libalembic::client_config::{LaunchCommand, WindowsClientConfig, WineClientConfig};
 use libalembic::community::CommunityServer;
 use libalembic::link::Report;
 use libalembic::scanner::{Discovery, Found};
@@ -30,10 +30,10 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::start;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::start;
+#[cfg(not(target_os = "macos"))]
+mod blank;
+#[cfg(not(target_os = "macos"))]
+pub use blank::start;
 
 /// Pretend to put Alembic's DLL into a client or take it out, which always works.
 fn inject(events: UnboundedSender<Event>) -> Inject {
@@ -118,6 +118,18 @@ pub fn config(configured: bool) -> Config {
 }
 
 pub(crate) fn found(prefix: &str, final_build: bool) -> Found {
+    if cfg!(target_os = "windows") {
+        return Found {
+            config: ClientConfigType::Windows(WindowsClientConfig {
+                name: format!("Asheron's Call - {prefix}"),
+                client_path: format!("{prefix}/acclient.exe").into(),
+                dlls: vec![],
+                selected_dll: None,
+            }),
+            final_build,
+            has_data: true,
+        };
+    }
     Found {
         config: ClientConfigType::Wine(WineClientConfig {
             name: format!("Wine: {prefix}"),
