@@ -77,6 +77,8 @@ impl Viewport {
 #[derive(Default)]
 struct State {
     playing: Option<u32>,
+    /// Whether input is ours for now, even though a client is being played.
+    paused: bool,
     viewport: Viewport,
     /// Keys held down in the client, with how to release them.
     held: HashMap<u16, Key>,
@@ -109,6 +111,11 @@ fn hold_pointer(hold: bool) {
 }
 
 impl State {
+    /// The client that gets input.
+    fn target(&self) -> Option<u32> {
+        self.playing.filter(|_| !self.paused)
+    }
+
     /// Add to how far the mouse has moved, in points. Returns the LPARAM for the whole
     /// pixels of it.
     fn turn(&mut self, x: f64, y: f64) -> Option<u32> {
@@ -219,6 +226,25 @@ impl Input {
         }
     }
 
+    /// Keep input from the client played, or give it back. It lets go of everything held
+    /// down, but stays active.
+    pub fn pause(&self, on: bool) {
+        if on {
+            self.release();
+            self.look(false);
+        }
+        // What has come in until now is ours.
+        #[cfg(target_os = "linux")]
+        if !on {
+            self.catch_up();
+            self.leave_out_repeats();
+        }
+        let mut state = self.state.borrow_mut();
+        state.paused = on;
+        state.position = None;
+        state.scroll = 0.0;
+    }
+
     /// Tell a client that it's active, so that it runs at full speed.
     pub fn wake(&self, pid: u32) {
         self.send(pid, WM_ACTIVATE, 1, 0);
@@ -271,6 +297,10 @@ impl Input {
     #[cfg(target_os = "macos")]
     fn handle(&self, event: &NSEvent) -> bool {
         let mut state = self.state.borrow_mut();
+        if state.paused {
+            // A held key isn't an answer.
+            return event.r#type() == NSEventType::KeyDown && event.isARepeat();
+        }
         let Some(pid) = state.playing else {
             return false;
         };
@@ -289,11 +319,14 @@ impl Input {
                     return event.isARepeat();
                 }
                 let code = event.keyCode();
-                if let Some(key) = Key::from_mac(code)
-                    && !event.isARepeat()
-                {
-                    state.held.insert(code, key);
-                    send(WM_KEYDOWN, key.vk, key.lparam(false));
+                if let Some(key) = Key::from_mac(code) {
+                    if !event.isARepeat() {
+                        state.held.insert(code, key);
+                        send(WM_KEYDOWN, key.vk, key.lparam(false));
+                    } else if !state.held.contains_key(&code) {
+                        // It was pressed for something else, like answering a question.
+                        return true;
+                    }
                 }
                 let text = event.characters().map(|t| t.to_string());
                 for c in text.unwrap_or_default().encode_utf16() {
@@ -582,6 +615,10 @@ impl Input {
         self.state.borrow().viewport
     }
 
+    pub fn looks(&self) -> bool {
+        self.state.borrow().look.is_some()
+    }
+
     /// Pretend that W is held down.
     pub fn hold_w(&self) {
         let w = Key::from_mac(13).unwrap();
@@ -688,6 +725,26 @@ mod tests {
         );
         // A deliberate ⌘W still gets through.
         assert!(!input.handle(&key(NSEventType::KeyDown, COMMAND, false)));
+    }
+
+    #[test]
+    fn pausing_keeps_input_until_it_ends() {
+        let (input, sent) = playing();
+        input.handle(&key(NSEventType::KeyDown, NONE, false));
+        sent.borrow_mut().clear();
+        input.pause(true);
+        assert_eq!(*sent.borrow(), [(WM_KEYUP, 0x57)]);
+        // gpui gets new presses, and nobody gets held keys.
+        assert!(input.handle(&key(NSEventType::KeyDown, NONE, true)));
+        assert!(!input.handle(&key(NSEventType::KeyUp, NONE, false)));
+        assert!(!input.handle(&key(NSEventType::KeyDown, NONE, false)));
+        input.pause(false);
+        // What answered can still be held.
+        assert!(input.handle(&key(NSEventType::KeyDown, NONE, true)));
+        input.handle(&key(NSEventType::KeyUp, NONE, false));
+        assert_eq!(sent.borrow().len(), 1);
+        input.handle(&key(NSEventType::KeyDown, NONE, false));
+        assert_eq!(sent.borrow().len(), 3);
     }
 
     #[test]

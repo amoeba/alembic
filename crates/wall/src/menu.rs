@@ -103,7 +103,7 @@ pub fn show(cx: &App) {
         Menu::new("File").items([
             MenuItem::action("Launch Picked Accounts", LaunchPicked),
             MenuItem::separator(),
-            MenuItem::action("Close Client", CloseClient),
+            MenuItem::action("Close Client…", CloseClient),
             MenuItem::action("Close Window", CloseWindow),
         ]),
         // For text fields.
