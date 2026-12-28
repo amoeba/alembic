@@ -1,12 +1,20 @@
 //! Linux platform glue. Phase 1 has no native window chrome to reach for: the
 //! native view is nothing, the title bar is zero, recording is always allowed,
-//! and there's no menu bar.
+//! and there's no menu bar, only the shortcuts that it would have.
 
-use gpui::{App, Window};
+use gpui::{App, KeyBinding, Window};
+
+use crate::settings::{self, CloseWindow, OpenSettings};
+use crate::text_field::{Copy, Cut, Paste, SelectAll};
 
 /// The shortcuts to show in the status bar.
 pub const PLAYING_HINT: &str = "Ctrl+Alt+E wall   Ctrl+Alt+[ ] switch";
 pub const WALL_HINT: &str = "Ctrl+Alt+1–9 play";
+pub const SETTINGS_KEYS: &str = "Ctrl+Alt+,";
+
+/// What the desktop knows our windows by. Wayland only brings one to the front if it has
+/// this.
+pub const APP_ID: &str = "alembic-wall";
 
 /// Input is watched through the window itself.
 pub type NativeView = ();
@@ -28,6 +36,19 @@ pub fn can_record() -> bool {
 
 pub fn ask_to_record() {}
 
-pub fn init_menu(_cx: &mut App) {}
+pub fn init_menu(cx: &mut App) {
+    crate::prompt::init(cx);
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(settings::open));
+    // The game gets these while it's played, as they only work where they're of use.
+    let (window, field) = (Some(settings::CONTEXT), Some("TextField"));
+    cx.bind_keys([
+        // On the wall, this closes the client being played.
+        KeyBinding::new("ctrl-alt-w", CloseWindow, window),
+        KeyBinding::new("ctrl-x", Cut, field),
+        KeyBinding::new("ctrl-c", Copy, field),
+        KeyBinding::new("ctrl-v", Paste, field),
+        KeyBinding::new("ctrl-a", SelectAll, field),
+    ]);
+}
 
 pub fn show_menu(_cx: &App) {}

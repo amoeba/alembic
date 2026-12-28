@@ -1,9 +1,12 @@
 //! First-time setup, a step at a time. It can be skipped at any step, and opened again
 //! from the Alembic menu.
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Render, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Entity, EventEmitter, FocusHandle, Render, SharedString, Window, div, prelude::*, px, rgb,
+};
 
 use crate::config::Config;
+use crate::platform::SETTINGS_KEYS;
 use crate::setup::{Pane, Panes};
 use crate::ui::{ACCENT, BACKGROUND, BORDER, GOOD, MUTED, button, main_button};
 
@@ -33,7 +36,7 @@ impl Wizard {
         Self {
             config: Config::shared(cx),
             // This starts looking for the client during the welcome.
-            panes: cx.new(|cx| Panes::new(Pane::ALL[0], true, window, cx)),
+            panes: cx.new(|cx| Panes::new(Pane::all()[0], true, window, cx)),
             step: Step::Welcome,
             focus,
         }
@@ -43,7 +46,7 @@ impl Wizard {
         self.step = step;
         if let Step::Pane(i) = step {
             self.panes
-                .update(cx, |panes, cx| panes.show(Pane::ALL[i], cx));
+                .update(cx, |panes, cx| panes.show(Pane::all()[i], cx));
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -56,7 +59,7 @@ impl Wizard {
                 if !self.panes.update(cx, |panes, cx| panes.leave(window, cx)) {
                     return;
                 }
-                if i + 1 < Pane::ALL.len() {
+                if i + 1 < Pane::all().len() {
                     Step::Pane(i + 1)
                 } else {
                     Step::Done
@@ -71,7 +74,7 @@ impl Wizard {
         let previous = match self.step {
             Step::Welcome | Step::Pane(0) => Step::Welcome,
             Step::Pane(i) => Step::Pane(i - 1),
-            Step::Done => Step::Pane(Pane::ALL.len() - 1),
+            Step::Done => Step::Pane(Pane::all().len() - 1),
         };
         self.go(previous, window, cx);
     }
@@ -97,17 +100,19 @@ impl Wizard {
             true => (true, "Screen recording allowed".into()),
             false => (false, "Screen recording isn't allowed yet".into()),
         };
-        let lines = [
-            client,
-            recording,
+        let mut lines = vec![client];
+        if Pane::all().contains(&Pane::Recording) {
+            lines.push(recording);
+        }
+        lines.extend([
             count(config.settings.servers.len(), "server"),
             count(config.settings.accounts.len(), "account"),
-        ];
+        ]);
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(lines.map(|(done, line)| {
+            .children(lines.into_iter().map(|(done, line)| {
                 div()
                     .flex()
                     .gap_2()
@@ -125,7 +130,7 @@ impl Wizard {
 
 impl Render for Wizard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = |title: &'static str, text: &'static str| {
+        let page = |title: &'static str, text: SharedString| {
             div()
                 .size_full()
                 .flex()
@@ -138,13 +143,13 @@ impl Render for Wizard {
         let content = match self.step {
             Step::Welcome => page(
                 "Welcome to Alembic",
-                "Run several Asheron's Call clients, watch them all at once, and jump into any of them. Setting up takes a minute or two: finding the game, then adding your servers and accounts.",
+                "Run several Asheron's Call clients, watch them all at once, and jump into any of them. Setting up takes a minute or two: finding the game, then adding your servers and accounts.".into(),
             )
             .into_any_element(),
             Step::Pane(_) => self.panes.clone().into_any_element(),
             Step::Done => page(
                 "You're all set",
-                "You can change any of this in Settings (⌘,). To play, pick accounts in the sidebar, then click Launch.",
+                format!("You can change any of this in Settings ({SETTINGS_KEYS}). To play, pick accounts in the sidebar, then click Launch.").into(),
             )
             .child(self.summary(cx))
             .into_any_element(),
@@ -152,9 +157,9 @@ impl Render for Wizard {
         let position = match self.step {
             Step::Welcome => 0,
             Step::Pane(i) => i + 1,
-            Step::Done => Pane::ALL.len() + 1,
+            Step::Done => Pane::all().len() + 1,
         };
-        let dots = (0..Pane::ALL.len() + 2).map(|i| {
+        let dots = (0..Pane::all().len() + 2).map(|i| {
             let color = if i == position { ACCENT } else { BORDER };
             div().size(px(6.0)).rounded_full().bg(rgb(color))
         });
@@ -223,7 +228,7 @@ impl Render for Wizard {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use futures::channel::mpsc::unbounded;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
@@ -232,7 +237,7 @@ mod tests {
     use crate::backend::Backend;
     use crate::capture::Frames;
     use crate::sidebar::View;
-    use crate::{Wall, fake, menu};
+    use crate::{Wall, fake, platform};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector);
@@ -244,23 +249,14 @@ mod tests {
     /// The app, as if for the first time.
     fn open(cx: &mut TestAppContext) -> (Entity<Wall>, Entity<Config>, &mut VisualTestContext) {
         let config = cx.update(|cx| {
-            menu::init(cx);
+            platform::init_menu(cx);
             fake::config(false).share(cx)
         });
-        let backend = Backend {
-            send: Box::new(|_| {}),
-            watch: Box::new(|_| {}),
-            launch: Box::new(|_, _| {}),
-            configure: Box::new(|_| {}),
-            reconnect: Box::new(|| {}),
-            inject: Box::new(|_, _| {}),
-            type_line: Box::new(|_, _| Ok(())),
-        };
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;
             Wall::new(
                 View::default(),
-                backend,
+                Backend::inert(),
                 Frames::default(),
                 events,
                 None,
@@ -285,7 +281,10 @@ mod tests {
             assert_eq!(config.client().unwrap().name(), "Wine: /fake/ac");
         });
 
-        click(cx, "next");
+        if cfg!(target_os = "macos") {
+            // Past the permission to record the screen.
+            click(cx, "next");
+        }
         click(cx, "add-community-1");
         // Continuing adds what's been typed, but not if there's something wrong with it.
         click(cx, "server-name");

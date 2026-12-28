@@ -14,6 +14,7 @@ use libalembic::scanner::Discovery;
 use libalembic::settings::{ClientConfigType, ServerInfo};
 
 use crate::config::Config;
+use crate::graphics::Graphics;
 use crate::text_field::{Submitted, TextField};
 use crate::ui::{BAD, BORDER, CHOSEN, GOOD, HOVER, MUTED, WARNING, button, main_button, pill};
 
@@ -26,7 +27,14 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 4] = [Pane::Client, Pane::Recording, Pane::Servers, Pane::Accounts];
+    /// The ones for this system. Only macOS needs permission to record the screen.
+    pub fn all() -> &'static [Pane] {
+        if cfg!(target_os = "macos") {
+            &[Pane::Client, Pane::Recording, Pane::Servers, Pane::Accounts]
+        } else {
+            &[Pane::Client, Pane::Servers, Pane::Accounts]
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -501,7 +509,43 @@ impl Panes {
                     .into_any_element(),
             );
         }
+        if cfg!(target_os = "linux") {
+            pane.push(self.graphics_choice(cx));
+            pane.push(muted(
+                "What draws the game in clients you launch. Automatic follows Wine's settings if they say, and otherwise uses DXVK if it's installed.",
+            ));
+        }
         pane
+    }
+
+    fn graphics_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.config.read(cx).graphics;
+        let choice = |label: &'static str, graphics: Graphics| {
+            pill(("graphics", graphics as usize), chosen == graphics)
+                .child(label)
+                .on_click(cx.listener(move |panes, _, _, cx| {
+                    panes
+                        .config
+                        .update(cx, |config, cx| config.choose_graphics(graphics, cx));
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .pr_2()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Graphics"),
+            )
+            .children([
+                choice("Automatic", Graphics::Automatic),
+                choice("DXVK", Graphics::Dxvk),
+                choice("Wine", Graphics::Wine),
+            ])
+            .into_any_element()
     }
 
     fn recording_pane(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

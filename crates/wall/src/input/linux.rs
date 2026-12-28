@@ -46,6 +46,13 @@ pub(super) struct Native {
     noticed: bool,
 }
 
+impl Native {
+    /// Whether gpui is all we hear about keys from.
+    fn is_deaf(&self) -> bool {
+        self.wayland.is_none() && self.x11.is_none()
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Raw {
     Key {
@@ -120,7 +127,7 @@ impl Input {
             if native.wayland.is_none() {
                 native.x11 = X11::new(window);
             }
-            if native.wayland.is_none() && native.x11.is_none() {
+            if native.is_deaf() {
                 native.problem = Some(DEAF);
             }
         }
@@ -163,10 +170,26 @@ impl Input {
     }
 
     /// See every key before the launcher's shortcuts do, and keep one that's held from
-    /// running them again. gpui's repeats are like any other press to them.
-    pub fn guard_shortcuts(&self, cx: &mut App) -> Subscription {
+    /// running them again. gpui's repeats are like any other press to them. We only hear
+    /// about keys in this window, so others are left alone.
+    pub fn guard_shortcuts(&self, window: &Window, cx: &mut App) -> Subscription {
         let input = self.clone();
-        cx.intercept_keystrokes(move |event, _, cx| {
+        let guarded = window.window_handle();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != guarded {
+                // If it closes that window, it can go on repeating in this one.
+                let (closed, native) = (window.window_handle(), input.native.clone());
+                let keystroke = event.keystroke.clone();
+                cx.defer(move |cx| {
+                    if !cx.windows().contains(&closed) {
+                        native.borrow_mut().press = Press {
+                            keystroke,
+                            ..Press::default()
+                        };
+                    }
+                });
+                return;
+            }
             if !input.pressed(&event.keystroke) && is_shortcut(&event.keystroke.modifiers) {
                 cx.stop_propagation();
             }
@@ -447,7 +470,7 @@ impl Input {
     pub fn key_up(&self) {
         self.catch_up();
         let mut native = self.native.borrow_mut();
-        if native.wayland.is_none() && native.x11.is_none() {
+        if native.is_deaf() {
             // Nothing else says so, and the next press would look like a repeat.
             native.press = Press::default();
         }

@@ -253,7 +253,9 @@ pub fn launch(
             }
             let event = match launch_one(&client, address, graphics, server, account) {
                 Ok(pid) => Event::Launched(pid, AccountKey::new(server, account)),
-                Err(error) => Event::Failed(format!("{}: {error:#}", account.username)),
+                Err(error) => {
+                    Event::LaunchFailed(AccountKey::new(server, account), format!("{error:#}"))
+                }
             };
             live.send(&events, event);
         }
