@@ -8,11 +8,12 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, FontWeight, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::LaunchOptions;
+use crate::context_menu::Target;
 use crate::graphics::Graphics;
 use crate::ui::{ACCENT, CHOSEN, HOVER, MUTED, pill};
 use crate::{Client, SIDEBAR, STATUS_BAR, Wall};
@@ -462,6 +463,11 @@ impl Wall {
             _ => None,
         };
 
+        let target = match (entry.pid, entry.account) {
+            (Some(pid), _) => Some(Target::Client(pid)),
+            (None, account) => account.map(Target::Account),
+        };
+
         div()
             .id(id)
             .debug_selector(|| format!("{}-{}", id.0, id.1))
@@ -507,13 +513,30 @@ impl Wall {
             .on_click(cx.listener(move |wall, _, _, cx| {
                 if let Some(pid) = entry.pid {
                     wall.play(Some(pid));
-                } else if let Some(i) = entry.account
-                    && !wall.ticked.remove(&i)
-                {
-                    wall.ticked.insert(i);
+                } else if let Some(i) = entry.account {
+                    wall.toggle_picked(i);
                 }
                 cx.notify();
             }))
+            .when_some(target, |row, target| {
+                row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |wall, event, _, cx| wall.open_menu(target, event, cx)),
+                )
+            })
+    }
+
+    /// Pick an account to launch, or not after all.
+    pub fn toggle_picked(&mut self, i: usize) {
+        if !self.ticked.remove(&i) {
+            self.ticked.insert(i);
+        }
+    }
+
+    /// Whether this account has no client.
+    pub fn is_stopped(&self, i: usize) -> bool {
+        let entries = self.entries();
+        entries.iter().any(|e| e.account == Some(i) && e.pid.is_none())
     }
 
     fn graphics_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

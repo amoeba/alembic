@@ -4,6 +4,7 @@
 mod backend;
 mod capture;
 mod config;
+mod context_menu;
 mod fake;
 #[cfg(target_os = "linux")]
 mod focus;
@@ -33,17 +34,18 @@ use anyhow::{Context as _, Result};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, KeyBinding, Render, SharedString, Window,
-    WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, Render, SharedString,
+    Window, WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use libalembic::characters::{AccountKey, ClientState, Screen};
 use libalembic::link::{Report, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
-use backend::{Backend, Configure, Inject, Launch, Reconnect, TypeLine, Watch};
+use backend::{Backend, Configure, Inject, Launch, LaunchOptions, Reconnect, TypeLine, Watch};
 use capture::Frames;
 use config::{Config, Sources};
+use context_menu::Target;
 use input::{Input, Viewport};
 use pages::{ChatLog, Page};
 use sidebar::View;
@@ -264,6 +266,8 @@ struct Wall {
     view: View,
     /// Whether the panel to change the view is open.
     view_open: bool,
+    /// The context menu, while it's open.
+    menu: Option<context_menu::Menu>,
 
     frames: Frames,
     input: Input,
@@ -416,6 +420,7 @@ impl Wall {
             ticked: HashSet::new(),
             view: list,
             view_open: false,
+            menu: None,
             frames,
             #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
@@ -465,6 +470,7 @@ impl Wall {
             self.accounts = settings.accounts.clone();
             // These are indices, so they could be for other accounts now.
             self.ticked.clear();
+            self.menu = None;
         }
         (self.configure)(config.client());
         cx.notify();
@@ -703,6 +709,7 @@ impl Wall {
             self.page = Page::Clients;
         }
         self.view_open = false;
+        self.menu = None;
         self.stats = Stats::default();
         self.input.play(pid);
         if let Some(before) = before.filter(|_| before == self.focused) {
@@ -775,9 +782,14 @@ impl Wall {
     fn launch(&mut self) {
         let mut ticked: Vec<usize> = self.ticked.drain().collect();
         ticked.sort();
+        self.launch_accounts(ticked, self.view.launch);
+    }
+
+    /// Launch these accounts, by their indices.
+    fn launch_accounts(&mut self, indices: Vec<usize>, options: LaunchOptions) {
         self.error = None;
         let mut accounts = Vec::new();
-        for i in ticked {
+        for i in indices {
             let account = self.accounts[i].clone();
             if let Some(server) = self.servers.get(account.server_index) {
                 accounts.push((server.clone(), account));
@@ -787,7 +799,7 @@ impl Wall {
                 self.error = Some(error.into());
             }
         }
-        (self.launch)(accounts, self.view.launch);
+        (self.launch)(accounts, options);
     }
 
     /// Keep a client awake while its own window is in use, as if it was played here. We're
@@ -1132,10 +1144,17 @@ impl Render for Wall {
                             .id(("tile", pid as usize))
                             .cursor_pointer()
                             .hover(|tile| tile.border_2().border_color(rgb(0x3b6fd4)))
+                            .debug_selector(move || format!("tile-{pid}"))
                             .on_click(cx.listener(move |wall, _, _, cx| {
                                 wall.play(Some(pid));
                                 cx.notify();
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |wall, event, _, cx| {
+                                    wall.open_menu(Target::Client(pid), event, cx);
+                                }),
+                            )
                             .child(
                                 div()
                                     .absolute()
@@ -1200,6 +1219,16 @@ impl Render for Wall {
             .children(front)
             .map(|root| self.with_input(root, cx))
             .child(self.status_bar(frame, cx))
+            .children(self.context_menu(cx))
+            .when(self.menu.is_some(), |root| {
+                root.on_key_down(cx.listener(|wall, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        wall.menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
             .into_any_element();
         self.framed(frame, content, window, cx)
     }
