@@ -48,8 +48,8 @@ Tick **Launch without Relay** to launch clients without Alembic's DLL, such as t
 
 On Linux, **Graphics** is what draws the game in clients you launch:
 
-- **Automatic** follows any `d3d9` override you set in Wine or in the client's launch settings. If there's none, it uses DXVK if that's installed in the Wine prefix or beside the game, as Lutris does by default, and otherwise Wine's own Direct3D. If DXVK is installed but doesn't work on your GPU, choose **Wine**.
-- **DXVK** always uses DXVK. It has to be installed already, in the prefix or beside the game, as Alembic doesn't install it, and your GPU needs a 32-bit Vulkan driver.
+- **Automatic** follows any `d3d9` override you set in Wine or in the client's launch settings. If there's none, it uses DXVK if that's installed in the Wine prefix, as Lutris does by default, and otherwise Wine's own Direct3D. If DXVK is installed but doesn't work on your GPU, choose **Wine**.
+- **DXVK** always uses DXVK. It has to be installed in the prefix already, as Alembic doesn't install it, and your GPU needs a 32-bit Vulkan driver.
 - **Wine** always uses Wine's own Direct3D, even if DXVK is installed.
 
 ### Fake clients
