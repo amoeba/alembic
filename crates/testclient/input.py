@@ -39,6 +39,9 @@ STEPS = [
     (0x20C, 2 << 16, at(50, 60), "forward up 50,60"),
     (0x20A, 120 << 16, at(400, 300), "wheel 120 400,300"),
     (0x20A, (-120 & 0xFFFF) << 16, at(400, 300), "wheel -120 400,300"),
+    # Mouse look, which is how far it moved: MOUSE_MOVED in libalembic's link.rs.
+    (0xA1EB, 0, at(1, -3), "turn 1,-3"),
+    (0xA1EB, 0, at(-200, 150), "turn -200,150"),
     (0x100, 0x57, 0x00110001, "key down 0x57 scan 0x11"),
     (0x102, ord("w"), 1, "typed 'w'"),
     (0x101, 0x57, 0xC0110001 - (1 << 32), "key up 0x57 scan 0x11"),
