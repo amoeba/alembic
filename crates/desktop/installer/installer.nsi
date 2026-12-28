@@ -7,7 +7,7 @@
 !define COMP_NAME "Alembic contributors"
 !define VERSION "0.1.0.0"
 !define COPYRIGHT "Alembic contributors"
-!define DESCRIPTION "Provides automatic updates for the voxel RPG Veloren."
+!define DESCRIPTION "Installer for Alembic, an Asheron's Call launcher"
 !define INSTALLER_NAME "alembic-installer.exe"
 !define MAIN_APP_EXE "alembic.exe"
 !define ICON "../assets/alembic.ico"
