@@ -8,6 +8,7 @@ readme = "README.md"
 repository.workspace = true
 license.workspace = true
 publish = false
+default-run = "testclient"
 
 [target.'cfg(windows)'.dependencies]
 anyhow = { workspace = true }

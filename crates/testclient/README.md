@@ -57,7 +57,7 @@ python3 crates/testclient/input.py
 
 ## What it doesn't do
 
-- Launch from a launcher: `cork launch --multi` and `--background` patch code that's only in `acclient.exe`, so they refuse this. Start it yourself.
+- Launch from a launcher: `cork launch --multi` patches code that's only in `acclient.exe`, so it refuses this. Start it yourself.
 - Have characters, vitals or chat. Those come from the game's memory and Alembic's DLL. For them, use the gpui launcher's `--fake`.
 
 ## Injecting
@@ -73,6 +73,22 @@ wineboot -i
 wineserver -p300
 python3 crates/testclient/injection.py
 ```
+
+## Opening without taking the keyboard
+
+`src/bin/opening.rs` stands in for how the game opens its window. It has the game's own code for that, at the same addresses, so `cork launch` can patch and start it like the game. It draws nothing. If `OPENING_LOG` is set, it prints to that file.
+
+`opening.py` uses it to check that clients opened with `cork launch --inactive` leave the keyboard alone until they're clicked. It types and clicks, so give it a display of its own. Window managers differ in what they focus, so it needs one of those too:
+
+```sh
+cargo build --target i686-pc-windows-gnu -p cork -p testclient
+Xvfb :99 -screen 0 1600x1000x24 &
+export DISPLAY=:99
+xfwm4 &
+python3 crates/testclient/opening.py
+```
+
+It can't check GNOME on Wayland, which doesn't let it type.
 
 ## Tests
 

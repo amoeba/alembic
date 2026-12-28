@@ -275,12 +275,14 @@ fn launch_one(
         command.env(crate::graphics::VARIABLE, overrides);
     }
     command.args(["launch", "--multi"]);
-    // It also keeps clicks on the client's own window from activating it, which leaves the
-    // client slow there. So on Linux we do without, though then each client that opens can
-    // take the keyboard from the one being played.
-    if cfg!(target_os = "macos") {
-        command.arg("--background");
-    }
+    // New clients shouldn't take the keyboard from the one being played. On macOS that also
+    // takes keeping clicks on the client's own window from activating it. On Linux it
+    // doesn't, and there it would leave the client slow in its own window.
+    command.arg(if cfg!(target_os = "macos") {
+        "--background"
+    } else {
+        "--inactive"
+    });
     command
         .arg("--client")
         .arg(&client.client_path)

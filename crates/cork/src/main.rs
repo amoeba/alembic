@@ -15,6 +15,10 @@ mod relay;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::HWND;
 
 #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
 #[allow(unused_imports)]
@@ -75,6 +79,11 @@ enum Commands {
         /// Don't bring the client to the front when it opens
         #[arg(long)]
         background: bool,
+
+        /// Open the client without taking the keyboard from the window that has it. Unlike
+        /// with --background, clicking the client activates it as usual.
+        #[arg(long, conflicts_with = "background")]
+        inactive: bool,
     },
 
     /// Pass input to running clients, whether or not they're focused. See relay.rs.
@@ -95,6 +104,7 @@ fn launch_client_with_injection(
     multi: bool,
     alembic_dll: bool,
     background: bool,
+    inactive: bool,
 ) -> Result<()> {
     if dll_path.is_some() || alembic_dll {
         println!("Cork: Launching AC client with DLL injection");
@@ -164,6 +174,7 @@ fn launch_client_with_injection(
 
     println!("\nStarting process...");
 
+    let mut disabled = false;
     let pid = libalembic::injector::launch_suspended(client_path, &arguments, |process| {
         if multi {
             libalembic::injector::allow_multiple_clients(process)?;
@@ -171,6 +182,12 @@ fn launch_client_with_injection(
         // Coming to the front is a nuisance, but no reason not to start.
         if background && let Err(error) = libalembic::injector::open_in_background(process) {
             println!("Warning: {error:#}");
+        }
+        if inactive {
+            match libalembic::injector::open_inactive(process) {
+                Ok(()) => disabled = true,
+                Err(error) => println!("Warning: {error:#}"),
+            }
         }
         if let Some(dll) = &alembic_dll {
             let dll = dll.to_str().context("Path to alembic.dll isn't Unicode")?;
@@ -185,6 +202,49 @@ fn launch_client_with_injection(
     // Read by the wall launcher, to match clients with accounts.
     println!("PID {pid}");
 
+    if disabled {
+        enable_when_open(pid)?;
+    }
+    Ok(())
+}
+
+/// How long a client's window stays disabled once it's open: enough for the window manager
+/// to have decided not to focus it, even when it's busy.
+#[cfg(target_os = "windows")]
+const DISABLED_TIME: Duration = Duration::from_secs(2);
+
+/// Wait for a client started with `open_inactive` to open its window, and enable that.
+///
+/// Prints nothing, as whoever launched the client may have gone by now. Ctrl-C in a terminal
+/// doesn't leave the window disabled: under Wine it ends the client along with us.
+#[cfg(target_os = "windows")]
+fn enable_when_open(pid: u32) -> Result<()> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindowVisible};
+
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+        .context("Failed to wait for the client's window")?;
+    // Until it exits, however long it takes.
+    while unsafe { WaitForSingleObject(process, 100) } == WAIT_TIMEOUT {
+        let window = relay::client_windows().get(&pid).copied();
+        let Some(window) = window.map(|window| HWND(window as *mut _)) else {
+            continue;
+        };
+        // Not any message box it shows first.
+        let mut class = [0u16; 64];
+        let length = unsafe { GetClassNameW(window, &mut class) } as usize;
+        let is_game = String::from_utf16_lossy(&class[..length]) == "Turbine Device Class";
+        if is_game && unsafe { IsWindowVisible(window) }.as_bool() {
+            std::thread::sleep(DISABLED_TIME);
+            let _ = unsafe { EnableWindow(window, true) };
+            break;
+        }
+    }
+    unsafe { CloseHandle(process) }.ok();
     Ok(())
 }
 
@@ -201,6 +261,7 @@ fn launch_client_with_injection(
     _multi: bool,
     _alembic_dll: bool,
     _background: bool,
+    _inactive: bool,
 ) -> Result<()> {
     anyhow::bail!("Cork client launching is only supported on Windows");
 }
@@ -221,6 +282,7 @@ fn main() -> Result<()> {
             multi,
             alembic_dll,
             background,
+            inactive,
         } => launch_client_with_injection(
             &client,
             &hostname,
@@ -233,6 +295,7 @@ fn main() -> Result<()> {
             multi,
             alembic_dll,
             background,
+            inactive,
         ),
         #[cfg(target_os = "windows")]
         Commands::Relay => relay::run(),
