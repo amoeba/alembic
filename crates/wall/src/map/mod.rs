@@ -76,13 +76,17 @@ pub trait MapData: Send {
 
 /// Open the files of a game client.
 pub fn open(client: &ClientConfigType) -> Result<Box<dyn MapData>> {
+    open_folder(folder_of(client)?)
+}
+
+fn folder_of(client: &ClientConfigType) -> Result<PathBuf> {
     let path = client.client_path();
     let path = match client.wine_prefix() {
         Some(prefix) if is_windows_path(path) => in_prefix(&prefix, path)?,
         _ => path.to_path_buf(),
     };
     let folder = path.parent().context("the client isn't in a folder")?;
-    open_folder(folder.into())
+    Ok(folder.into())
 }
 
 /// Where a client in a Wine prefix is, whichever drive it's on.
@@ -1060,6 +1064,7 @@ fn arrow(heading: Option<f32>, color: u32) -> impl IntoElement {
 mod tests {
     use std::collections::HashSet;
 
+    use libalembic::client_config::WindowsClientConfig;
     use libalembic::link::Status;
 
     use super::*;
@@ -1086,6 +1091,21 @@ mod tests {
     }
 
     #[test]
+    fn clients_without_wine_are_where_they_say() {
+        // With a drive and backslashes on Windows.
+        let folder = std::env::temp_dir().join("Asheron's Call");
+        let client = ClientConfigType::Windows(WindowsClientConfig {
+            name: "Test".into(),
+            client_path: folder.join("acclient.exe"),
+            dlls: Vec::new(),
+            selected_dll: None,
+        });
+        assert_eq!(folder_of(&client).unwrap(), folder);
+    }
+
+    // There's no Wine on Windows, where `Z:` isn't the name of a folder.
+    #[cfg(not(windows))]
+    #[test]
     fn clients_can_be_on_any_drive() {
         let find = |path: &str| in_prefix(Path::new("/wine"), Path::new(path)).unwrap();
         let c = find(r"C:\AC\acclient.exe");
@@ -1108,15 +1128,10 @@ mod tests {
         let portal = in_folder(&folder, "client_portal.dat");
         let there = portal.is_file();
         std::fs::remove_dir_all(&prefix).unwrap();
-        assert_eq!(
-            client
-                .unwrap()
-                .parent()
-                .unwrap()
-                .to_string_lossy()
-                .to_lowercase(),
-            folder.to_string_lossy().to_lowercase()
-        );
+        // As paths, since Windows also takes either kind of slash.
+        let lowercase = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        let client = client.unwrap();
+        assert_eq!(lowercase(client.parent().unwrap()), lowercase(&folder));
         assert!(there);
     }
 
