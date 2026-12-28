@@ -127,9 +127,9 @@ Ejecting fails if another DLL has since hooked the same functions, and changes n
 
 ### Hiding the UI and the world
 
-**UI** and **World** in the status bar switch off drawing the game's UI and its 3D world. They're for the client being played, or for all of them while none is. If some clients have a part hidden and some don't, the first click shows it in all of them. To change only one client from the wall, right-click it.
+**UI** and **World** in the status bar switch off drawing the game's UI and its 3D world. They're for the client being played, or for all of them while none is. If some clients have a part hidden and some don't, its switch only has an outline, and the first click shows it in all of them. To change only one client from the wall, right-click it.
 
-A hidden UI is only out of sight. It still works, and still takes clicks where it is. The character screen always shows it. The world is the most work to draw, so hiding it saves the most, above all in idle clients. Without it, the background is black, characters carry on as usual, and the client draws at most 60 frames a second.
+A hidden UI is only out of sight. It still works, and still takes clicks where it is. The character screen always shows it. The world is the most work to draw, so hiding it saves the most, above all in idle clients. Without it, the background is black (with both hidden, the launcher says so in the picture), characters carry on as usual, and the client draws at most 60 frames a second.
 
 Clients stay like that until you switch it back, eject the DLL or close them. Newly launched clients show everything. This needs Alembic's DLL.
 
