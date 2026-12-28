@@ -250,7 +250,7 @@ mod tests {
         let backend = Backend {
             send: Box::new(|_| {}),
             watch: Box::new(|_| {}),
-            launch: Box::new(|_| {}),
+            launch: Box::new(|_, _| {}),
             configure: Box::new(|_| {}),
             reconnect: Box::new(|| {}),
             inject: Box::new(|_, _| {}),

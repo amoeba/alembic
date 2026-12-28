@@ -5,6 +5,8 @@ mod backend;
 mod capture;
 mod config;
 mod fake;
+#[cfg(target_os = "linux")]
+mod focus;
 mod http;
 mod input;
 mod link;
@@ -114,6 +116,9 @@ pub enum Event {
     Failed(String),
     /// Something that had failed with this error works again.
     Recovered(String),
+    /// Focus has moved. This is which client's own window has the keyboard now, if any.
+    #[cfg(any(test, target_os = "linux"))]
+    Focused(Option<u32>),
     /// Some client has a new frame.
     Frame,
 }
@@ -283,6 +288,8 @@ struct Wall {
     /// Whether the title bar is pressed, but hasn't been dragged yet.
     grabbed: bool,
     playing: Option<u32>,
+    /// The client whose own window has the keyboard. Only known on Linux.
+    focused: Option<u32>,
     /// The client zooming in or out, when that started, and where it started from.
     zoom: Option<(u32, Instant, f32)>,
     stats: Stats,
@@ -423,6 +430,7 @@ impl Wall {
             active: window.is_window_active(),
             grabbed: false,
             playing: None,
+            focused: None,
             zoom: None,
             stats: Stats::default(),
             relay: (RelayStatus::Unused, Instant::now()),
@@ -489,10 +497,14 @@ impl Wall {
                     // There's nothing to capture until now.
                     (self.watch)(self.playing);
                 }
-                if self.playing != Some(pid) {
+                if self.focused == Some(pid) {
+                    self.input.wake(pid);
+                } else if self.playing != Some(pid) {
                     self.input.idle(pid);
                 }
             }
+            #[cfg(any(test, target_os = "linux"))]
+            Event::Focused(pid) => self.focus_client(pid),
             Event::Gone(pid) => {
                 self.clients.remove(&pid);
                 self.chat.remove(pid);
@@ -676,7 +688,7 @@ impl Wall {
             (Some(pid), None) | (None, Some(pid)) => Some((pid, Instant::now(), zoomed)),
             (None, None) => None,
         };
-        self.playing = pid;
+        let before = std::mem::replace(&mut self.playing, pid);
         if pid.is_some() {
             // Which is what there is to go back to.
             self.page = Page::Clients;
@@ -684,6 +696,10 @@ impl Wall {
         self.view_open = false;
         self.stats = Stats::default();
         self.input.play(pid);
+        if let Some(before) = before.filter(|_| before == self.focused) {
+            // That told it that it's inactive, but its own window is in use.
+            self.input.wake(before);
+        }
         self.look();
         // Zooming out, the client stays sharp until `end_zoom`.
         if pid.is_some() {
@@ -762,7 +778,24 @@ impl Wall {
                 self.error = Some(error.into());
             }
         }
-        (self.launch)(accounts);
+        (self.launch)(accounts, self.view.launch);
+    }
+
+    /// Keep a client awake while its own window is in use, as if it was played here. We're
+    /// told after focus moves, even if it's back in the same window.
+    #[cfg(any(test, target_os = "linux"))]
+    fn focus_client(&mut self, pid: Option<u32>) {
+        let before = std::mem::replace(&mut self.focused, pid);
+        if let Some(before) = before.filter(|_| before != pid && before != self.playing) {
+            self.input.idle(before);
+        }
+        // Wine may have just told either that it's inactive.
+        if let Some(playing) = self.playing {
+            self.input.wake(playing);
+        }
+        if let Some(pid) = pid.filter(|_| pid != self.playing) {
+            self.input.wake(pid);
+        }
     }
 
     /// The character being played.
@@ -1340,7 +1373,7 @@ mod tests {
         let backend = Backend {
             send: Box::new(move |message| sent.borrow_mut().push(format!("{:#x}", message.id))),
             watch: Box::new(|_| {}),
-            launch: Box::new(|_| {}),
+            launch: Box::new(|_, _| {}),
             configure: Box::new(move |client| {
                 if client.is_none() {
                     configured.borrow_mut().push("stop".into());
@@ -1522,7 +1555,7 @@ mod tests {
         let launched = Rc::new(RefCell::new(Vec::new()));
         let names = launched.clone();
         wall.update(cx, |wall, _| {
-            wall.launch = Box::new(move |accounts| {
+            wall.launch = Box::new(move |accounts, _| {
                 let accounts = accounts.into_iter().map(|(_, account)| account.username);
                 names.borrow_mut().extend(accounts);
             });
@@ -1533,6 +1566,45 @@ mod tests {
             assert_eq!(error.as_ref(), "Fake 1: its server doesn't exist");
         });
         assert_eq!(*launched.borrow(), ["Fake 2"]);
+    }
+
+    #[gpui::test]
+    fn focusing_a_client_wakes_it(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        let (wake, idle) = (
+            [WM_ACTIVATE, WM_SETFOCUS].map(|id| format!("{id:#x}")),
+            [WM_KILLFOCUS, WM_ACTIVATE].map(|id| format!("{id:#x}")),
+        );
+        let mut sent = |event| {
+            log.borrow_mut().clear();
+            wall.update(cx, |wall, _| wall.handle(event));
+            log.borrow().clone()
+        };
+        // Client 1 is played here, so it has to stay awake too.
+        let both = [&wake[..], &wake[..]].concat();
+        assert_eq!(sent(Event::Appeared(2)), idle);
+        assert_eq!(sent(Event::Focused(Some(2))), both);
+        assert_eq!(sent(Event::Focused(None)), [&idle[..], &wake[..]].concat());
+        // Its window can have focus before we know it.
+        assert_eq!(sent(Event::Focused(Some(3))), both);
+        assert_eq!(sent(Event::Appeared(3)), wake);
+        assert_eq!(sent(Event::Focused(Some(1))), [&idle[..], &wake[..]].concat());
+        // Its own window losing focus doesn't matter, even if it only had it for a moment.
+        assert_eq!(sent(Event::Focused(None)), wake);
+        assert_eq!(sent(Event::Focused(None)), wake);
+    }
+
+    #[gpui::test]
+    fn a_focused_client_stays_awake_when_let_go(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, _| wall.handle(Event::Focused(Some(1))));
+        log.borrow_mut().clear();
+        // Such as from the dock, which doesn't give the launcher focus.
+        cx.cx.update(|cx| cx.shutdown());
+        let messages = [WM_KEYUP, WM_KILLFOCUS, WM_ACTIVATE, WM_ACTIVATE, WM_SETFOCUS];
+        let mut expected: Vec<_> = messages.iter().map(|id| format!("{id:#x}")).collect();
+        expected.push("stop".into());
+        assert_eq!(*log.borrow(), expected);
     }
 
     #[gpui::test]

@@ -179,8 +179,7 @@ impl Input {
             ..Default::default()
         };
         if let Some(new) = pid {
-            self.send(new, WM_ACTIVATE, 1, 0);
-            self.send(new, WM_SETFOCUS, 0, 0);
+            self.wake(new);
         }
     }
 
@@ -218,6 +217,12 @@ impl Input {
         for button in BUTTONS.iter().filter(|button| buttons & button.flag != 0) {
             self.send(pid, button.up, button.wparam(0), position);
         }
+    }
+
+    /// Tell a client that it's active, so that it runs at full speed.
+    pub fn wake(&self, pid: u32) {
+        self.send(pid, WM_ACTIVATE, 1, 0);
+        self.send(pid, WM_SETFOCUS, 0, 0);
     }
 
     pub fn idle(&self, pid: u32) {

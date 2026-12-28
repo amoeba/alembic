@@ -12,7 +12,8 @@ use gpui::{Context, FontWeight, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
-use crate::ui::{CHOSEN, HOVER, MUTED, pill};
+use crate::backend::LaunchOptions;
+use crate::ui::{ACCENT, CHOSEN, HOVER, MUTED, pill};
 use crate::{Client, SIDEBAR, STATUS_BAR, Wall};
 
 /// The height of the tabs, which the panel opens under.
@@ -53,6 +54,8 @@ pub struct View {
     order: OrderBy,
     /// Titles of groups that are folded away.
     collapsed: BTreeSet<String>,
+    #[serde(flatten)]
+    pub launch: LaunchOptions,
     /// Where to save, or None to only remember until we exit.
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -313,7 +316,9 @@ impl Wall {
             )
             // Nothing can be picked while only running clients are listed.
             .when(self.view.show != Show::Running, |sidebar| {
-                sidebar.child(self.launch_button(cx))
+                sidebar
+                    .child(self.relay_choice(cx))
+                    .child(self.launch_button(cx))
             })
     }
 
@@ -507,6 +512,39 @@ impl Wall {
             }))
     }
 
+    fn relay_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let without = self.view.launch.without_relay;
+        div()
+            .id("without-relay")
+            .debug_selector(|| "without-relay".into())
+            .flex_none()
+            .mx_3()
+            .mt_2()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|row| row.bg(rgb(HOVER)))
+            .text_xs()
+            .when(!without, |row| row.text_color(rgb(MUTED)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(12.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(MUTED))
+                    .when(without, |mark| mark.bg(rgb(ACCENT))),
+            )
+            .child("Launch without Relay")
+            .on_click(cx.listener(|wall, _, _, cx| {
+                wall.set_view(|view| view.launch.without_relay = !view.launch.without_relay, cx);
+            }))
+    }
+
     fn launch_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let count = self.ticked.len();
         div()
@@ -617,9 +655,10 @@ mod tests {
             type_line: Box::new(|_, _| Ok(())),
             launch: Box::new({
                 let launched = launched.clone();
-                move |accounts| {
+                move |accounts, options| {
                     let names = accounts.into_iter().map(|(s, a)| (s.name, a.username));
                     launched.borrow_mut().extend(names);
+                    assert!(options.without_relay);
                 }
             }),
         };
@@ -656,6 +695,7 @@ mod tests {
         click(cx, "heading-0");
         assert!(cx.debug_bounds("account-1").is_none());
         click(cx, "account-13");
+        click(cx, "without-relay");
         click(cx, "launch");
         assert_eq!(
             *launched.borrow(),
