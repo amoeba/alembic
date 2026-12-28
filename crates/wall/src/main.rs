@@ -2326,7 +2326,7 @@ mod tests {
         let text = |wall: &Wall| wall.closing_text(1);
         wall.update(cx, |wall, _| {
             let of = |question: &str, detail: &str| (question.to_string(), detail.to_string());
-            assert_eq!(text(wall), of("Close Client 1?", "No character is in the world."));
+            assert_eq!(text(wall), of("Close Client 1?", "A character may be in the world."));
             wall.handle(Event::Report(1, Report::Status(Some(Status::default()))));
             assert_eq!(text(wall), of("Close Client 1?", "Its character is in the world."));
             wall.handle(Event::Report(1, Report::Status(None)));
@@ -2341,6 +2341,9 @@ mod tests {
                 selected: Some(5),
                 ..Default::default()
             };
+            wall.handle(Event::State(1, state.clone()));
+            assert_eq!(text(wall), of("Close Fake 1?", "Bob may be in the world."));
+            state.screen = Screen::Login;
             wall.handle(Event::State(1, state.clone()));
             assert_eq!(text(wall), of("Close Fake 1?", "Bob isn't in the world."));
             state.screen = Screen::World;
@@ -2400,6 +2403,55 @@ mod tests {
         log.borrow_mut().clear();
         cx.simulate_keystrokes("escape escape escape");
         assert!(!asks(cx) && log.borrow().is_empty());
+    }
+
+    /// Press a button in the window, as part of a click or of a double click.
+    #[cfg(target_os = "linux")]
+    fn click_again(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, click_count: usize) {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            click_count,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            click_count,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn double_clicking_an_answer_does_nothing_more(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, _| wall.zoom = None);
+        let button = format!("{WM_LBUTTONDOWN:#x}");
+        ask(cx);
+        let at = cx.debug_bounds("cancel-close").unwrap().center();
+        click_again(cx, at, 1);
+        click_again(cx, at, 2);
+        assert!(!asks(cx) && !log.borrow().contains(&button));
+        // Another double click is the client's.
+        click_again(cx, at, 1);
+        click_again(cx, at, 2);
+        assert_eq!(log.borrow().iter().filter(|id| **id == button).count(), 2);
+
+        // Nor does it play a client on the wall.
+        wall.update(cx, |wall, cx| {
+            wall.show(Page::Clients);
+            wall.end_zoom();
+            wall.ask_to_close(1, cx);
+        });
+        assert!(asks(cx));
+        // The tile isn't behind the button, but it could be.
+        let at = cx.debug_bounds("cancel-close").unwrap().center();
+        click_again(cx, at, 1);
+        let tile = cx.debug_bounds("tile-1").unwrap().center();
+        click_again(cx, tile, 2);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        click_again(cx, tile, 1);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
     }
 
     /// The client is all around the question.

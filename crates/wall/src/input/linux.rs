@@ -471,7 +471,8 @@ impl Input {
         let input = self.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture
-                && input.mouse_button(event.button, true, event.position)
+                && (input.goes_on(event.click_count)
+                    || input.mouse_button(event.button, true, event.position))
             {
                 cx.stop_propagation();
             }
@@ -528,6 +529,15 @@ impl Input {
             self.send(pid, WM_MOUSEMOVE, state.buttons, lparam);
         }
         Some((pid, lparam))
+    }
+
+    /// See `State::goes_on`.
+    fn goes_on(&self, click_count: usize) -> bool {
+        let goes_on = self.state.borrow_mut().goes_on(click_count);
+        if goes_on {
+            self.catch_up_to(Some(Mark::Button));
+        }
+        goes_on
     }
 
     fn mouse_button(&self, button: MouseButton, down: bool, at: Point<Pixels>) -> bool {

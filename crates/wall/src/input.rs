@@ -79,6 +79,8 @@ struct State {
     playing: Option<u32>,
     /// Whether input is ours for now, even though a client is being played.
     paused: bool,
+    /// Whether a click that ended a pause could go on as a double click.
+    answered: bool,
     viewport: Viewport,
     /// Keys held down in the client, with how to release them.
     held: HashMap<u16, Key>,
@@ -114,6 +116,13 @@ impl State {
     /// The client that gets input.
     fn target(&self) -> Option<u32> {
         self.playing.filter(|_| !self.paused)
+    }
+
+    /// A button was pressed. Returns whether that's the rest of a double click that ended a
+    /// pause, which isn't meant for what's there now.
+    fn goes_on(&mut self, click_count: usize) -> bool {
+        self.answered &= click_count > 1;
+        self.answered
     }
 
     /// Add to how far the mouse has moved, in points. Returns the LPARAM for the whole
@@ -240,7 +249,7 @@ impl Input {
             self.leave_out_repeats();
         }
         let mut state = self.state.borrow_mut();
-        state.paused = on;
+        (state.paused, state.answered) = (on, !on);
         state.position = None;
         state.scroll = 0.0;
     }
@@ -301,7 +310,15 @@ impl Input {
             // A held key isn't an answer.
             return event.r#type() == NSEventType::KeyDown && event.isARepeat();
         }
-        let Some(pid) = state.playing else {
+        let pressed = matches!(
+            event.r#type(),
+            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+        );
+        // Only mouse events have a click count.
+        if pressed && state.goes_on(event.clickCount() as usize) {
+            return true;
+        }
+        let Some(pid) = state.target() else {
             return false;
         };
         let send = |message, wparam, lparam| self.send(pid, message, wparam, lparam);

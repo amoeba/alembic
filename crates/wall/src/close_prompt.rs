@@ -40,7 +40,8 @@ impl Wall {
 
     /// Stop asking about a client that has gone.
     pub fn check_closing(&mut self) {
-        if self.closing.as_ref().is_some_and(|closing| !self.is_open(closing.pid)) {
+        let pid = self.closing.as_ref().map(|closing| closing.pid);
+        if pid.is_some_and(|pid| !self.is_open(pid)) {
             self.stop_asking();
         }
     }
@@ -88,16 +89,25 @@ impl Wall {
         let account = client.and_then(|client| client.account.as_ref());
         let name = account.map_or_else(|| format!("Client {pid}"), |key| key.username.clone());
         let state = client.and_then(|client| client.state.as_ref());
-        // Either can know before the other.
-        let in_world = state.is_some_and(|state| state.screen == Screen::World)
-            || client.is_some_and(|client| client.status.is_some());
+        let screen = state.map(|state| state.screen);
+        // Either can know before the other. Neither may ever, without Alembic's DLL in a
+        // version of the game that the relay can't read.
+        let in_world = if screen == Some(Screen::World)
+            || client.is_some_and(|client| client.status.is_some())
+        {
+            Some(true)
+        } else {
+            (screen == Some(Screen::Login)).then_some(false)
+        };
         let character = state.and_then(|state| state.selected());
         let character = character.map(|character| character.name.as_str());
         let detail = match (character, in_world) {
-            (Some(character), true) => format!("{character} is in the world."),
-            (None, true) => "Its character is in the world.".into(),
-            (Some(character), false) => format!("{character} isn't in the world."),
-            (None, false) => "No character is in the world.".into(),
+            (Some(character), Some(true)) => format!("{character} is in the world."),
+            (None, Some(true)) => "Its character is in the world.".into(),
+            (Some(character), Some(false)) => format!("{character} isn't in the world."),
+            (None, Some(false)) => "No character is in the world.".into(),
+            (Some(character), None) => format!("{character} may be in the world."),
+            (None, None) => "A character may be in the world.".into(),
         };
         (format!("Close {name}?"), detail)
     }
@@ -132,7 +142,13 @@ impl Wall {
             .bg(rgb(RAISED))
             .shadow_lg()
             .child(div().truncate().child(question))
-            .child(div().truncate().text_sm().text_color(rgb(MUTED)).child(detail))
+            .child(
+                div()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(detail),
+            )
             .child(
                 div()
                     .pt_2()
