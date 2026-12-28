@@ -1,4 +1,4 @@
-//! What right-clicking a client or an account offers.
+//! What right-clicking a client, an account or a group's heading offers.
 
 use gpui::{
     Context, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px,
@@ -17,6 +17,8 @@ pub enum Target {
     Client(u32),
     /// An account that isn't running, by its index.
     Account(usize),
+    /// A group in the sidebar, by its ID.
+    Group(usize),
 }
 
 pub struct Menu {
@@ -37,6 +39,9 @@ enum Action {
     Close(u32),
     Launch(usize, LaunchOptions),
     Pick(usize),
+    LaunchGroup(usize),
+    /// Pick all of a group, or none of it.
+    PickGroup(usize, bool),
 }
 
 type Item = (SharedString, Action);
@@ -116,6 +121,18 @@ impl Wall {
                     vec![(pick.into(), Action::Pick(i))],
                 ]
             }
+            Target::Group(id) => {
+                let stopped = self.stopped_in(id);
+                if stopped.is_empty() {
+                    return Vec::new();
+                }
+                let all = stopped.iter().all(|i| self.ticked.contains(i));
+                let pick = if all { "Unpick All" } else { "Pick All" };
+                vec![
+                    vec![("Launch All".into(), Action::LaunchGroup(id))],
+                    vec![(pick.into(), Action::PickGroup(id, !all))],
+                ]
+            }
         }
     }
 
@@ -145,6 +162,16 @@ impl Wall {
                 self.launch_accounts(vec![i], options);
             }
             Action::Pick(i) => self.toggle_picked(i),
+            Action::LaunchGroup(id) => {
+                let stopped = self.stopped_in(id);
+                self.ticked.retain(|i| !stopped.contains(i));
+                self.launch_accounts(stopped, self.view.launch);
+            }
+            Action::PickGroup(id, true) => self.ticked.extend(self.stopped_in(id)),
+            Action::PickGroup(id, false) => {
+                let stopped = self.stopped_in(id);
+                self.ticked.retain(|i| !stopped.contains(i));
+            }
         }
     }
 
@@ -235,9 +262,11 @@ impl Wall {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::time::Instant;
 
     use futures::channel::mpsc::unbounded;
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use libalembic::characters::AccountKey;
     use libalembic::link::{Report, Status};
 
     use super::*;
@@ -245,7 +274,7 @@ mod tests {
     use crate::capture::Frames;
     use crate::message::WM_CLOSE;
     use crate::sidebar::View;
-    use crate::{Event, fake};
+    use crate::{CLIENT_START, Event, fake};
 
     type Log = Rc<RefCell<Vec<String>>>;
 
@@ -320,6 +349,92 @@ mod tests {
         wall.read_with(cx, |wall, _| assert!(wall.ticked.contains(&1)));
         pick(cx, "account-1", "menu-Unpick");
         wall.read_with(cx, |wall, _| assert!(wall.ticked.is_empty()));
+    }
+
+    #[gpui::test]
+    fn groups_can_be_launched_and_picked(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        let picked = |cx: &mut VisualTestContext| {
+            let mut picked: Vec<_> = wall.read_with(cx, |w, _| w.ticked.iter().copied().collect());
+            picked.sort();
+            picked
+        };
+        // The second server has accounts 13 to 15. Start the first of them.
+        let run = |cx: &mut VisualTestContext, pid: u32, i: usize| {
+            wall.update(cx, |wall, cx| {
+                let account = &wall.accounts[i];
+                let key = AccountKey::new(&wall.servers[account.server_index], account);
+                wall.handle(Event::Launched(pid, key));
+                wall.handle(Event::Appeared(pid));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        run(cx, 7, 13);
+
+        // Picking adds to what's picked, and leaves out what's running.
+        pick(cx, "account-1", "menu-Pick");
+        pick(cx, "account-14", "menu-Pick");
+        pick(cx, "heading-1", "menu-Pick All");
+        assert_eq!(picked(cx), [1, 14, 15]);
+        pick(cx, "heading-1", "menu-Unpick All");
+        assert_eq!(picked(cx), [1]);
+
+        // It's the same if the group is folded. Other groups' picks stay.
+        press(cx, "heading-1", MouseButton::Left);
+        assert!(cx.debug_bounds("account-14").is_none());
+        pick(cx, "heading-1", "menu-Pick All");
+        assert!(log.borrow().is_empty());
+        pick(cx, "heading-1", "menu-Launch All");
+        assert_eq!(*log.borrow(), ["launch Other 2 false", "launch Other 3 false"]);
+        assert_eq!(picked(cx), [1]);
+
+        // They aren't launched again while that's still to come, even if we lose the relay.
+        let offers = |cx: &mut VisualTestContext, events: Vec<Event>| {
+            wall.update(cx, |wall, cx| {
+                for event in events {
+                    wall.handle(event);
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            press(cx, "heading-1", MouseButton::Right);
+            let offers = cx.debug_bounds("menu-Launch All").is_some();
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            offers
+        };
+        let key = wall.read_with(cx, |wall, _| {
+            AccountKey::new(&wall.servers[1], &wall.accounts[14])
+        });
+        assert!(!offers(cx, vec![]));
+        assert!(offers(cx, vec![Event::LaunchFailed(key.clone(), "oh".into())]));
+        // It's most likely starting, but not forever.
+        assert!(!offers(cx, vec![Event::Launched(8, key)]));
+        let age = |cx: &mut VisualTestContext| {
+            wall.update(cx, |wall, _| {
+                for client in wall.clients.values_mut() {
+                    client.launched = Some(Instant::now() - CLIENT_START);
+                }
+            });
+        };
+        age(cx);
+        assert!(offers(cx, vec![]));
+        assert!(!offers(cx, vec![Event::ReportsStarted(8, 1)]));
+        run(cx, 9, 15);
+        age(cx);
+        let lost = Event::Disconnected { retrying: false };
+        wall.update(cx, |wall, _| wall.handle(Event::ReportsStarted(9, 1)));
+        wall.update(cx, |wall, _| wall.handle(Event::ReportsStarted(7, 1)));
+        assert!(!offers(cx, vec![lost]));
+        // Without the DLL either, only the next relay knows.
+        assert!(!offers(cx, vec![Event::ReportsEnded(9, 1)]));
+        assert!(offers(cx, vec![Event::Scanned]));
+        run(cx, 9, 15);
+
+        // There's nothing to do once they all run.
+        press(cx, "heading-1", MouseButton::Right);
+        assert!(cx.debug_bounds("context-menu").is_none());
     }
 
     #[gpui::test]

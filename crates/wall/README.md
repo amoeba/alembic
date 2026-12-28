@@ -47,6 +47,7 @@ This only changes the sidebar: the wall always shows every running client, and t
 Right-click for more:
 
 - **An account that isn't running:** launch only that one, with or without the relay this once, or pick it.
+- **A group's heading:** launch or pick every account in it that isn't running. **Launch All** leaves what you've picked in other groups.
 - **A running client**, in the list or on the wall: play it, show its chat, recall its character, inject or eject the relay, or close it. Chat and recalls need the relay, and recalls need a character in the world.
 
 Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them, except that turning the camera by holding the right button doesn't work properly, as the client then follows and moves the real mouse. A DLL chosen in Alembic, like Decal, is still injected.

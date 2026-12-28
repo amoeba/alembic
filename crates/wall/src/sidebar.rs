@@ -17,7 +17,7 @@ use crate::context_menu::Target;
 use crate::graphics::Graphics;
 use crate::platform::SETTINGS_KEYS;
 use crate::ui::{ACCENT, CHOSEN, HOVER, MUTED, pill};
-use crate::{Client, SIDEBAR, STATUS_BAR, Wall};
+use crate::{CLIENT_START, Client, SIDEBAR, STATUS_BAR, Wall};
 
 /// The height of the tabs, which the panel opens under.
 const TABS: f32 = 40.0;
@@ -145,6 +145,8 @@ struct Entry {
 }
 
 struct Group {
+    /// What tells it from the others, however the list is grouped now.
+    id: usize,
     title: Option<String>,
     entries: Vec<Entry>,
 }
@@ -182,6 +184,7 @@ fn arrange(mut entries: Vec<Entry>, view: &View, servers: &[String]) -> Vec<Grou
         groups
             .entry(position)
             .or_insert_with(|| Group {
+                id: position,
                 title,
                 entries: Vec::new(),
             })
@@ -271,11 +274,43 @@ impl Wall {
         cx.notify();
     }
 
+    /// What's listed, in groups. Folded groups have all of their entries too.
+    fn groups(&self, entries: Vec<Entry>) -> Vec<Group> {
+        let servers: Vec<String> = self.servers.iter().map(|s| s.name.clone()).collect();
+        arrange(entries, &self.view, &servers)
+    }
+
+    /// The accounts in a group to launch or pick all at once, in the config's order. Until
+    /// its window opens, or if we lose the relay, a client's account is listed as stopped.
+    /// This leaves out any that could have a client, as a second one would take its login.
+    pub fn stopped_in(&self, group: usize) -> Vec<usize> {
+        let alive = self.clients.values().filter(|client| {
+            let starting = client.launched.is_some_and(|at| at.elapsed() < CLIENT_START);
+            client.opened || starting || !client.links.is_empty()
+        });
+        let alive: Vec<_> = alive.filter_map(|client| client.account.as_ref()).collect();
+        let has_client = |i: &usize| {
+            let account = &self.accounts[*i];
+            self.servers.get(account.server_index).is_some_and(|server| {
+                let key = AccountKey::new(server, account);
+                self.launching.contains(&key) || alive.contains(&&key)
+            })
+        };
+        let mut groups = self.groups(self.entries()).into_iter();
+        let entries = groups.find(|g| g.id == group).map(|g| g.entries);
+        let stopped = entries.into_iter().flatten().filter(|e| e.pid.is_none());
+        let mut accounts: Vec<usize> = stopped
+            .filter_map(|e| e.account)
+            .filter(|i| !has_client(i))
+            .collect();
+        accounts.sort();
+        accounts
+    }
+
     pub fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let entries = self.entries();
         let tabs = self.tabs(&entries, cx);
-        let servers: Vec<String> = self.servers.iter().map(|s| s.name.clone()).collect();
-        let groups = arrange(entries, &self.view, &servers);
+        let groups = self.groups(entries);
         let empty = groups.is_empty();
 
         let mut list = Vec::new();
@@ -284,7 +319,7 @@ impl Wall {
             if let Some(title) = group.title {
                 open = !self.view.collapsed.contains(&title);
                 list.push(
-                    group_heading(i, title, group.entries.len(), open, cx).into_any_element(),
+                    group_heading(i, group.id, title, group.entries.len(), open, cx).into_any_element(),
                 );
             }
             if open {
@@ -612,6 +647,7 @@ impl Wall {
 
 fn group_heading(
     i: usize,
+    id: usize,
     title: String,
     count: usize,
     open: bool,
@@ -651,6 +687,10 @@ fn group_heading(
                 cx,
             );
         }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |wall, event, _, cx| wall.open_menu(Target::Group(id), event, cx)),
+        )
 }
 
 #[cfg(test)]

@@ -72,6 +72,9 @@ const TILE_WIDTH: f32 = 312.0;
 /// while to set up a prefix.
 const RELAY_START: Duration = Duration::from_secs(45);
 
+/// How long a client can take to open its window. After this, it most likely never will.
+const CLIENT_START: Duration = Duration::from_secs(45);
+
 actions!(
     wall,
     [
@@ -123,6 +126,8 @@ pub enum Event {
     /// Why Alembic's DLL couldn't be put into a running client, or taken out.
     InjectFailed(u32, String),
     Failed(String),
+    /// Why a client couldn't be launched for this account.
+    LaunchFailed(AccountKey, String),
     /// Something that had failed with this error works again.
     Recovered(String),
     /// Focus has moved. This is which client's own window has the keyboard now, if any.
@@ -243,6 +248,8 @@ struct Client {
     opened: bool,
     /// Whose it is, if we launched it.
     account: Option<AccountKey>,
+    /// When we launched it.
+    launched: Option<Instant>,
     state: Option<ClientState>,
     /// What Alembic's DLL last told us, if a character is in the world.
     status: Option<Status>,
@@ -267,6 +274,8 @@ struct Wall {
     accounts: Vec<Account>,
     /// Indices of accounts ticked for launch.
     ticked: HashSet<usize>,
+    /// Accounts whose clients are still to be launched, which happens one at a time.
+    launching: HashSet<AccountKey>,
     view: View,
     /// Whether the panel to change the view is open.
     view_open: bool,
@@ -428,6 +437,7 @@ impl Wall {
             servers: Vec::new(),
             accounts: Vec::new(),
             ticked: HashSet::new(),
+            launching: HashSet::new(),
             view: list,
             view_open: false,
             menu: None,
@@ -562,6 +572,8 @@ impl Wall {
             }
             Event::ClientChanged => {
                 self.clients.clear();
+                // The rest won't be.
+                self.launching.clear();
                 self.chat = ChatLog::default();
             }
             Event::Scanned => {
@@ -581,6 +593,7 @@ impl Wall {
                 }
             }
             Event::Launched(pid, key) => {
+                self.launching.remove(&key);
                 // It can have been picked again while it was starting.
                 let (servers, accounts) = (&self.servers, &self.accounts);
                 self.ticked.retain(|i| {
@@ -589,7 +602,8 @@ impl Wall {
                         server.is_none_or(|server| AccountKey::new(server, account) != key)
                     })
                 });
-                self.client(pid).account = Some(key);
+                let client = self.client(pid);
+                (client.account, client.launched) = (Some(key), Some(Instant::now()));
             }
             Event::State(pid, state) => {
                 // Alembic's DLL says if a character leaves too, but not while it's not connected.
@@ -664,6 +678,10 @@ impl Wall {
                 let error = format!("{}: {error}", self.name(pid));
                 eprintln!("{error}");
                 self.error = Some(error.into());
+            }
+            Event::LaunchFailed(key, error) => {
+                self.launching.remove(&key);
+                self.handle(Event::Failed(format!("{}: {error}", key.username)));
             }
             Event::Failed(error) => {
                 eprintln!("{error}");
@@ -808,6 +826,7 @@ impl Wall {
         for i in indices {
             let account = self.accounts[i].clone();
             if let Some(server) = self.servers.get(account.server_index) {
+                self.launching.insert(AccountKey::new(server, &account));
                 accounts.push((server.clone(), account));
             } else {
                 let error = format!("{}: its server doesn't exist", account.username);

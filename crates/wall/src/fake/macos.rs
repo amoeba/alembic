@@ -153,7 +153,7 @@ impl World {
                 .collect::<Vec<_>>()
             {
                 if account.username == BROKEN {
-                    self.report(Event::Failed(format!("{BROKEN}: this one always fails")));
+                    self.report(Event::LaunchFailed(account, "this one always fails".into()));
                 } else {
                     let pid = self.add(account);
                     if let Some(client) = self.clients.get_mut(&pid) {
