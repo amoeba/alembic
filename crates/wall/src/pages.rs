@@ -15,7 +15,7 @@ use crate::{Client, Wall, ui};
 /// How many lines of chat to keep for each client.
 const LINES: usize = 1000;
 /// What to call the ways to travel, and the game's commands for them.
-const RECALLS: [(&str, &str); 4] = [
+pub const RECALLS: [(&str, &str); 4] = [
     ("Lifestone", "@lifestone"),
     ("Marketplace", "@marketplace"),
     ("House", "@house recall"),
@@ -320,7 +320,7 @@ impl Wall {
         self.drop_draft |= self.chat.only == Some(pid);
     }
 
-    fn show_chat_of(&mut self, only: Option<u32>, cx: &mut Context<Self>) {
+    pub fn show_chat_of(&mut self, only: Option<u32>, cx: &mut Context<Self>) {
         if self.chat.only != only {
             self.chat.show_only(only);
             // It was for another client.
@@ -335,7 +335,7 @@ impl Wall {
     }
 
     /// Type a command into a client. Returns whether it could be.
-    fn type_into(&mut self, pid: u32, line: &str) -> bool {
+    pub fn type_into(&mut self, pid: u32, line: &str) -> bool {
         let client = self.clients.get(&pid);
         let error = if !is_command(line) {
             format!(
