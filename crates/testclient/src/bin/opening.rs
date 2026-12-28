@@ -3,7 +3,7 @@
 //! README.
 //!
 //! It prints the input it gets, as the test client does, and its frame rate once a second. It
-//! draws nothing. F2 resizes it, as entering the world does the game.
+//! only draws a background. F2 resizes it, as entering the world does the game.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -27,6 +27,7 @@ mod game {
     use anyhow::{Context, Result, ensure};
     use libalembic::input_log;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -136,11 +137,12 @@ mod game {
     const UPDATE_FRAME: usize = 0x0043_a58b;
     const RESIZE: usize = 0x0043_a6ef;
     const CLASS: PCSTR = PCSTR(0x0079_9f80 as *const u8);
-    const IMPORTS: [(usize, PCSTR); 7] = [
+    const IMPORTS: [(usize, PCSTR); 8] = [
         (0x0079_3454, s!("SetFocus")),
         (0x0079_3484, s!("SetWindowPos")),
         (0x0079_34c4, s!("SetActiveWindow")),
         (0x0079_34c8, s!("SetForegroundWindow")),
+        (0x0079_34cc, s!("DestroyWindow")),
         (0x0079_34d8, s!("UpdateWindow")),
         (0x0079_34dc, s!("ShowWindow")),
         (0x0079_34e0, s!("CreateWindowExA")),
@@ -213,6 +215,8 @@ mod game {
             let class = WNDCLASSA {
                 lpfnWndProc: std::mem::transmute::<usize, WNDPROC>(WINDOW_PROC),
                 hInstance: instance,
+                // On macOS, clicks go through windows that nothing was drawn in.
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
                 lpszClassName: CLASS,
                 ..Default::default()
             };

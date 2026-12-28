@@ -329,10 +329,10 @@ fn launch_one(
         command.env(crate::graphics::VARIABLE, overrides);
     }
     command.args(["launch", "--multi"]);
-    // New clients shouldn't take the keyboard from the one being played. On macOS that also
-    // takes keeping clicks on the client's own window from activating it.
+    // New clients shouldn't take the keyboard from the one being played. On macOS that
+    // also takes keeping Wine from bringing them to the front.
     command.arg(if cfg!(target_os = "macos") {
-        "--background"
+        "--inactive-on-mac"
     } else {
         "--inactive"
     });

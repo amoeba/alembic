@@ -16,7 +16,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAllocEx,
+    VirtualFreeEx,
 };
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, CreateRemoteThread, GetExitCodeThread, INFINITE, OpenProcess,
@@ -264,9 +265,7 @@ const SHOW_IN_BACKGROUND: [u8; 47] = [
 /// Make a suspended client open its window without bringing it to the front. Fails
 /// without changing anything if the client isn't the build we know.
 ///
-/// Not activating the window isn't enough under Wine on macOS, which still brings the
-/// client to the front. The style stops that. Clicks on the window don't activate it
-/// then, either.
+/// The window can't become active later, either, not even when it's clicked.
 pub fn open_in_background(process_handle: HANDLE) -> Result<()> {
     patch_opening(
         process_handle,
@@ -309,6 +308,16 @@ const SKIP_FOCUS: [u8; 12] = [
     0xeb, 0x0a, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
 ];
 
+/// Show the window without activating it, and don't activate it later, except when it's
+/// clicked, which Wine does itself. The client would also do it when it changes size and, with
+/// newer versions of Wine, when it's sent a click by the launcher.
+const STAY_INACTIVE: [Patch; 4] = [
+    (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
+    (UPDATE_FRAME_ADDRESS, &UPDATE_FRAME, &UPDATE_FRAME_INACTIVE),
+    (RESIZE_ADDRESS, &RESIZE, &RESIZE_INACTIVE),
+    (FOCUS_ADDRESS, &FOCUS, &SKIP_FOCUS),
+];
+
 /// Make a suspended client open its window without taking the keyboard, in a way that lets
 /// it become active later. Its window is disabled, so the caller has to enable it once it
 /// has been open for a moment. Fails without changing anything if the client isn't the build
@@ -317,27 +326,86 @@ const SKIP_FOCUS: [u8; 12] = [
 /// Not activating the window isn't enough under Wine on Linux. Window managers focus new
 /// windows themselves, and older versions of Wine don't tell them not to. But they leave
 /// disabled windows alone, as Wine says those don't take input.
-///
-/// Later, the client only activates its window when that's clicked, which Wine does itself.
-/// The client would also do it when it changes size and, with newer versions of Wine, when it's
-/// sent a click by the launcher.
 pub fn open_inactive(process_handle: HANDLE) -> Result<()> {
-    patch_opening(
-        process_handle,
-        &[
-            (SHOW_WINDOW_ADDRESS, &SHOW_WINDOW, &SHOW_IN_BACKGROUND),
-            (UPDATE_FRAME_ADDRESS, &UPDATE_FRAME, &UPDATE_FRAME_INACTIVE),
-            (RESIZE_ADDRESS, &RESIZE, &RESIZE_INACTIVE),
-            (FOCUS_ADDRESS, &FOCUS, &SKIP_FOCUS),
-            // Last, so that the window is only disabled if all of this worked.
-            (ADD_VISIBLE_ADDRESS, &ADD_VISIBLE, &ADD_DISABLED),
-        ],
-    )
+    let mut patches = STAY_INACTIVE.to_vec();
+    // Last, so that the window is only disabled if all of this worked.
+    patches.push((ADD_VISIBLE_ADDRESS, &ADD_VISIBLE, &ADD_DISABLED));
+    patch_opening(process_handle, &patches)
 }
 
-/// Replace code in how the client opens its window, given as an address, what's there, and
-/// what to put there. Changes nothing unless all of it is as expected.
-fn patch_opening(process_handle: HANDLE, patches: &[(usize, &[u8], &[u8])]) -> Result<()> {
+/// Make a suspended client open its window without taking the keyboard or coming to the
+/// front, under Wine on macOS, in a way that lets it become active later. Fails without
+/// changing the client's code if it isn't the build we know.
+///
+/// Wine makes a program a Mac app when it first shows a window, and brings it to the front
+/// then, unless that window has WS_EX_NOACTIVATE. So first show one that does, for a moment.
+/// The game's own window can't have that style, even if it's removed later: until then, the
+/// window takes the keyboard without the client being in front.
+pub fn open_inactive_on_mac(process_handle: HANDLE) -> Result<()> {
+    let code = unsafe {
+        VirtualAllocEx(
+            process_handle,
+            None,
+            4096,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    anyhow::ensure!(!code.is_null(), "VirtualAllocEx failed");
+    let address = code as u32;
+    let bytes = create_after_another(address);
+    unsafe {
+        WriteProcessMemory(
+            process_handle,
+            code,
+            bytes.as_ptr() as *const _,
+            bytes.len(),
+            None,
+        )
+    }
+    .context("Failed to write how the client opens its window")?;
+
+    // `call` it, and `nop`s.
+    let mut create = [0xe8, 0, 0, 0, 0, 0x90, 0x90, 0x90];
+    let next = CREATE_WINDOW_ADDRESS as u32 + 5;
+    create[1..5].copy_from_slice(&address.wrapping_sub(next).to_le_bytes());
+    let mut patches = STAY_INACTIVE.to_vec();
+    patches.push((CREATE_WINDOW_ADDRESS, &CREATE_WINDOW, &create));
+    patch_opening(process_handle, &patches)
+}
+
+/// Code for `address` that shows and closes a window that can't become active, and then does
+/// what `CREATE_WINDOW` does.
+fn create_after_another(address: u32) -> Vec<u8> {
+    #[rustfmt::skip]
+    let mut code = vec![
+        // `CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", null, WS_POPUP,
+        // 0, 0, 1, 1, null, null, null, null)`
+        0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x00, 0x6a, 0x00,
+        0x6a, 0x01, 0x6a, 0x01, 0x6a, 0x00, 0x6a, 0x00,
+        0x68, 0x00, 0x00, 0x00, 0x80,
+        0x6a, 0x00,
+        0x68, 0x00, 0x00, 0x00, 0x00, // The class, filled in below.
+        0x68, 0x80, 0x00, 0x00, 0x08,
+        0xff, 0x15, 0xe0, 0x34, 0x79, 0x00,
+        // `push eax`, `ShowWindow(eax, SW_SHOWNOACTIVATE)` and `call [DestroyWindow]`
+        0x50, 0x6a, 0x04, 0x50, 0xff, 0x15, 0xdc, 0x34, 0x79, 0x00,
+        0xff, 0x15, 0xcc, 0x34, 0x79, 0x00,
+        // `pop eax`, `push 0`, `push eax` and `jmp [CreateWindowExA]`
+        0x58, 0x6a, 0x00, 0x50, 0xff, 0x25, 0xe0, 0x34, 0x79, 0x00,
+    ];
+    let class = address + code.len() as u32;
+    code[24..28].copy_from_slice(&class.to_le_bytes());
+    code.extend(b"STATIC\0");
+    code
+}
+
+/// An address, what's there, and what to put there.
+type Patch<'a> = (usize, &'a [u8], &'a [u8]);
+
+/// Replace code in how the client opens its window. Changes nothing unless all of it is as
+/// expected.
+fn patch_opening(process_handle: HANDLE, patches: &[Patch]) -> Result<()> {
     for &(address, original, _) in patches {
         let mut found = vec![0u8; original.len()];
         unsafe {
