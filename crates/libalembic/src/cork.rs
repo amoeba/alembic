@@ -32,7 +32,12 @@ pub fn find_cork() -> Result<PathBuf, Error> {
 }
 
 fn find_cork_for(exe: &Path) -> Option<PathBuf> {
-    let dir = exe.parent()?;
+    let mut dir = exe.parent()?;
+
+    // In a macOS app, look beside the app
+    if dir.ends_with("Contents/MacOS") {
+        dir = dir.ancestors().nth(3)?;
+    }
 
     // Installed: next to the executable
     let mut candidates = vec![dir.join("cork.exe")];
@@ -67,6 +72,7 @@ mod tests {
     fn finds_cork_in_order_of_preference() {
         let root = std::env::temp_dir().join(format!("alembic-cork-{}", std::process::id()));
         let exe = root.join("debug").join("alembic");
+        let bundled = root.join("debug/Alembic.app/Contents/MacOS/Alembic");
         let release = root.join(CORK_TARGET).join("release").join("cork.exe");
         let debug = root.join(CORK_TARGET).join("debug").join("cork.exe");
         let beside = root.join("debug").join("cork.exe");
@@ -74,7 +80,8 @@ mod tests {
         assert_eq!(find_cork_for(&exe), None);
         for cork in [release, debug, beside] {
             touch(&cork);
-            assert_eq!(find_cork_for(&exe), Some(cork));
+            assert_eq!(find_cork_for(&exe), Some(cork.clone()));
+            assert_eq!(find_cork_for(&bundled), Some(cork));
         }
 
         fs::remove_dir_all(root).unwrap();

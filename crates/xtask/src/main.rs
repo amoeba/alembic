@@ -1,6 +1,8 @@
 //! Development tasks for Alembic. Run with `cargo xtask <task>`.
 
 mod build;
+#[cfg(target_os = "macos")]
+mod bundle;
 mod dist;
 mod install;
 mod mingw;

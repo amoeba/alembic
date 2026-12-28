@@ -13,7 +13,7 @@ use crate::{cargo, workspace_root};
 pub const NAME: &str = "Alembic";
 
 /// Run a program that Cargo built in wall's workspace. If it's wall itself, bring cork and
-/// the DLL up to date first, as wall uses whichever it finds.
+/// the DLL up to date first, as wall uses whichever it finds. On macOS, run it from an app.
 pub fn run(program: &Path, args: &[OsString]) -> Result<()> {
     if needs_cork(program, args) {
         let program = std::path::absolute(program)?;
@@ -27,6 +27,11 @@ pub fn run(program: &Path, args: &[OsString]) -> Result<()> {
         )
         .context("Can't build cork and dll. To try wall without them, pass --fake")?;
     }
+    #[cfg(target_os = "macos")]
+    if is_wall(program) {
+        let program = crate::bundle::bundle(program)?;
+        return replace_with(Command::new(program).args(args));
+    }
     replace_with(Command::new(program).args(args))
 }
 
@@ -39,8 +44,12 @@ pub fn cargo_build(target_dir: &Path) -> Command {
     cmd
 }
 
+fn is_wall(program: &Path) -> bool {
+    program.file_name().is_some_and(|name| name == NAME)
+}
+
 fn needs_cork(program: &Path, args: &[OsString]) -> bool {
-    program.file_name().is_some_and(|name| name == NAME) && !args.iter().any(|arg| arg == "--fake")
+    is_wall(program) && !args.iter().any(|arg| arg == "--fake")
 }
 
 fn is_release(program: &Path) -> bool {

@@ -1,6 +1,11 @@
 //! macOS platform glue: AppKit window chrome, screen-recording permission, and
 //! the native menu bar.
 
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+
 use gpui::{App, Window};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -43,6 +48,101 @@ pub fn title_bar_height() -> f64 {
         .size
         .height
         - 100.0
+}
+
+/// Have macOS ask for permissions, and list them, as Alembic.
+///
+/// A program started from a terminal otherwise uses the terminal's. If that was ever refused
+/// screen recording, macOS neither asks nor adds us to System Settings. So start again in
+/// this same process, but responsible for ourselves, as if opened from Finder. Terminals
+/// and debuggers use the same private functions for this.
+///
+/// Does nothing outside an app bundle, which macOS wouldn't list anyway.
+pub fn own_permissions() {
+    const TRIED: &str = "ALEMBIC_OWN_PERMISSIONS";
+    let tried = std::env::var_os(TRIED).is_some();
+    // Nothing else is running yet to read the environment. Clients shouldn't inherit this.
+    unsafe { std::env::remove_var(TRIED) };
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    if tried
+        || !program
+            .parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+    {
+        return;
+    }
+    if let Err(error) = restart_responsible(&program, TRIED) {
+        eprintln!("macOS will use the terminal's permissions: {error}");
+    }
+}
+
+/// Replace this process with `program`, responsible for itself, with `marker` set in its
+/// environment. Only returns if that fails, or if there's no need.
+fn restart_responsible(program: &Path, marker: &str) -> io::Result<()> {
+    type ResponsibleFor = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+    type SetDisclaim =
+        unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+
+    let check = |code: libc::c_int| match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    };
+    let find = |name: &CStr| {
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!found.is_null())
+            .then_some(found)
+            .ok_or_else(|| io::Error::other(format!("no {}", name.to_string_lossy())))
+    };
+    // These have had these signatures since macOS 10.14.
+    let responsible_for: ResponsibleFor =
+        unsafe { std::mem::transmute(find(c"responsibility_get_pid_responsible_for_pid")?) };
+    let set_disclaim: SetDisclaim =
+        unsafe { std::mem::transmute(find(c"responsibility_spawnattrs_setdisclaim")?) };
+
+    let pid = unsafe { libc::getpid() };
+    if unsafe { responsible_for(pid) } == pid {
+        return Ok(());
+    }
+
+    let program = CString::new(program.as_os_str().as_bytes())?;
+    let args = std::env::args_os()
+        .map(|arg| CString::new(arg.into_vec()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let vars = std::env::vars_os()
+        .chain([(marker.into(), "1".into())])
+        .map(|(name, value)| CString::new([name.as_bytes(), b"=", value.as_bytes()].concat()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointers = |strings: &[CString]| -> Vec<*mut libc::c_char> {
+        let strings = strings.iter().map(|string| string.as_ptr().cast_mut());
+        strings.chain([std::ptr::null_mut()]).collect()
+    };
+    let (args, vars) = (pointers(&args), pointers(&vars));
+
+    // Everything pointed to outlives the call. With SETEXEC it's an exec, so it doesn't
+    // return if it works, and the terminal still has the same process.
+    unsafe {
+        let mut attributes: libc::posix_spawnattr_t = std::mem::zeroed();
+        check(libc::posix_spawnattr_init(&mut attributes))?;
+        let result = check(libc::posix_spawnattr_setflags(
+            &mut attributes,
+            libc::POSIX_SPAWN_SETEXEC as libc::c_short,
+        ))
+        .and_then(|()| check(set_disclaim(&mut attributes, 1)))
+        .and_then(|()| {
+            check(libc::posix_spawn(
+                std::ptr::null_mut(),
+                program.as_ptr(),
+                std::ptr::null(),
+                &attributes,
+                args.as_ptr(),
+                vars.as_ptr(),
+            ))
+        });
+        libc::posix_spawnattr_destroy(&mut attributes);
+        result
+    }
 }
 
 /// Whether we're allowed to record the screen.

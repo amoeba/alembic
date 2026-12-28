@@ -1372,6 +1372,9 @@ fn bind_shortcuts(cx: &mut App) {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    platform::own_permissions();
+
     let (sender, events) = unbounded();
     let frames = Frames::default();
     let (config, list, backend) = match parse_args(std::env::args().skip(1))? {
