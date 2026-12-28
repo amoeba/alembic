@@ -1,0 +1,24 @@
+name: CI (macOS)
+
+# Apart from ci.yml, so that Linux and Windows don't wait for GitHub's few Macs.
+on:
+  push:
+    branches: [main, wine] # TODO: remove wine on merge
+  # Only for Dependabot (see `if` below). Other PRs are tested where they're written, as
+  # waiting for a runner is slow. To run this for a branch: `gh workflow run ci-macos.yml --ref <branch>`
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Let a run finish, and have only the newest commit wait for it.
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
+    uses: ./.github/workflows/test.yml
+    with:
+      os: '["macos-latest"]'
