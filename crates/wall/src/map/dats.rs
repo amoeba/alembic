@@ -21,6 +21,8 @@ const NODE: u32 = 0x6b4;
 /// How large blocks can be. The game's are 256 and 1024 bytes, and asheron-rs panics or never
 /// ends if they're too small.
 const BLOCKS: std::ops::RangeInclusive<u32> = 64..=0x1_0000;
+/// Larger than any file that maps are drawn from. A damaged size could be anything.
+const LARGEST: u32 = 4 << 20;
 /// More than any tree in the game's files has. A broken one could go on forever.
 const DEEPEST: usize = 200;
 /// How many corners the squares of a landblock have, along each side.
@@ -87,6 +89,8 @@ impl Dat {
     }
 
     fn contents(&mut self, at: u32, size: u32) -> Result<Vec<u8>> {
+        // asheron-rs would take a long time and a lot of memory.
+        ensure!(size <= LARGEST, "a file is too large");
         DatBlockReader::read(&mut self.file, at, size, self.block).map_err(failed)
     }
 
@@ -529,6 +533,18 @@ mod tests {
         let opened = Dat::open(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(opened.is_err());
+    }
+
+    #[test]
+    fn files_with_damaged_sizes_are_errors() {
+        let path = std::env::temp_dir().join(format!("wall-large-{}.dat", std::process::id()));
+        std::fs::write(&path, [0; 4096]).unwrap();
+        let file = BufReader::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let (root, block) = (0, 256);
+        let mut dat = Dat { file, root, block };
+        assert!(dat.contents(0, u32::MAX).is_err());
+        assert!(dat.contents(0, 100).is_ok());
     }
 
     /// ```sh
