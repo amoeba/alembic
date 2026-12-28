@@ -94,8 +94,8 @@ impl Wall {
                 groups
             }
             Target::Account(i) => {
-                // It may have started since.
-                if !self.is_stopped(i) {
+                // It may have started since, or be about to.
+                if !self.is_stopped(i) || self.may_have_client(i) {
                     return Vec::new();
                 }
                 let chosen = self.view.launch;
@@ -333,8 +333,28 @@ mod tests {
     fn accounts_can_be_launched_and_picked(cx: &mut TestAppContext) {
         let (wall, log, cx) = open(cx);
         let name = wall.read_with(cx, |wall, _| wall.accounts[1].username.clone());
+        let key = wall.read_with(cx, |wall, _| {
+            let account = &wall.accounts[1];
+            AccountKey::new(&wall.servers[account.server_index], account)
+        });
+        let fail = |cx: &mut VisualTestContext| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(Event::LaunchFailed(key.clone(), "oh".into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
         pick(cx, "account-1", "menu-Launch");
+        // It isn't launched again while that's still to come, even if it's picked.
+        press(cx, "account-1", MouseButton::Right);
+        assert!(cx.debug_bounds("context-menu").is_none());
+        press(cx, "account-1", MouseButton::Left);
+        press(cx, "launch", MouseButton::Left);
+        assert_eq!(log.borrow().len(), 1);
+        wall.read_with(cx, |wall, _| assert!(wall.error.is_some()));
+        fail(cx);
         pick(cx, "account-1", "menu-Launch without Relay");
+        fail(cx);
         assert_eq!(
             *log.borrow(),
             [

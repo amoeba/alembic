@@ -843,12 +843,16 @@ impl Wall {
         self.launch_accounts(ticked, self.view.launch);
     }
 
-    /// Launch these accounts, by their indices.
+    /// Launch these accounts, by their indices, except any that could already have a client.
     fn launch_accounts(&mut self, indices: Vec<usize>, options: LaunchOptions) {
         self.error = None;
         let mut accounts = Vec::new();
         for i in indices {
             let account = self.accounts[i].clone();
+            if self.may_have_client(i) {
+                self.error = Some(format!("{} is already starting or running", account.username).into());
+                continue;
+            }
             if let Some(server) = self.servers.get(account.server_index) {
                 self.launching.insert(AccountKey::new(server, &account));
                 accounts.push((server.clone(), account));
