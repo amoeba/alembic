@@ -7,6 +7,7 @@ use futures::channel::mpsc::UnboundedSender;
 use libalembic::client_config::WineClientConfig;
 use libalembic::link::Command;
 use libalembic::settings::{Account, ClientConfigType, ServerInfo};
+use serde::{Deserialize, Serialize};
 
 use crate::Event;
 use crate::capture::{self, Frames};
@@ -14,9 +15,17 @@ use crate::link::{self, Links};
 use crate::message::Message;
 use crate::wine::{self, Relay, RelayStatus};
 
+/// How to launch clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaunchOptions {
+    /// Leave out Alembic's DLL, to see what they do without it.
+    pub without_relay: bool,
+}
+
 pub type Send = Box<dyn Fn(Message)>;
 pub type Watch = Box<dyn Fn(Option<u32>)>;
-pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>)>;
+pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>, LaunchOptions)>;
 pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
 pub type Reconnect = Box<dyn Fn()>;
 pub type Inject = Box<dyn Fn(u32, bool)>;
@@ -82,6 +91,8 @@ impl Backend {
             client: None,
             relay: None,
         }));
+        #[cfg(target_os = "linux")]
+        crate::focus::watch(events.clone());
         let capture = OnceCell::new();
         Ok(Self {
             send: Box::new({
@@ -102,7 +113,7 @@ impl Backend {
             }),
             launch: Box::new({
                 let (current, events) = (current.clone(), events.clone());
-                move |accounts| {
+                move |accounts, options| {
                     let mut current = current.borrow_mut();
                     let Some(client) = current.client.clone() else {
                         let error = "Choose a game client in Settings first".into();
@@ -114,6 +125,8 @@ impl Backend {
                         current.connect(&events);
                     }
                     let (address, live) = (current.links.address, current.links.live.clone());
+                    // Without an address, it has nothing to report to.
+                    let address = (!options.without_relay).then_some(address);
                     wine::launch(client, address, live, accounts, events.clone());
                 }
             }),

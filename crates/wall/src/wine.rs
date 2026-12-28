@@ -222,10 +222,10 @@ fn parse_state(line: &str) -> Option<Event> {
 }
 
 /// Launch a client for each account, one after another, until it isn't `live`. They report
-/// to `address`.
+/// to `address`, or don't get Alembic's DLL if there's none.
 pub fn launch(
     client: WineClientConfig,
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     live: Live,
     accounts: Vec<(ServerInfo, Account)>,
     events: UnboundedSender<Event>,
@@ -249,27 +249,35 @@ pub fn launch(
 
 fn launch_one(
     client: &WineClientConfig,
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     server: &ServerInfo,
     account: &Account,
 ) -> Result<u32> {
     let mut command = cork_command(client)?;
+    command.args(["launch", "--multi"]);
+    // It also keeps clicks on the client's own window from activating it, which leaves the
+    // client slow there. So on Linux we do without, though then each client that opens can
+    // take the keyboard from the one being played.
+    if cfg!(target_os = "macos") {
+        command.arg("--background");
+    }
     command
-        .args(["launch", "--multi", "--background", "--client"])
+        .arg("--client")
         .arg(&client.client_path)
         .args(["--hostname", &server.hostname, "--port", &server.port])
         .args(["--account", &account.username])
         .args(["--password", &account.password]);
     // Clients work without our DLL. They just don't report anything.
     let ours = find_cork()?.with_file_name("alembic.dll").exists();
-    if ours {
+    if let Some(address) = address.filter(|_| ours) {
         command
             .arg("--alembic-dll")
             .env(ADDRESS_VARIABLE, address.to_string());
     }
     let dll = client.selected_dll.and_then(|i| client.dlls.get(i));
-    // An installed copy of ours would only be in its way.
-    if let Some(dll) = dll.filter(|dll| !(ours && is_alembics(&dll.dll_path))) {
+    // An installed copy of ours would only be in its way, or isn't wanted either.
+    let skip = ours || address.is_none();
+    if let Some(dll) = dll.filter(|dll| !(skip && is_alembics(&dll.dll_path))) {
         command.arg("--dll").arg(&dll.dll_path);
         if let Some(function) = &dll.startup_function {
             command.arg("--function").arg(function);

@@ -110,7 +110,7 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
         reconnect: Box::new(|| {}),
         inject,
         type_line,
-        launch: Box::new(move |accounts| {
+        launch: Box::new(move |accounts, _| {
             let _ = launch.send(Command::Launch(accounts));
         }),
     }
