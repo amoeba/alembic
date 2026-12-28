@@ -280,28 +280,31 @@ impl Wall {
         arrange(entries, &self.view, &servers)
     }
 
-    /// The accounts in a group to launch or pick all at once, in the config's order. Until
+    /// Whether this account could have a client, as a second one would take its login. Until
     /// its window opens, or if we lose the relay, a client's account is listed as stopped.
-    /// This leaves out any that could have a client, as a second one would take its login.
-    pub fn stopped_in(&self, group: usize) -> Vec<usize> {
-        let alive = self.clients.values().filter(|client| {
-            let starting = client.launched.is_some_and(|at| at.elapsed() < CLIENT_START);
-            client.opened || starting || !client.links.is_empty()
-        });
-        let alive: Vec<_> = alive.filter_map(|client| client.account.as_ref()).collect();
-        let has_client = |i: &usize| {
-            let account = &self.accounts[*i];
-            self.servers.get(account.server_index).is_some_and(|server| {
-                let key = AccountKey::new(server, account);
-                self.launching.contains(&key) || alive.contains(&&key)
-            })
+    pub fn may_have_client(&self, i: usize) -> bool {
+        let account = &self.accounts[i];
+        let Some(server) = self.servers.get(account.server_index) else {
+            return false;
         };
+        let key = AccountKey::new(server, account);
+        self.launching.contains(&key)
+            || self.clients.values().any(|client| {
+                let starting = client.launched.is_some_and(|at| at.elapsed() < CLIENT_START);
+                let alive = client.opened || starting || !client.links.is_empty();
+                alive && client.account.as_ref() == Some(&key)
+            })
+    }
+
+    /// The accounts in a group to launch or pick all at once, in the config's order. This
+    /// leaves out any that could have a client.
+    pub fn stopped_in(&self, group: usize) -> Vec<usize> {
         let mut groups = self.groups(self.entries()).into_iter();
         let entries = groups.find(|g| g.id == group).map(|g| g.entries);
         let stopped = entries.into_iter().flatten().filter(|e| e.pid.is_none());
         let mut accounts: Vec<usize> = stopped
             .filter_map(|e| e.account)
-            .filter(|i| !has_client(i))
+            .filter(|&i| !self.may_have_client(i))
             .collect();
         accounts.sort();
         accounts
@@ -576,7 +579,7 @@ impl Wall {
         }
     }
 
-    /// Whether this account has no client.
+    /// Whether this account is listed as stopped. It can still be starting.
     pub fn is_stopped(&self, i: usize) -> bool {
         let entries = self.entries();
         entries.iter().any(|e| e.account == Some(i) && e.pid.is_none())
