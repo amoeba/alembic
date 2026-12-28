@@ -85,7 +85,7 @@ impl Wall {
                     };
                     groups.push(vec![(label.into(), Action::ToggleDll(pid))]);
                 }
-                groups.push(vec![("Close Client".into(), Action::Close(pid))]);
+                groups.push(vec![("Close Client…".into(), Action::Close(pid))]);
                 groups
             }
             Target::Account(i) => {
@@ -139,7 +139,7 @@ impl Wall {
                 self.type_into(pid, command);
             }
             Action::ToggleDll(pid) => self.toggle_dll(pid),
-            Action::Close(pid) => self.input.close(pid),
+            Action::Close(pid) => self.ask_to_close(pid, cx),
             Action::Launch(i, options) => {
                 self.ticked.remove(&i);
                 self.launch_accounts(vec![i], options);
@@ -347,7 +347,11 @@ mod tests {
         pick(cx, "tile-7", "menu-Recall to Lifestone");
         pick(cx, "tile-7", "menu-Eject Relay");
         handle(cx, Event::InjectDone(7));
-        pick(cx, "tile-7", "menu-Close Client");
+        pick(cx, "tile-7", "menu-Close Client…");
+        press(cx, "cancel-close", MouseButton::Left);
+        pick(cx, "tile-7", "menu-Close Client…");
+        assert!(!log.borrow().contains(&"close 7".into()));
+        press(cx, "confirm-close", MouseButton::Left);
         assert_eq!(
             *log.borrow(),
             [
@@ -384,7 +388,7 @@ mod tests {
         let (wall, log, cx) = open(cx);
         in_world(&wall, cx);
         press(cx, "tile-7", MouseButton::Right);
-        let close = cx.debug_bounds("menu-Close Client");
+        let close = cx.debug_bounds("menu-Close Client…");
         let recall = cx.debug_bounds("menu-Recall to Marketplace");
         let recall = recall.unwrap().center();
         cx.simulate_mouse_down(recall, MouseButton::Left, Modifiers::default());
@@ -396,9 +400,10 @@ mod tests {
         cx.simulate_mouse_up(recall, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
         assert!(log.borrow().is_empty());
-        assert_eq!(cx.debug_bounds("menu-Close Client"), close);
+        assert_eq!(cx.debug_bounds("menu-Close Client…"), close);
         // The rest still works.
-        press(cx, "menu-Close Client", MouseButton::Left);
+        press(cx, "menu-Close Client…", MouseButton::Left);
+        press(cx, "confirm-close", MouseButton::Left);
         assert_eq!(*log.borrow(), ["close 7"]);
     }
 

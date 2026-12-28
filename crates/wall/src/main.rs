@@ -3,6 +3,7 @@
 
 mod backend;
 mod capture;
+mod close_prompt;
 mod config;
 mod context_menu;
 mod fake;
@@ -268,6 +269,8 @@ struct Wall {
     view_open: bool,
     /// The context menu, while it's open.
     menu: Option<context_menu::Menu>,
+    /// The client we're asking whether to close, if any.
+    closing: Option<close_prompt::Closing>,
 
     frames: Frames,
     input: Input,
@@ -421,6 +424,7 @@ impl Wall {
             view: list,
             view_open: false,
             menu: None,
+            closing: None,
             frames,
             #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
@@ -664,6 +668,8 @@ impl Wall {
             }
             Event::Frame => {}
         }
+        // Its PID can be another client's by the next event.
+        self.check_closing();
     }
 
     /// What we know about a client, from now on if it's news to us.
@@ -693,6 +699,7 @@ impl Wall {
     fn play(&mut self, pid: Option<u32>) {
         // Every change of page comes through here too, even with nothing being played.
         self.menu = None;
+        self.stop_asking();
         if self.playing == pid {
             return;
         }
@@ -739,7 +746,7 @@ impl Wall {
             .playing
             .and_then(|pid| self.clients.get(&pid))
             .is_some_and(|client| client.looking);
-        self.input.look(self.active && looking);
+        self.input.look(self.active && looking && self.closing.is_none());
     }
 
     /// Leave the clients as if nobody is playing them, and stop the relay.
@@ -852,6 +859,47 @@ impl Wall {
     fn size(&self, pid: u32) -> (f64, f64) {
         let frames = self.frames.lock().unwrap();
         frames.get(&pid).map_or((800.0, 600.0), |c| c.size)
+    }
+
+    /// Do what the shortcuts and the menu bar say.
+    fn with_shortcuts(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        root
+            .on_action(cx.listener(|wall, _: &ShowWall, _, cx| {
+                if wall.playing.is_some() || wall.page != Page::Clients {
+                    wall.show(Page::Clients);
+                } else {
+                    wall.step(0);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|wall, _: &OpenSetup, window, cx| wall.open_setup(window, cx)))
+            .on_action(cx.listener(|wall, _: &NextClient, _, cx| {
+                wall.step(1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|wall, _: &PreviousClient, _, cx| {
+                wall.step(-1);
+                cx.notify();
+            }))
+            // The menu bar enables these only while they're handled.
+            .when_some(self.playing, |root, pid| {
+                root.on_action(cx.listener(move |wall, _: &CloseClient, _, cx| {
+                    wall.ask_to_close(pid, cx);
+                }))
+            })
+            .when(!self.ticked.is_empty(), |root| {
+                root.on_action(cx.listener(|wall, _: &LaunchPicked, _, cx| {
+                    wall.launch();
+                    cx.notify();
+                }))
+            })
+            .on_action(cx.listener(|wall, PlayClient(i): &PlayClient, _, cx| {
+                let pid = wall.open_clients().nth(*i);
+                if pid.is_some() {
+                    wall.play(pid);
+                    cx.notify();
+                }
+            }))
     }
 
     /// Pass on input to the client played. macOS does that before gpui hears of any.
@@ -1018,7 +1066,8 @@ impl Render for Wall {
             self.line.update(cx, |line, cx| line.set_text("", cx));
         }
         // Once it's out of sight, the client played or our shortcuts need the keys.
-        if !self.can_type() && self.line.read(cx).is_focused(window) {
+        let can_type = self.can_type() && self.closing.is_none();
+        if !can_type && self.line.read(cx).is_focused(window) {
             self.focus.focus(window, cx);
         }
         // Everything is laid out from the top left of this.
@@ -1078,42 +1127,13 @@ impl Render for Wall {
         let content = div()
             .track_focus(&self.focus)
             .key_context("Wall")
-            .on_action(cx.listener(|wall, _: &ShowWall, _, cx| {
-                if wall.playing.is_some() || wall.page != Page::Clients {
-                    wall.show(Page::Clients);
-                } else {
-                    wall.step(0);
-                }
-                cx.notify();
-            }))
-            .on_action(cx.listener(|wall, _: &OpenSetup, window, cx| wall.open_setup(window, cx)))
-            .on_action(cx.listener(|wall, _: &NextClient, _, cx| {
-                wall.step(1);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|wall, _: &PreviousClient, _, cx| {
-                wall.step(-1);
-                cx.notify();
-            }))
-            // The menu bar enables these only while they're handled.
-            .when_some(self.playing, |root, pid| {
-                root.on_action(cx.listener(move |wall, _: &CloseClient, _, _| {
-                    wall.input.close(pid);
-                }))
+            // Nothing but an answer does anything while asking.
+            .map(|root| match self.closing {
+                Some(_) => root.capture_key_down(cx.listener(|wall, event, _, cx| {
+                    wall.closing_key_down(event, cx);
+                })),
+                None => self.with_shortcuts(root, cx),
             })
-            .when(!self.ticked.is_empty(), |root| {
-                root.on_action(cx.listener(|wall, _: &LaunchPicked, _, cx| {
-                    wall.launch();
-                    cx.notify();
-                }))
-            })
-            .on_action(cx.listener(|wall, PlayClient(i): &PlayClient, _, cx| {
-                let pid = wall.open_clients().nth(*i);
-                if pid.is_some() {
-                    wall.play(pid);
-                    cx.notify();
-                }
-            }))
             .relative()
             .size_full()
             .bg(rgb(0x0e0f12))
@@ -1221,6 +1241,7 @@ impl Render for Wall {
             .map(|root| self.with_input(root, cx))
             .child(self.status_bar(frame, cx))
             .children(self.context_menu(cx))
+            .children(self.close_prompt(cx))
             .when(self.menu.is_some(), |root| {
                 root.on_key_down(cx.listener(|wall, event: &gpui::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {
@@ -2191,10 +2212,267 @@ mod tests {
         cx.update(|_, cx| bind_shortcuts(cx));
         let close = format!("{WM_CLOSE:#x}");
         press(&wall, cx, 17, "w w ctrl-alt-w ctrl-alt-w");
-        assert!(!log.borrow().contains(&close));
+        assert!(!asks(cx));
         let_go(&wall, cx, 17);
         press(&wall, cx, 17, "ctrl-alt-w");
-        assert!(log.borrow().contains(&close));
+        assert!(asks(cx));
+        assert!(!log.borrow().contains(&close));
+    }
+
+    fn asks(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.debug_bounds("close-prompt").is_some()
+    }
+
+    /// Ask about client 1 in `walking`, as the shortcut does.
+    fn ask(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.dispatch_action(CloseClient);
+        assert!(asks(cx));
+    }
+
+    fn names(ids: &[u32]) -> Vec<String> {
+        ids.iter().map(|id| format!("{id:#x}")).collect()
+    }
+
+    #[gpui::test]
+    fn closing_a_client_asks_first(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        ask(cx);
+        // It lets go of W, but stays active.
+        assert_eq!(*log.borrow(), names(&[WM_KEYUP]));
+        log.borrow_mut().clear();
+        // Another doesn't stack, and other shortcuts wait.
+        cx.dispatch_action(CloseClient);
+        cx.dispatch_action(ShowWall);
+        assert!(asks(cx));
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+
+        click(cx, "cancel-close");
+        assert!(!asks(cx));
+        assert!(!log.borrow().contains(&format!("{WM_CLOSE:#x}")));
+
+        ask(cx);
+        log.borrow_mut().clear();
+        click(cx, "confirm-close");
+        assert!(!asks(cx));
+        assert_eq!(*log.borrow(), names(&[WM_CLOSE]));
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+    }
+
+    #[gpui::test]
+    fn keys_answer_whether_to_close(cx: &mut TestAppContext) {
+        // Return cancels, unless Close Client was chosen.
+        for (keys, closes) in [
+            ("escape", false),
+            ("enter", false),
+            ("space", false),
+            ("tab escape", false),
+            ("tab enter", true),
+            ("right space", true),
+            ("tab left enter", false),
+        ] {
+            let (wall, log, cx) = walking(cx);
+            ask(cx);
+            log.borrow_mut().clear();
+            cx.simulate_keystrokes("a ctrl-enter 1");
+            assert!(asks(cx), "{keys}");
+            cx.simulate_keystrokes(keys);
+            assert!(!asks(cx), "{keys}");
+            let expected = if closes { names(&[WM_CLOSE]) } else { vec![] };
+            assert_eq!(*log.borrow(), expected, "{keys}");
+            wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+        }
+    }
+
+    #[gpui::test]
+    fn asking_ends_with_the_client(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        let handle = |cx: &mut VisualTestContext, events: Vec<Event>| {
+            wall.update(cx, |wall, cx| {
+                for event in events {
+                    wall.handle(event);
+                }
+                cx.notify();
+            });
+        };
+        let endings: [fn() -> Event; 3] = [
+            || Event::Gone(1),
+            || Event::Disconnected { retrying: true },
+            || Event::ClientChanged,
+        ];
+        for end in endings {
+            // Not for another one.
+            handle(cx, vec![Event::Appeared(2), Event::Gone(2)]);
+            assert!(!asks(cx));
+            wall.update(cx, |wall, cx| {
+                wall.play(Some(1));
+                cx.notify();
+            });
+            ask(cx);
+            handle(cx, vec![Event::Appeared(2), Event::Gone(2)]);
+            assert!(asks(cx));
+            // Another client can get the same PID before we draw.
+            handle(cx, vec![end(), Event::Appeared(1)]);
+            assert!(!asks(cx));
+        }
+        assert!(!log.borrow().contains(&format!("{WM_CLOSE:#x}")));
+    }
+
+    #[gpui::test]
+    fn asking_says_who_is_in_the_world(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let text = |wall: &Wall| wall.closing_text(1);
+        wall.update(cx, |wall, _| {
+            let of = |question: &str, detail: &str| (question.to_string(), detail.to_string());
+            assert_eq!(text(wall), of("Close Client 1?", "A character may be in the world."));
+            wall.handle(Event::Report(1, Report::Status(Some(Status::default()))));
+            assert_eq!(text(wall), of("Close Client 1?", "Its character is in the world."));
+            wall.handle(Event::Report(1, Report::Status(None)));
+            let key = AccountKey::new(&wall.servers[0], &wall.accounts[0]);
+            wall.handle(Event::Launched(1, key));
+            let mut state = ClientState {
+                characters: vec![libalembic::characters::Character {
+                    id: 5,
+                    name: "Bob".into(),
+                    deleting: false,
+                }],
+                selected: Some(5),
+                ..Default::default()
+            };
+            wall.handle(Event::State(1, state.clone()));
+            assert_eq!(text(wall), of("Close Fake 1?", "Bob may be in the world."));
+            state.screen = Screen::Login;
+            wall.handle(Event::State(1, state.clone()));
+            assert_eq!(text(wall), of("Close Fake 1?", "Bob isn't in the world."));
+            state.screen = Screen::World;
+            wall.handle(Event::State(1, state));
+            assert_eq!(text(wall), of("Close Fake 1?", "Bob is in the world."));
+        });
+    }
+
+    #[gpui::test]
+    fn asking_stops_mouse_look(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let looks = |cx: &mut VisualTestContext| wall.read_with(cx, |wall, _| wall.input.looks());
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::Report(1, Report::MouseLook(true)));
+        });
+        assert!(looks(cx));
+        ask(cx);
+        assert!(!looks(cx));
+        wall.update(cx, |wall, _| wall.look());
+        assert!(!looks(cx));
+        click(cx, "cancel-close");
+        assert!(looks(cx));
+    }
+
+    /// Holding the shortcut, or what answers, does nothing more in either.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn held_keys_do_not_answer_or_reach_the_client(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        press(&wall, cx, 28, "enter");
+        press(&wall, cx, 17, "ctrl-alt-w ctrl-alt-w w");
+        assert!(asks(cx));
+        let_go(&wall, cx, 17);
+        log.borrow_mut().clear();
+        // Tab moves once, and Return closes once.
+        press(&wall, cx, 15, "tab tab tab");
+        let_go(&wall, cx, 15);
+        press(&wall, cx, 28, "enter enter enter");
+        let_go(&wall, cx, 28);
+        assert_eq!(*log.borrow(), names(&[WM_CLOSE]));
+
+        press(&wall, cx, 17, "ctrl-alt-w");
+        let_go(&wall, cx, 17);
+        log.borrow_mut().clear();
+        press(&wall, cx, 1, "escape escape escape");
+        let_go(&wall, cx, 1);
+        assert!(!asks(cx) && log.borrow().is_empty());
+        // From here on, it's the client's again.
+        press(&wall, cx, 1, "escape");
+        let_go(&wall, cx, 1);
+        assert_eq!(*log.borrow(), names(&[WM_KEYDOWN, WM_CHAR, WM_KEYUP]));
+
+        // Even if the desktop doesn't say which keys are pressed.
+        wall.read_with(cx, |wall, _| wall.input.stop_hearing());
+        ask(cx);
+        log.borrow_mut().clear();
+        cx.simulate_keystrokes("escape escape escape");
+        assert!(!asks(cx) && log.borrow().is_empty());
+    }
+
+    /// Press a button in the window, as part of a click or of a double click.
+    #[cfg(target_os = "linux")]
+    fn click_again(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, click_count: usize) {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            click_count,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            click_count,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn double_clicking_an_answer_does_nothing_more(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, _| wall.zoom = None);
+        let button = format!("{WM_LBUTTONDOWN:#x}");
+        ask(cx);
+        let at = cx.debug_bounds("cancel-close").unwrap().center();
+        click_again(cx, at, 1);
+        click_again(cx, at, 2);
+        assert!(!asks(cx) && !log.borrow().contains(&button));
+        // Another double click is the client's.
+        click_again(cx, at, 1);
+        click_again(cx, at, 2);
+        assert_eq!(log.borrow().iter().filter(|id| **id == button).count(), 2);
+
+        // Nor does it play a client on the wall.
+        wall.update(cx, |wall, cx| {
+            wall.show(Page::Clients);
+            wall.end_zoom();
+            wall.ask_to_close(1, cx);
+        });
+        assert!(asks(cx));
+        // The tile isn't behind the button, but it could be.
+        let at = cx.debug_bounds("cancel-close").unwrap().center();
+        click_again(cx, at, 1);
+        let tile = cx.debug_bounds("tile-1").unwrap().center();
+        click_again(cx, tile, 2);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        click_again(cx, tile, 1);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+    }
+
+    /// The client is all around the question.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn the_mouse_does_not_reach_the_client_while_asking(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, cx| {
+            wall.zoom = None;
+            cx.notify();
+        });
+        ask(cx);
+        log.borrow_mut().clear();
+        let beside = cx.debug_bounds("close-prompt").unwrap().origin - gpui::point(px(9.0), px(9.0));
+        cx.simulate_mouse_move(beside, None, Modifiers::default());
+        cx.simulate_click(beside, Modifiers::default());
+        assert!(asks(cx));
+        click(cx, "cancel-close");
+        assert!(!asks(cx) && log.borrow().is_empty());
+        cx.simulate_click(beside, Modifiers::default());
+        assert_eq!(*log.borrow(), names(&[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]));
     }
 
     #[gpui::test]
