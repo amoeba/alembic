@@ -38,7 +38,7 @@ It ignores the game's other arguments.
 
 ## Checking input
 
-It prints every input message it gets, such as `input 32 left down 400,300`: its PID, and what happened where, in its own pixels. The gpui launcher logs what it sends in the same words, so whatever differs was lost or changed on the way:
+It prints its size whenever that changes, such as `size 800 600`, and every input message it gets, such as `input 32 left down 400,300`: its PID, and what happened where, in its own pixels. The gpui launcher logs what it sends in the same words, so whatever differs was lost or changed on the way:
 
 ```sh
 wine target/i686-pc-windows-gnu/debug/testclient.exe > client.log
@@ -49,7 +49,7 @@ diff <(grep '^input 32 ' wall.log | grep -v -e active -e focus) \
 
 That leaves out focus, since Windows sends the client some of those messages itself. Keep the mouse off the client's own window, since it also prints what it gets from there.
 
-`input.py` checks the way there without a launcher. It starts a client and the real relay, sends every kind of input, and fails if anything arrives differently:
+`input.py` checks the way there without a launcher. It starts a client and the real relay, sends every kind of input, and fails if anything arrives differently or the relay gets its size wrong. A high DPI in the prefix checks that with newer versions of Wine, which enlarge its window:
 
 ```sh
 python3 crates/testclient/input.py

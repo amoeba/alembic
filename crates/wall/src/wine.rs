@@ -175,6 +175,7 @@ impl Relay {
                 let event = match line.trim().split_once(' ') {
                     None if line.trim() == "scanned" => Some(Event::Scanned),
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
+                    Some(("size", size)) => parse_size(size),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
                     Some(("state", state)) => parse_state(state),
                     Some(("done", pid)) => pid.parse().ok().map(Event::InjectDone),
@@ -221,6 +222,15 @@ fn parse_state(line: &str) -> Option<Event> {
         pid.parse().ok()?,
         serde_json::from_str(state).ok()?,
     ))
+}
+
+/// Parse `<pid> <width> <height>`.
+fn parse_size(line: &str) -> Option<Event> {
+    let (pid, size) = line.split_once(' ')?;
+    let (width, height) = size.split_once(' ')?;
+    let length = |length: &str| length.parse::<u32>().ok().filter(|length| *length > 0);
+    let size = (length(width)?.into(), length(height)?.into());
+    Some(Event::Resized(pid.parse().ok()?, size))
 }
 
 /// Launch a client for each account, one after another, until it isn't `live`. They report
@@ -531,6 +541,15 @@ mod tests {
         command.args(["-c", script]);
         let (sender, events) = futures::channel::mpsc::unbounded();
         (Relay::run(command, sender).unwrap(), events)
+    }
+
+    #[test]
+    fn reads_the_size_of_a_client() {
+        let event = parse_size("7 1024 768");
+        assert!(matches!(event, Some(Event::Resized(7, (1024.0, 768.0)))));
+        for bad in ["7", "7 1024", "7 0 768", "7 1024 -768", "7 1024 768 1", "x 1024 768"] {
+            assert!(parse_size(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
