@@ -34,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::HSTRING;
 
+use crate::game;
 use crate::hooks::{self, Running, frame, input};
 use crate::logging::log_message;
 
@@ -239,6 +240,7 @@ fn connect(address: SocketAddr) {
     let _ = reports.send(Report::Hello {
         pid: std::process::id(),
         commands: true,
+        shown: Some(game::shown()),
     });
     // If we're being loaded, it won't run until DllMain returns.
     let thread = std::thread::Builder::new().spawn(move || {

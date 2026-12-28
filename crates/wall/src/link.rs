@@ -167,11 +167,14 @@ fn pass_on(
     let mut reports = BufReader::new(client)
         .lines()
         .map_while(|line| serde_json::from_str(&line.ok()?).ok());
-    let Some(Report::Hello { pid, commands }) = reports.next() else {
+    let Some(Report::Hello { pid, commands, shown }) = reports.next() else {
         return;
     };
     found(pid, commands);
     send(Event::ReportsStarted(pid, link));
+    if let Some(shown) = shown {
+        send(Event::Report(pid, Report::Shown(shown)));
+    }
     for report in reports {
         send(Event::Report(pid, report));
     }
@@ -204,6 +207,21 @@ mod tests {
         };
         assert_eq!(text, "Hi");
         assert!(matches!(events.next(), Some(Event::ReportsEnded(32, _))));
+    }
+
+    #[test]
+    fn says_what_clients_draw_from_the_start() {
+        let (sender, events) = unbounded();
+        let links = listen(sender).unwrap();
+        let mut client = TcpStream::connect(links.address).unwrap();
+        let shown = r#"{"ui":false,"world":true}"#;
+        writeln!(client, r#"{{"hello":{{"pid":32,"commands":true,"shown":{shown}}}}}"#).unwrap();
+        let mut events = futures::executor::block_on_stream(events);
+        assert!(matches!(events.next(), Some(Event::ReportsStarted(32, _))));
+        let Some(Event::Report(32, Report::Shown(shown))) = events.next() else {
+            panic!("not what it draws");
+        };
+        assert!(!shown.ui && shown.world);
     }
 
     #[test]

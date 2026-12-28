@@ -54,6 +54,43 @@ pub enum Command {
     /// allows, and only while a character is in the world. Otherwise nothing happens.
     /// There's no answer, as the game doesn't say whether it worked, except in chat.
     Type(String),
+    /// Draw a part of the game, or leave it out, until told otherwise or the DLL is taken
+    /// out. Answered with `Report::Shown`.
+    Show { part: Part, on: bool },
+}
+
+/// What a client can leave out of its picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// Everything in front of the world. It still takes clicks while it isn't drawn. Only
+    /// left out while a character is in the world, as elsewhere it's all there is.
+    Ui,
+    /// The 3D world, which is most of the work.
+    World,
+}
+
+/// Which parts a client draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub ui: bool,
+    pub world: bool,
+}
+
+impl Shown {
+    pub fn get(self, part: Part) -> bool {
+        match part {
+            Part::Ui => self.ui,
+            Part::World => self.world,
+        }
+    }
+
+    pub fn set(&mut self, part: Part, on: bool) {
+        match part {
+            Part::Ui => self.ui = on,
+            Part::World => self.world = on,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,7 +102,13 @@ pub enum Report {
         /// Whether it takes `Command`s. Clients can still have a DLL from before it did.
         #[serde(default)]
         commands: bool,
+        /// What it draws now. None from DLLs that can't change that.
+        #[serde(default)]
+        shown: Option<Shown>,
     },
+    /// What it draws has changed. Launchers that don't know this report give up on the
+    /// client, so it's only sent to those that asked for a change.
+    Shown(Shown),
     /// A line of text in the chat window, with the client's number for what kind it is.
     Chat { kind: u32, text: String },
     /// None when no character is in the world, and until the first of these is sent.
@@ -178,9 +221,16 @@ mod tests {
         let hello = Report::Hello {
             pid: 32,
             commands: false,
+            shown: None,
         };
         let old = r#"{"hello":{"pid":32}}"#;
         assert_eq!(serde_json::from_str::<Report>(old).unwrap(), hello);
+        let show = Command::Show {
+            part: Part::World,
+            on: false,
+        };
+        let json = r#"{"show":{"part":"world","on":false}}"#;
+        assert_eq!(serde_json::to_string(&show).unwrap(), json);
         let status = Report::Status(None);
         assert_eq!(
             serde_json::to_string(&status).unwrap(),

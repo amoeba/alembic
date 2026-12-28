@@ -4,6 +4,7 @@ use gpui::{
     Context, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px,
     rgb,
 };
+use libalembic::link::Part;
 
 use crate::Wall;
 use crate::backend::LaunchOptions;
@@ -35,6 +36,8 @@ enum Action {
     Play(u32),
     Chat(u32),
     Type(u32, &'static str),
+    /// Draw a part of the game, or leave it out.
+    Show(u32, Part, bool),
     ToggleDll(u32),
     Close(u32),
     Launch(usize, LaunchOptions),
@@ -81,6 +84,14 @@ impl Wall {
                         )
                     };
                     groups.push(RECALLS.iter().map(recall).collect());
+                }
+                if let Some(shown) = client.shown {
+                    let item = |part, name| {
+                        let on = !shown.get(part);
+                        let verb = if on { "Show" } else { "Hide" };
+                        (format!("{verb} {name}").into(), Action::Show(pid, part, on))
+                    };
+                    groups.push(vec![item(Part::Ui, "UI"), item(Part::World, "World")]);
                 }
                 if !client.injecting {
                     let label = if linked {
@@ -154,6 +165,10 @@ impl Wall {
             }
             Action::Type(pid, command) => {
                 self.type_into(pid, command);
+            }
+            Action::Show(pid, part, on) => {
+                self.error = None;
+                self.show_part_of(pid, part, on);
             }
             Action::ToggleDll(pid) => self.toggle_dll(pid),
             Action::Close(pid) => self.ask_to_close(pid, cx),
@@ -267,7 +282,7 @@ mod tests {
     use futures::channel::mpsc::unbounded;
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
     use libalembic::characters::AccountKey;
-    use libalembic::link::{Report, Status};
+    use libalembic::link::{Report, Shown, Status};
 
     use super::*;
     use crate::backend::Backend;
@@ -281,7 +296,7 @@ mod tests {
     fn open(cx: &mut TestAppContext) -> (Entity<Wall>, Log, &mut VisualTestContext) {
         cx.update(|cx| fake::config(true).share(cx));
         let log = Log::default();
-        let [sent, launched, injected, typed] = std::array::from_fn(|_| log.clone());
+        let [sent, launched, injected, typed, showed] = std::array::from_fn(|_| log.clone());
         let backend = Backend {
             send: Box::new(move |message| {
                 if message.id == WM_CLOSE {
@@ -302,6 +317,10 @@ mod tests {
             }),
             type_line: Box::new(move |pid, line| {
                 typed.borrow_mut().push(format!("type {pid} {line}"));
+                Ok(())
+            }),
+            show_part: Box::new(move |pid, part, on| {
+                showed.borrow_mut().push(format!("show {pid} {part:?} {on}"));
                 Ok(())
             }),
         };
@@ -480,6 +499,15 @@ mod tests {
             Event::Report(7, Report::Status(Some(Status::default()))),
         );
         pick(cx, "tile-7", "menu-Recall to Lifestone");
+        // Its DLL can be too old for this.
+        press(cx, "tile-7", MouseButton::Right);
+        assert!(cx.debug_bounds("menu-Hide UI").is_none());
+        cx.simulate_keystrokes("escape");
+        let all = Shown { ui: true, world: true };
+        handle(cx, Event::Report(7, Report::Shown(all)));
+        pick(cx, "tile-7", "menu-Hide UI");
+        pick(cx, "tile-7", "menu-Hide World");
+        pick(cx, "tile-7", "menu-Show UI");
         pick(cx, "tile-7", "menu-Eject Relay");
         handle(cx, Event::InjectDone(7));
         pick(cx, "tile-7", "menu-Close Client…");
@@ -492,6 +520,9 @@ mod tests {
             [
                 "inject 7 true",
                 "type 7 @lifestone",
+                "show 7 Ui false",
+                "show 7 World false",
+                "show 7 Ui true",
                 "inject 7 false",
                 "close 7"
             ]

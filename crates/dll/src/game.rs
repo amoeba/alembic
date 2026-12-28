@@ -6,9 +6,15 @@
 use std::ffi::c_void;
 use std::mem::transmute;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use libalembic::link::{Place, Position, Status, Vital, is_command};
+use libalembic::link::{Part, Place, Position, Shown, Status, Vital, is_command};
+
+use crate::hooks::world;
+
+/// `bool SceneTool::m_RenderUIObjects`. The game looks at it before it draws the UI in each
+/// frame, and never changes it.
+const RENDER_UI: usize = 0x0081_8C0C;
 
 /// `CPlayerSystem *`
 const PLAYER_SYSTEM: usize = 0x0087_119C;
@@ -231,4 +237,32 @@ pub unsafe fn status() -> Option<Status> {
             position: position(),
         })
     }
+}
+
+/// Whether to draw the UI while a character is in the world.
+static UI_SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// Which parts of the game to draw. Safe on any thread.
+pub fn shown() -> Shown {
+    Shown {
+        ui: UI_SHOWN.load(Ordering::Relaxed),
+        world: world::SHOWN.load(Ordering::Relaxed),
+    }
+}
+
+/// Draw a part of the game, or leave it out. For the UI, that's from the next `update_ui`.
+pub fn show(part: Part, on: bool) {
+    let shown = match part {
+        Part::Ui => &UI_SHOWN,
+        Part::World => &world::SHOWN,
+    };
+    shown.store(on, Ordering::Relaxed);
+}
+
+/// Draw the UI, or not, depending on whether a character is in the world. Elsewhere it's all
+/// there is to see, with buttons as serious as the one to delete a character.
+pub unsafe fn update_ui() {
+    let in_world = unsafe { player_system() }.is_some();
+    let on = !in_world || UI_SHOWN.load(Ordering::Relaxed);
+    unsafe { (RENDER_UI as *mut u8).write_volatile(on.into()) };
 }

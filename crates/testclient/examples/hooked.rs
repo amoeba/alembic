@@ -2,7 +2,7 @@
 //! do nothing at the addresses the DLL hooks, called as the game would call them. See the
 //! README.
 //!
-//! Every frame it adds a line of chat. It's in mouse look every other second. A character is
+//! Every frame it adds a line of chat, which says what it drew. It's in mouse look every other second. A character is
 //! in the world, without any vitals. When it's made to type something, it says so in chat, and
 //! the server sends it back as a tell.
 
@@ -44,6 +44,8 @@ mod game {
     const WINDOW_PROC: usize = 0x0043_9860;
     const ADD_TEXT_TO_SCROLL: usize = 0x0056_49F0;
     const PROCESS_MESSAGE: usize = 0x0055_BCD0;
+    const DRAW: usize = 0x0045_5610;
+    const RENDER_UI: usize = 0x0081_8C0C;
     const GET_INTERFACES: usize = 0x0040_6D10;
     const GET_COMMUNICATION_SYSTEM: usize = 0x0056_F230;
     const ON_CHAT_COMMAND: usize = 0x0058_21A0;
@@ -108,6 +110,8 @@ mod game {
             WINDOW_PROC,
             ADD_TEXT_TO_SCROLL,
             PROCESS_MESSAGE,
+            DRAW,
+            RENDER_UI,
             ON_CHAT_COMMAND,
             NEW_TEXT,
             SET_CURSOR_POS,
@@ -143,6 +147,13 @@ mod game {
     }
 
     extern "thiscall" fn input_use_time(_: *mut c_void) {}
+
+    /// How often the world was drawn.
+    static DRAWN: AtomicI32 = AtomicI32::new(0);
+
+    extern "thiscall" fn draw(_: *mut c_void) {
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+    }
 
     extern "thiscall" fn add_text(_: *mut c_void, _: *mut c_void, _: u32, _: u8, _: u32) -> i32 {
         0
@@ -300,6 +311,8 @@ mod game {
             place(ADD_TEXT_TO_SCROLL, add_text as *const () as usize);
             place(WINDOW_PROC, window_proc as *const () as usize);
             place(PROCESS_MESSAGE, process_message as *const () as usize);
+            place(DRAW, draw as *const () as usize);
+            *(RENDER_UI as *mut u8) = 1;
             place(GET_INTERFACES, get_interfaces as *const () as usize);
             let get = get_communication_system as *const () as usize;
             place(GET_COMMUNICATION_SYSTEM, get);
@@ -345,6 +358,8 @@ mod game {
 
             let started = Instant::now();
             let mut frame = 0u32;
+            // Whether the UI was drawn when nothing was last hooked.
+            let mut alone = 1;
             loop {
                 let mut message = MSG::default();
                 while PeekMessageA(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -360,7 +375,13 @@ mod game {
                 let mut point = POINT::default();
                 let get = *(GET_CURSOR_POS as *const extern "system" fn(*mut POINT) -> BOOL);
                 let _ = get(&mut point);
-                say(client, &format!("Frame {frame}"));
+                at::<extern "thiscall" fn(*mut c_void)>(DRAW)(client);
+                let world = DRAWN.swap(0, Ordering::Relaxed);
+                let ui = *(RENDER_UI as *const u8);
+                if *(CLIENT_USE_TIME as *const u8) != JUMP {
+                    alone = ui;
+                }
+                say(client, &format!("Frame {frame}: ui {ui}, world {world}, alone {alone}"));
                 frame += 1;
                 std::thread::sleep(FRAME);
             }

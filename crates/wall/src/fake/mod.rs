@@ -12,12 +12,12 @@ use std::time::Duration;
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::client_config::{LaunchCommand, WindowsClientConfig, WineClientConfig};
 use libalembic::community::CommunityServer;
-use libalembic::link::Report;
+use libalembic::link::{Report, Shown};
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
 use crate::Event;
-use crate::backend::{Inject, TypeLine};
+use crate::backend::{Inject, ShowPart, TypeLine};
 use crate::config::{Config, Sources};
 
 /// The account that never launches.
@@ -40,12 +40,25 @@ pub use blank::start;
 /// Pretend to put Alembic's DLL into a client or take it out, which always works.
 fn inject(events: UnboundedSender<Event>) -> Inject {
     Box::new(move |pid, inject| {
-        let _ = events.unbounded_send(if inject {
-            Event::ReportsStarted(pid, 0)
+        if inject {
+            connect(&events, pid);
         } else {
-            Event::ReportsEnded(pid, 0)
-        });
+            let _ = events.unbounded_send(Event::ReportsEnded(pid, 0));
+        }
     })
+}
+
+/// Pretend that the DLL in a client has connected.
+fn connect(events: &UnboundedSender<Event>, pid: u32) {
+    let shown = Shown { ui: true, world: true };
+    let _ = events.unbounded_send(Event::ReportsStarted(pid, 0));
+    let _ = events.unbounded_send(Event::Report(pid, Report::Shown(shown)));
+}
+
+/// Pretend that a client draws a part of the game or leaves it out, which changes nothing in
+/// its picture.
+fn show_part() -> ShowPart {
+    Box::new(|_, _, _| Ok(()))
 }
 
 /// Pretend to type into a client, which only says so.

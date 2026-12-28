@@ -95,6 +95,8 @@ How you set up the client list is remembered only until you quit. The clients ar
 | `⌘[` and `⌘]`   | `Ctrl+Alt+[` and `Ctrl+Alt+]`     | Previous and next client                   |
 | `⌘W`            | `Ctrl+Alt+W`                      | Close the client being played              |
 | `⌘L`            | `Ctrl+Alt+L`                      | Launch the accounts you've picked          |
+| `⌘U`            | `Ctrl+Alt+U`                      | Hide the UI, or show it again              |
+| `⌘G`            | `Ctrl+Alt+G`                      | Hide the 3D world, or show it again        |
 | `⌘,`            | `Ctrl+Alt+,`                      | Settings                                   |
 
 `⌘W` closes Settings when that's in front. On Linux and Windows, `Ctrl+Alt+W` does.
@@ -123,6 +125,14 @@ cargo xtask build -p dll
 
 Ejecting fails if another DLL has since hooked the same functions, and changes nothing then.
 
+### Hiding the UI and the world
+
+**UI** and **World** in the status bar switch off drawing the game's UI and its 3D world. They're for the client being played, or for all of them while none is. If some clients have a part hidden and some don't, the first click shows it in all of them. To change only one client from the wall, right-click it.
+
+A hidden UI is only out of sight. It still works, and still takes clicks where it is. The character screen always shows it. The world is the most work to draw, so hiding it saves the most, above all in idle clients. Without it, the background is black, characters carry on as usual, and the client draws at most 60 frames a second.
+
+Clients stay like that until you switch it back, eject the DLL or close them. Newly launched clients show everything. This needs Alembic's DLL.
+
 ### Map
 
 **Map** shows where every character is: on a map of Dereth, or on a floor plan of the dungeon it's in. Pick a character in the list to follow it from one to the other, or **Dereth** for the whole land. Drag to move the map and scroll to zoom. **Reset** goes back to following. Click a character on the map to play it.
@@ -140,6 +150,7 @@ The maps are drawn from `client_cell_1.dat` and `client_portal.dat`, in the fold
 - **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only.
 - **Data from the game:** `cork launch --alembic-dll` injects Alembic's DLL, alongside any DLL chosen in Alembic. The DLL connects to a local port that the launcher passes in `ALEMBIC_LINK`, and sends the reports in `libalembic/src/link.rs`. Clients outlive the launcher, so when it starts again, its relay tells the DLL in each of them the new port. A DLL that another launcher is using stays with that one until you click **Inject**. For the final (2016) `acclient.exe` only.
 - **Commands and tells:** the launcher sends the DLL commands over the same connection, and the DLL has the game's own chat box code run them, one a frame. For tells, the DLL passes on the server's message as it is, and the launcher reads it with [asheron-rs](https://github.com/amoeba/asheron-rs).
+- **Hiding the UI and the world:** the game has a flag for whether it draws its UI, `SceneTool::m_RenderUIObjects`, which the DLL sets. For the world, the DLL hooks the function that draws it, `SmartBox::Draw`, and leaves that out. The game clears the screen before each frame, so nothing stays behind.
 - **Injecting into a running client:** only the client's main thread can safely change its code. So the DLL first steps in front of the window procedure, and adds its hooks when the relay's message gets there. To leave, it removes them from the main thread too, and unloads once nothing can be running its code. Each time takes a few of the client's 1088 TLS slots for good, so after about 150 times in the same client the DLL refuses to load.
 - **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is. On Linux and Windows, a client whose own window you click is told it's active too.
 - **Opening clients:** new clients don't take the keyboard from the one you're playing. On macOS, `cork launch --background` opens them so that they can't become active at all. On Linux and Windows, `cork launch --inactive` opens them with their window disabled for about 2 seconds, since disabled windows don't get focus. After that, clicking a client's own window activates it as usual. For the final (2016) `acclient.exe` only.

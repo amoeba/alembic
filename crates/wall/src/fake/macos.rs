@@ -110,6 +110,7 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
         reconnect: Box::new(|| {}),
         inject,
         type_line,
+        show_part: super::show_part(),
         launch: Box::new(move |accounts, _| {
             let _ = launch.send(Command::Launch(accounts));
         }),
@@ -165,9 +166,7 @@ impl World {
                 if !client.appeared {
                     client.appeared = true;
                     let _ = self.events.unbounded_send(Event::Appeared(client.pid));
-                    let _ = self
-                        .events
-                        .unbounded_send(Event::ReportsStarted(client.pid, 0));
+                    super::connect(&self.events, client.pid);
                 }
                 client.step(now);
                 let state = client.state();

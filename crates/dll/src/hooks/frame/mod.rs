@@ -48,6 +48,12 @@ extern "thiscall" fn Hook_UseTime_Impl(This: *mut c_void) -> bool {
     // One a frame. It's off the queue by now, in case the game runs its loop within this.
     match link::next_command() {
         Some(Command::Type(line)) => unsafe { game::type_line(&line) },
+        Some(Command::Show { part, on }) => {
+            game::show(part, on);
+            link::report(Report::Shown(game::shown()));
+            // Not only once it's time to look again.
+            repeat();
+        }
         None => {}
     }
     result
@@ -61,6 +67,7 @@ fn report_status(last: &mut Option<Last>) {
         return;
     }
     let status = unsafe { game::status() };
+    unsafe { game::update_ui() };
     if last.as_ref().map(|last| &last.status) != Some(&status) {
         link::report(Report::Status(status.clone()));
     }
