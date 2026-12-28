@@ -16,8 +16,7 @@ use once_cell::sync::Lazy;
 use retour::GenericDetour;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
 use windows::Win32::UI::WindowsAndMessaging::{
     ISMEX_NOSEND, InSendMessageEx, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEFIRST, WM_MOUSELAST,
 };
@@ -164,13 +163,24 @@ pub unsafe fn retake_cursor() -> windows::core::Result<()> {
     }
 }
 
-/// Whether nobody else has put themselves there since. True if we never did.
+/// Whether nobody else has put themselves there since. The real functions can be there if
+/// `take_cursor` failed.
 pub unsafe fn has_cursor() -> bool {
-    REAL.get().is_none()
-        || unsafe {
-            *(SET_CURSOR_POS as *const usize) == set_cursor_pos as *const () as usize
-                && *(GET_CURSOR_POS as *const usize) == get_cursor_pos as *const () as usize
-        }
+    let Some((set, get)) = REAL.get() else {
+        return true;
+    };
+    let ours = [
+        set_cursor_pos as *const () as usize,
+        get_cursor_pos as *const () as usize,
+    ];
+    let real = [*set as *const () as usize, *get as *const () as usize];
+    let now = unsafe {
+        [
+            *(SET_CURSOR_POS as *const usize),
+            *(GET_CURSOR_POS as *const usize),
+        ]
+    };
+    (0..2).all(|i| now[i] == ours[i] || now[i] == real[i])
 }
 
 /// Undo `take_cursor`.
@@ -184,15 +194,23 @@ pub unsafe fn return_cursor() -> windows::core::Result<()> {
     }
 }
 
-/// Unlike a plain write, this works on read-only memory.
+/// The imports can be read-only. `WriteProcessMemory` only writes to those under Wine.
 unsafe fn replace(import: usize, function: usize) -> windows::core::Result<()> {
+    let import = import as *mut usize;
+    let mut protection = PAGE_PROTECTION_FLAGS::default();
     unsafe {
-        WriteProcessMemory(
-            GetCurrentProcess(),
-            import as *const c_void,
-            (&raw const function).cast(),
+        VirtualProtect(
+            import.cast(),
             size_of::<usize>(),
-            None,
+            PAGE_READWRITE,
+            &mut protection,
+        )?;
+        import.write_volatile(function);
+        VirtualProtect(
+            import.cast(),
+            size_of::<usize>(),
+            protection,
+            &mut protection,
         )
     }
 }

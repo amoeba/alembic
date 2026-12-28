@@ -89,25 +89,46 @@ pub fn discover() -> Discovery {
 }
 
 /// The client at a path that someone picked: the client itself, its folder, a Wine
-/// prefix, or an app with a prefix inside. It has to be in a Wine prefix.
+/// prefix, or an app with a prefix inside. It has to be in a Wine prefix, except on
+/// Windows.
 pub fn locate(path: &Path) -> Result<Found> {
-    wine::locate(path)
+    if cfg!(target_os = "windows") {
+        locate_on_windows(path)
+    } else {
+        wine::locate(path)
+    }
+}
+
+fn locate_on_windows(path: &Path) -> Result<Found> {
+    let exe = if path.is_file() {
+        let name = path.file_name().unwrap_or_default();
+        anyhow::ensure!(name.eq_ignore_ascii_case(EXE), "Pick {EXE}, or its folder.");
+        path.to_path_buf()
+    } else {
+        path.join(EXE)
+    };
+    anyhow::ensure!(exe.is_file(), "There's no {EXE} in {}.", path.display());
+    Ok(windows_client(&exe))
+}
+
+/// A client that's installed on this Windows computer.
+fn windows_client(exe: &Path) -> Found {
+    let dlls = dlls_on_drive(Path::new("C:\\"));
+    let folder = exe.parent().unwrap_or(exe);
+    let config = ClientConfigType::Windows(WindowsClientConfig {
+        name: format!("Asheron's Call - {}", folder.display()),
+        client_path: exe.into(),
+        selected_dll: (!dlls.is_empty()).then_some(0),
+        dlls,
+    });
+    Found::new(exe, config)
 }
 
 fn discover_on_windows() -> Discovery {
     let searched = CLIENT_FOLDERS.map(|folder| PathBuf::from(on_c_drive(folder)));
     let clients = searched.iter().filter_map(|folder| {
         let exe = folder.join(EXE);
-        exe.is_file().then(|| {
-            let dlls = dlls_on_drive(Path::new("C:\\"));
-            let config = ClientConfigType::Windows(WindowsClientConfig {
-                name: format!("Asheron's Call - {}", folder.display()),
-                client_path: exe.clone(),
-                selected_dll: (!dlls.is_empty()).then_some(0),
-                dlls,
-            });
-            Found::new(&exe, config)
-        })
+        exe.is_file().then(|| windows_client(&exe))
     });
     Discovery {
         clients: clients.collect(),
@@ -195,6 +216,24 @@ fn has_data(exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locates_a_client_on_windows() {
+        let folder = std::env::temp_dir().join(format!("alembic-locate-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(locate_on_windows(&folder).is_err());
+        let exe = folder.join(EXE);
+        std::fs::write(&exe, "").unwrap();
+        let other = folder.join("other.exe");
+        std::fs::write(&other, "").unwrap();
+        for path in [&folder, &exe] {
+            let found = locate_on_windows(path).unwrap();
+            assert!(found.config.is_windows());
+            assert_eq!(found.config.client_path(), exe);
+        }
+        assert!(locate_on_windows(&other).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn converts_paths_both_ways() {

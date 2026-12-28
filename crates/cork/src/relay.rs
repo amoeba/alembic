@@ -47,7 +47,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use libalembic::characters::ClientState;
 use libalembic::link::ADDRESS_VARIABLE;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, IsWow64Process, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, SendNotifyMessageW,
@@ -243,15 +246,38 @@ unsafe extern "system" fn collect(window: HWND, found: LPARAM) -> BOOL {
     if title == TITLE || title.starts_with(&format!("{TITLE} #")) {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-        let found = unsafe { &mut *(found.0 as *mut HashMap<u32, isize>) };
-        found.insert(pid, window.0 as isize);
+        if can_be_client(pid) {
+            let found = unsafe { &mut *(found.0 as *mut HashMap<u32, isize>) };
+            found.insert(pid, window.0 as isize);
+        }
     }
     true.into()
 }
 
+/// Whether a process is 32-bit, like us and every client. On Windows, File Explorer isn't,
+/// and it names its windows after folders, such as the one that the game is in.
+fn can_be_client(pid: u32) -> bool {
+    let ours = is_wow64(unsafe { GetCurrentProcess() });
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        // We can't tell.
+        return true;
+    };
+    let its = is_wow64(process);
+    let _ = unsafe { CloseHandle(process) };
+    its.is_none() || its == ours
+}
+
+/// Whether a process is 32-bit on 64-bit Windows, if we can tell.
+fn is_wow64(process: HANDLE) -> Option<bool> {
+    let mut wow64 = BOOL::default();
+    unsafe { IsWow64Process(process, &mut wow64) }.ok()?;
+    Some(wow64.as_bool())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Command, parse};
+    use super::{Command, can_be_client, parse};
 
     #[test]
     fn parses_messages() {
@@ -265,5 +291,10 @@ mod tests {
         assert_eq!(parse("inject 32"), Some(Command::Inject(32)));
         assert_eq!(parse("eject 32"), Some(Command::Eject(32)));
         assert_eq!(parse("eject"), None);
+    }
+
+    #[test]
+    fn programs_like_us_can_be_clients() {
+        assert!(can_be_client(std::process::id()));
     }
 }

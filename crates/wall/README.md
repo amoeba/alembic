@@ -1,6 +1,6 @@
 # Alembic (gpui prototype)
 
-A prototype launcher, built with [gpui](https://gpui.rs), that shows every running client live. Click a client to play it inside the launcher. macOS only.
+A prototype launcher, built with [gpui](https://gpui.rs), that shows every running client live. Click a client to play it inside the launcher. It runs on macOS, Linux and Windows.
 
 The first time you run it, a wizard sets it up. It shares its settings with Alembic's desktop app and command line, so if you've used those, you're already set up.
 
@@ -13,9 +13,11 @@ cd crates/wall
 cargo run --release
 ```
 
-This also builds cork and Alembic's DLL, which are in the main workspace, and stops if it can't. `cargo build` doesn't, so if you start the program yourself, run `cargo xtask build -p cork -p dll` first, with `--release` if wall is a release build.
+On macOS and Linux, this also builds cork and Alembic's DLL, which are in the main workspace, and stops if it can't. `cargo build` doesn't, so if you start the program yourself, run `cargo xtask build -p cork -p dll` from the repository root first, with `--release` if wall is a release build.
 
-On macOS, wall (`Alembic`) and the command line (`alembic`) have the same file name, as case doesn't matter there. Both are built in `target/debug` or `target/release`, so whichever was built last replaces the other.
+On Windows, `cargo run` doesn't build them either, so always do that first. You need Rust's MSVC toolchain, and Visual Studio's C++ build tools with a Windows SDK, instead of MinGW. There's no Wine: cork runs directly.
+
+On macOS and Windows, wall (`Alembic`) and the command line (`alembic`) have the same file name, as case doesn't matter there. Both are built in `target/debug` or `target/release`, so whichever was built last replaces the other.
 
 On macOS, `cargo run` puts the launcher in `Alembic.app`, next to the program it built, and runs that. This is how it gets its own entry under Screen Recording, instead of using your terminal's. It keeps the permission when you rebuild, but that's because macOS recognizes it only by its identifier, which any other program could claim. So don't give out this build. Running `target/release/Alembic` directly still uses the terminal's permission.
 
@@ -25,7 +27,7 @@ What each client you launch prints, and when its output ends, is logged to `wall
 
 ### Setting up
 
-The wizard goes through the game client, permission to record the screen on macOS, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…** on macOS, or change the same things in **Settings**. That's in the **Alembic** menu on macOS. On Linux, click the gear in the title bar, or in the status bar if your desktop draws the title bar or you're in fullscreen.
+The wizard goes through the game client, permission to record the screen on macOS, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…** on macOS, or change the same things in **Settings**. That's in the **Alembic** menu on macOS. On Linux, click the gear in the title bar, or in the status bar if your desktop draws the title bar or you're in fullscreen. On Windows, it's in the status bar.
 
 It looks for `acclient.exe` in:
 
@@ -33,6 +35,8 @@ It looks for `acclient.exe` in:
 - CrossOver, Whisky, PlayOnMac and Heroic's prefixes
 - apps made with Sikarugir, Kegworks or Wineskin
 - any other prefix that Spotlight knows about
+
+On Windows, it looks in the usual folders on `C:`. If it misses yours, choose the client's folder.
 
 In each prefix it picks the final (2016) client over older copies, and it uses the Wine that the prefix belongs to. If it still misses yours, choose the prefix, its app, or `acclient.exe` yourself. This is in `libalembic/src/scanner`, and the desktop app and `alembic` command use it too.
 
@@ -72,17 +76,17 @@ cargo run -- --fake setup # as if for the first time
 
 Each one draws the input it gets: a crosshair where it thinks the mouse is, the keys being held, recent messages, and a chat box (press Return). Walk with WASD or the arrow keys, turn by dragging with the right button, and zoom with the wheel. As with the game, they slow down when idle, change size after you click Enter, and take a moment to launch from the sidebar. "Broken account" always fails to launch.
 
-On Linux they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see the messages they get instead. Holding the right button does start mouse look.
+On Linux and Windows they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see the messages they get instead. Holding the right button does start mouse look.
 
 How you set up the client list is remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
 
 ### The test client
 
-`--fake` replaces the whole backend. To exercise the real one (`cork relay`, window capture and input) without the game or a server, use the [test client](../testclient/README.md), a small Direct3D 9 program that runs under Wine.
+`--fake` replaces the whole backend. To exercise the real one (`cork relay`, window capture and input) without the game or a server, use the [test client](../testclient/README.md), a small Direct3D 9 program that runs under Wine, or directly on Windows.
 
 ### Keys
 
-| macOS           | Linux                             | Action                                     |
+| macOS           | Linux and Windows                 | Action                                     |
 | --------------- | --------------------------------- | ------------------------------------------ |
 | `⌘1`–`⌘9`       | `Ctrl+Alt+1`–`Ctrl+Alt+9`         | Play a client                              |
 | `⌘E`            | `Ctrl+Alt+E`                      | Back to the wall, or play the first client |
@@ -91,11 +95,11 @@ How you set up the client list is remembered only until you quit. The clients ar
 | `⌘L`            | `Ctrl+Alt+L`                      | Launch the accounts you've picked          |
 | `⌘,`            | `Ctrl+Alt+,`                      | Settings                                   |
 
-`⌘W` closes Settings when that's in front. On Linux, `Ctrl+Alt+W` does.
+`⌘W` closes Settings when that's in front. On Linux and Windows, `Ctrl+Alt+W` does.
 
-**All Clients** also goes back to the wall, and **Vitals** and **Chat** beside it open [those](#vitals-coordinates-and-chat). They're in the title bar on Linux, and in the status bar on macOS and in fullscreen.
+**All Clients** also goes back to the wall, and **Vitals** and **Chat** beside it open [those](#vitals-coordinates-and-chat). They're in the title bar on Linux, and in the status bar on macOS, Windows and in fullscreen.
 
-On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux without `Ctrl+Alt` or `Super`. It does see `Ctrl` and `Alt` themselves being pressed.
+On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux and Windows without `Ctrl+Alt` or `Super`. On Windows, `Alt+F4` closes the launcher, and what you type with `AltGr` goes to the game even where that's `Ctrl+Alt` and a shortcut's key. It does see `Ctrl` and `Alt` themselves being pressed.
 
 Closing a client, with the shortcut or its menu, asks first. Until you answer, the game gets no input. `Tab` moves between the buttons, `Return` presses the one that's highlighted, which is **Cancel** at first, and `Escape` cancels.
 
@@ -120,7 +124,7 @@ Ejecting fails if another DLL has since hooked the same functions, and changes n
 ## How it works
 
 - **Launching:** `cork launch --multi` opens the DAT files read-only and skips the client's check for another running client. The check is only patched in the final (2016) `acclient.exe`.
-- **Video:** ScreenCaptureKit captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU. It takes at most 60 frames a second from a client, even on faster displays.
+- **Video:** ScreenCaptureKit, XComposite on Linux or Windows.Graphics.Capture captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU. It takes at most 60 frames a second from a client, even on faster displays.
 - **Input:** `cork relay` runs in the same Wine prefix and sends clients window messages, which is where the client gets all of its mouse and keyboard input. Clients don't need to be focused, and nothing is injected for this.
   The status bar shows whether the relay is connected. If it stops, clients keep running but the launcher can't see or control them. It's started again by itself, unless it never got going or stopped within 10 seconds. Then **Restart** in the status bar tries again.
 - **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only.
@@ -128,6 +132,8 @@ Ejecting fails if another DLL has since hooked the same functions, and changes n
 - **Commands and tells:** the launcher sends the DLL commands over the same connection, and the DLL has the game's own chat box code run them, one a frame. For tells, the DLL passes on the server's message as it is, and the launcher reads it with [asheron-rs](https://github.com/amoeba/asheron-rs).
 - **Injecting into a running client:** only the client's main thread can safely change its code. So the DLL first steps in front of the window procedure, and adds its hooks when the relay's message gets there. To leave, it removes them from the main thread too, and unloads once nothing can be running its code. Each time takes a few of the client's 1088 TLS slots for good, so after about 150 times in the same client the DLL refuses to load.
 - **Idle clients:** the game limits itself to about 10 frames a second when told it's inactive, so every client but the one being played is. On Linux, a client whose own window you click is told it's active too.
-- **Opening clients:** new clients don't take the keyboard from the one you're playing. On macOS, `cork launch --background` opens them so that they can't become active at all. On Linux, `cork launch --inactive` opens them with their window disabled for about 2 seconds, since window managers don't focus those. After that, clicking a client's own window activates it as usual. For the final (2016) `acclient.exe` only.
+- **Opening clients:** new clients don't take the keyboard from the one you're playing. On macOS and Windows, `cork launch --background` opens them so that they can't become active at all. On Linux, `cork launch --inactive` opens them with their window disabled for about 2 seconds, since window managers don't focus those. After that, clicking a client's own window activates it as usual. For the final (2016) `acclient.exe` only.
 
-Client windows have to stay open behind the launcher. Minimizing one stops its picture.
+On Windows, capturing needs a GPU with Direct3D 12. Without a real GPU, as in most virtual machines, the launcher runs but says that it can't show clients: gpui and wgpu each pick a different one of Windows' two software GPUs.
+
+Client windows have to stay open behind the launcher. Minimizing one stops its picture. The game also has to run in a window, not full screen, which is how it starts the first time: set `FullScreen=False` under `[Display]` in `Documents\Asheron's Call\UserPreferences.ini`.

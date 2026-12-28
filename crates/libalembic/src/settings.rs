@@ -91,6 +91,11 @@ impl ClientConfigType {
         matches!(self, ClientConfigType::Windows(_))
     }
 
+    /// Whether it's the kind of client that this system runs.
+    pub fn runs_here(&self) -> bool {
+        self.is_windows() == cfg!(target_os = "windows")
+    }
+
     pub fn dlls(&self) -> &Vec<InjectConfig> {
         match self {
             ClientConfigType::Windows(c) => &c.dlls,

@@ -1,10 +1,10 @@
-//! Runs cork under Wine: to launch clients, and to pass them input.
+//! Runs cork, under Wine unless this is Windows: to launch clients, and to pass them
+//! input.
 
 mod log;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +14,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::AccountKey;
-use libalembic::client_config::WineClientConfig;
 use libalembic::cork::find_cork;
-use libalembic::launcher::wine::cork_command;
+use libalembic::launcher::cork_command;
 use libalembic::link::ADDRESS_VARIABLE;
-use libalembic::settings::{Account, ServerInfo};
+use libalembic::settings::{Account, ClientConfigType, ServerInfo};
 
 use crate::Event;
 use crate::graphics::Graphics;
@@ -63,8 +62,7 @@ pub struct Relay {
     stopping: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
-    /// Its process group, which Wine and anything that wraps it are in too.
-    group: u32,
+    process: Process,
 }
 
 impl Drop for Relay {
@@ -87,9 +85,7 @@ impl Relay {
         if self.is_running() && !self.ready.load(Ordering::Relaxed) {
             // First, so that it isn't reported as a failure.
             self.stopping.store(true, Ordering::Relaxed);
-            let _ = Command::new("kill")
-                .args(["-TERM", "--", &format!("-{}", self.group)])
-                .status();
+            self.process.end();
         }
     }
 
@@ -118,7 +114,7 @@ impl Relay {
 
     /// Clients that have Alembic's DLL will report to `address`.
     pub fn start(
-        client: &WineClientConfig,
+        client: &ClientConfigType,
         address: SocketAddr,
         events: UnboundedSender<Event>,
     ) -> Result<Self> {
@@ -130,13 +126,9 @@ impl Relay {
     }
 
     fn run(mut command: Command, events: UnboundedSender<Event>) -> Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .context("Failed to start cork's relay")?;
-        let group = child.id();
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let (mut child, process) =
+            Process::start(&mut command).context("Failed to start cork's relay")?;
         let mut stdin = child.stdin.take().context("No relay stdin")?;
         let stdout = child.stdout.take().context("No relay stdout")?;
 
@@ -206,8 +198,64 @@ impl Relay {
             stopping,
             exited,
             ready,
-            group,
+            process,
         })
+    }
+}
+
+/// A way to end the relay, along with Wine and anything that wraps it.
+struct Process {
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(windows)]
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(unix)]
+impl Process {
+    fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        use std::os::unix::process::CommandExt;
+
+        let child = command.process_group(0).spawn()?;
+        let group = child.id();
+        Ok((child, Self { group }))
+    }
+
+    fn end(&self) {
+        let _ = Command::new("kill")
+            .args(["-TERM", "--", &format!("-{}", self.group)])
+            .status();
+    }
+}
+
+#[cfg(windows)]
+impl Process {
+    fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        use std::os::windows::io::AsHandle;
+
+        hide_console(command);
+        let child = command.spawn()?;
+        let handle = child.as_handle().try_clone_to_owned()?;
+        Ok((child, Self { handle }))
+    }
+
+    fn end(&self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::TerminateProcess;
+
+        let _ = unsafe { TerminateProcess(HANDLE(self.handle.as_raw_handle()), 1) };
+    }
+}
+
+/// Keep Windows from opening a console window for cork.
+fn hide_console(_command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        _command.creation_flags(CREATE_NO_WINDOW.0);
     }
 }
 
@@ -236,7 +284,7 @@ fn parse_size(line: &str) -> Option<Event> {
 /// Launch a client for each account, one after another, until it isn't `live`. They report
 /// to `address`, or don't get Alembic's DLL if there's none.
 pub fn launch(
-    client: WineClientConfig,
+    client: ClientConfigType,
     address: Option<SocketAddr>,
     graphics: Graphics,
     live: Live,
@@ -263,7 +311,7 @@ pub fn launch(
 }
 
 fn launch_one(
-    client: &WineClientConfig,
+    client: &ClientConfigType,
     address: Option<SocketAddr>,
     #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] graphics: Graphics,
     server: &ServerInfo,
@@ -271,21 +319,24 @@ fn launch_one(
 ) -> Result<u32> {
     let mut command = cork_command(client)?;
     #[cfg(target_os = "linux")]
-    if let Some(overrides) = crate::graphics::overrides(graphics, client)? {
+    if let ClientConfigType::Wine(client) = client
+        && let Some(overrides) = crate::graphics::overrides(graphics, client)?
+    {
         command.env(crate::graphics::VARIABLE, overrides);
     }
     command.args(["launch", "--multi"]);
     // New clients shouldn't take the keyboard from the one being played. On macOS that also
-    // takes keeping clicks on the client's own window from activating it. On Linux it
-    // doesn't, and there it would leave the client slow in its own window.
-    command.arg(if cfg!(target_os = "macos") {
-        "--background"
-    } else {
+    // takes keeping clicks on the client's own window from activating it, and Windows does
+    // the same. On Linux it doesn't, and there it would leave the client slow in its own
+    // window.
+    command.arg(if cfg!(target_os = "linux") {
         "--inactive"
+    } else {
+        "--background"
     });
     command
         .arg("--client")
-        .arg(&client.client_path)
+        .arg(client.client_path())
         .args(["--hostname", &server.hostname, "--port", &server.port])
         .args(["--account", &account.username])
         .args(["--password", &account.password]);
@@ -296,7 +347,7 @@ fn launch_one(
             .arg("--alembic-dll")
             .env(ADDRESS_VARIABLE, address.to_string());
     }
-    let dll = client.selected_dll.and_then(|i| client.dlls.get(i));
+    let dll = client.selected_dll().and_then(|i| client.dlls().get(i));
     // An installed copy of ours would only be in its way, or isn't wanted either.
     let skip = ours || address.is_none();
     if let Some(dll) = dll.filter(|dll| !(skip && is_alembics(&dll.dll_path))) {
@@ -321,13 +372,14 @@ fn is_alembics(dll: &Path) -> bool {
 fn run_launch(mut command: Command, log: LaunchLog) -> Result<u32> {
     let log = Arc::new(log);
     log.command(&command);
+    hide_console(&mut command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .inspect_err(|error| log.note(&format!("failed to start: {error}")))
-        .context("Failed to start Wine")?;
+        .context("Failed to start cork")?;
 
     let stdout = child.stdout.take().context("No cork stdout")?;
     let error = find_error(child.stderr.take().context("No cork stderr")?, log.clone());
@@ -341,15 +393,17 @@ fn run_launch(mut command: Command, log: LaunchLog) -> Result<u32> {
                 Err(_) => "client with a bad PID".into(),
             };
             std::thread::spawn(move || {
-                // The client inherits this, so keep it from filling up.
+                // Under Wine the client inherits this, so keep it from filling up.
                 for line in lines {
                     log.output(&line);
                 }
                 // Our child only ran cork, which doesn't wait for the client, so its
                 // status says nothing about how the client ended.
-                log.note(&format!(
-                    "{client} closed its output, so it has probably exited (status unknown)"
-                ));
+                log.note(&if cfg!(windows) {
+                    format!("{client}'s own output isn't logged on Windows")
+                } else {
+                    format!("{client} closed its output, so it has probably exited (status unknown)")
+                });
                 log.note(&cork_status(&mut child));
             });
             return pid;
@@ -398,7 +452,8 @@ fn find_error(
     error
 }
 
-#[cfg(test)]
+// They run shell scripts in place of cork.
+#[cfg(all(test, unix))]
 mod tests {
     use super::log::tests::TestFolder;
     use super::*;

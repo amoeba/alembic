@@ -278,7 +278,11 @@ mod tests {
         config.read_with(cx, |config, _| assert!(config.client().is_none()));
         click(cx, "next");
         config.read_with(cx, |config, _| {
-            assert_eq!(config.client().unwrap().name(), "Wine: /fake/ac");
+            let best = match cfg!(target_os = "windows") {
+                true => "Asheron's Call - /fake/ac",
+                false => "Wine: /fake/ac",
+            };
+            assert_eq!(config.client().unwrap().name(), best);
         });
 
         if cfg!(target_os = "macos") {

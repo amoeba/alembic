@@ -102,11 +102,11 @@ impl Config {
         cx.notify();
     }
 
-    /// The client to launch: the selected one, or the first that runs under Wine.
+    /// The client to launch: the selected one, or the first that this system runs.
     pub fn client(&self) -> Option<&ClientConfigType> {
         let selected = self.settings.get_selected_client();
         let mut clients = selected.into_iter().chain(&self.settings.clients);
-        clients.find(|client| client.is_wine())
+        clients.find(|client| client.runs_here())
     }
 
     pub fn use_client(&mut self, client: ClientConfigType, cx: &mut Context<Self>) {

@@ -48,7 +48,11 @@ impl Pane {
     fn description(self) -> &'static str {
         match self {
             Pane::Client => {
-                "Alembic runs the Asheron's Call client that's installed in one of your Wine prefixes."
+                if cfg!(target_os = "windows") {
+                    "Alembic runs the Asheron's Call client that's installed on this computer."
+                } else {
+                    "Alembic runs the Asheron's Call client that's installed in one of your Wine prefixes."
+                }
             }
             Pane::Recording => {
                 "Alembic shows your clients by recording their windows, which macOS needs your permission for. It doesn't record anything else, and nothing is saved."
@@ -378,7 +382,7 @@ impl Panes {
         // Clients in the config, then others that were found.
         let configured = config.settings.clients.iter();
         let mut rows: Vec<(ClientConfigType, Option<&str>, bool)> = configured
-            .filter(|client| client.is_wine())
+            .filter(|client| client.runs_here())
             .map(|client| (client.clone(), None, true))
             .collect();
         if let Loading::Done(discovery) = &self.discovery {
@@ -451,7 +455,11 @@ impl Panes {
             }
             Loading::Done(_) if none => pane.push(note(
                 WARNING,
-                "Couldn't find Asheron's Call. If it's installed, choose its Wine prefix. If not, install it with Wine, then scan again.".into(),
+                if cfg!(target_os = "windows") {
+                    "Couldn't find Asheron's Call. If it's installed, choose its folder. If not, install it, then scan again.".into()
+                } else {
+                    "Couldn't find Asheron's Call. If it's installed, choose its Wine prefix. If not, install it with Wine, then scan again.".into()
+                },
             )),
             _ => {}
         }
@@ -824,11 +832,14 @@ impl Render for Panes {
     }
 }
 
-/// A client's name and prefix, without repeating a prefix that's in its name.
+/// A client's name and prefix, or folder on Windows, without repeating a prefix that's in its name.
 fn describe(client: &ClientConfigType) -> (String, String) {
     let name = client.name();
     let Some(prefix) = client.wine_prefix() else {
-        return (name.into(), String::new());
+        let folder = client.install_path().display().to_string();
+        let named = name.strip_suffix(&folder);
+        let title = named.map_or(name, |name| name.trim_end_matches(" - "));
+        return (title.into(), folder);
     };
     let path = prefix.display().to_string();
     let title = match (name.strip_prefix("Wine: "), prefix.file_name()) {

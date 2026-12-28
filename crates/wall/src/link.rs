@@ -26,6 +26,20 @@ struct Link {
     commands: bool,
 }
 
+/// Disconnect, and have the thread that listens to it notice.
+fn hang_up(client: &TcpStream) {
+    let _ = client.shutdown(Shutdown::Both);
+    // On Windows, that doesn't end a read that's already waiting.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::IO::CancelIoEx;
+
+        let _ = unsafe { CancelIoEx(HANDLE(client.as_raw_socket() as *mut _), None) };
+    }
+}
+
 /// Whether what clients say is still wanted.
 #[derive(Clone)]
 pub struct Live(Arc<Mutex<bool>>);
@@ -47,8 +61,9 @@ impl Live {
         }
     }
 
-    fn end(&self) {
-        *self.0.lock().unwrap() = false;
+    /// Returns whether it still was.
+    fn end(&self) -> bool {
+        std::mem::replace(&mut *self.0.lock().unwrap(), false)
     }
 }
 
@@ -77,18 +92,20 @@ impl Links {
         let sent = (&link.client).write_all(line.as_bytes());
         if sent.is_err() {
             // Part of it may have been, which would spoil the next. The DLL connects again.
-            let _ = link.client.shutdown(Shutdown::Both);
+            hang_up(&link.client);
         }
         sent.context("Alembic's DLL can't be reached")
     }
 
     /// Hang up on every client, and hear nothing more.
     pub fn close(&self) {
-        self.live.end();
-        // The listener only notices when someone connects.
-        let _ = TcpStream::connect(self.address);
+        // The listener only notices when someone connects. Once it has, Windows would
+        // keep trying for seconds.
+        if self.live.end() {
+            let _ = TcpStream::connect(self.address);
+        }
         for link in self.open.lock().unwrap().values() {
-            let _ = link.client.shutdown(Shutdown::Both);
+            hang_up(&link.client);
         }
     }
 }
@@ -223,10 +240,22 @@ mod tests {
         let mut client = TcpStream::connect(links.address).unwrap();
         writeln!(client, r#"{{"hello":{{"pid":32,"commands":true}}}}"#).unwrap();
         assert!(matches!(events.next(), Some(Event::ReportsStarted(32, _))));
-        // More than any buffer holds.
+        // More than any buffer holds, though Windows takes the first whatever its size.
         let command = Command::Type("a".repeat(1 << 26));
-        assert!(links.send(32, &command).is_err());
+        assert!((0..3).any(|_| links.send(32, &command).is_err()));
         assert!(matches!(events.next(), Some(Event::ReportsEnded(32, _))));
+    }
+
+    #[test]
+    fn closes_twice_without_waiting() {
+        let (sender, events) = unbounded();
+        let links = listen(sender).unwrap();
+        links.close();
+        // Ends once the listener has.
+        assert!(futures::executor::block_on_stream(events).next().is_none());
+        let start = std::time::Instant::now();
+        drop(links);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
