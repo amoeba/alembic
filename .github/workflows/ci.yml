@@ -3,8 +3,16 @@ name: CI
 on:
   push:
     branches: [main, wine] # TODO: remove wine on merge
+  # Only for Dependabot (see `if` below). Other PRs are tested where they're written, as
+  # waiting for a runner is slow. To run this for a branch: `gh workflow run ci.yml --ref <branch>`
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+# Let a run finish, and have only the newest commit wait for it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always # TODO: Not sure I need this
@@ -12,6 +20,7 @@ env:
 jobs:
   build-and-test:
     name: Build and Test
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -114,6 +123,7 @@ jobs:
   # The gpui launcher is a workspace of its own, so the job above leaves it out.
   wall:
     name: Launcher (wall)
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
