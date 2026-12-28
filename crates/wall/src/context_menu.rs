@@ -1,0 +1,483 @@
+//! What right-clicking a client or an account offers.
+
+use gpui::{
+    Context, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px,
+    rgb,
+};
+
+use crate::Wall;
+use crate::backend::LaunchOptions;
+use crate::pages::{Page, RECALLS};
+use crate::ui::{BAD, BORDER, HOVER, MUTED};
+
+/// What was clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    /// A running client, in the sidebar or on the wall.
+    Client(u32),
+    /// An account that isn't running, by its index.
+    Account(usize),
+}
+
+pub struct Menu {
+    target: Target,
+    /// Where in the window.
+    at: Point<Pixels>,
+    /// What it offered when it was opened, in groups. These stay where they are while it's
+    /// open, so that nothing else moves under the pointer.
+    groups: Vec<Vec<Item>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Play(u32),
+    Chat(u32),
+    Type(u32, &'static str),
+    ToggleDll(u32),
+    Close(u32),
+    Launch(usize, LaunchOptions),
+    Pick(usize),
+}
+
+type Item = (SharedString, Action);
+
+impl Wall {
+    pub fn open_menu(&mut self, target: Target, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.playing.is_some() {
+            // It's zooming in, and is about to cover this and take its input.
+            return;
+        }
+        self.view_open = false;
+        self.menu = Some(Menu {
+            target,
+            at: event.position,
+            groups: self.menu_items(target),
+        });
+        cx.notify();
+    }
+
+    /// What can be done with it now, in groups.
+    fn menu_items(&self, target: Target) -> Vec<Vec<Item>> {
+        match target {
+            Target::Client(pid) => {
+                let Some(client) = self.clients.get(&pid).filter(|client| client.open) else {
+                    return Vec::new();
+                };
+                let linked = !client.links.is_empty();
+                let mut groups = vec![vec![("Play".into(), Action::Play(pid))]];
+                if linked {
+                    groups[0].push(("Show Chat".into(), Action::Chat(pid)));
+                }
+                if linked && client.status.is_some() {
+                    let recall = |&(label, command): &(&str, &'static str)| {
+                        (
+                            format!("Recall to {label}").into(),
+                            Action::Type(pid, command),
+                        )
+                    };
+                    groups.push(RECALLS.iter().map(recall).collect());
+                }
+                if !client.injecting {
+                    let label = if linked {
+                        "Eject Relay"
+                    } else {
+                        "Inject Relay"
+                    };
+                    groups.push(vec![(label.into(), Action::ToggleDll(pid))]);
+                }
+                groups.push(vec![("Close Client".into(), Action::Close(pid))]);
+                groups
+            }
+            Target::Account(i) => {
+                // It may have started since.
+                if !self.is_stopped(i) {
+                    return Vec::new();
+                }
+                let chosen = self.view.launch;
+                let other = LaunchOptions {
+                    without_relay: !chosen.without_relay,
+                    ..chosen
+                };
+                let other_label = if other.without_relay {
+                    "Launch without Relay"
+                } else {
+                    "Launch with Relay"
+                };
+                let pick = if self.ticked.contains(&i) {
+                    "Unpick"
+                } else {
+                    "Pick"
+                };
+                vec![
+                    vec![
+                        ("Launch".into(), Action::Launch(i, chosen)),
+                        (other_label.into(), Action::Launch(i, other)),
+                    ],
+                    vec![(pick.into(), Action::Pick(i))],
+                ]
+            }
+        }
+    }
+
+    /// Do what was chosen, unless it can't be done any more.
+    fn choose(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        cx.notify();
+        let now = self.menu_items(menu.target);
+        if !now.iter().flatten().any(|now| now == item) {
+            return;
+        }
+        match item.1 {
+            Action::Play(pid) => self.play(Some(pid)),
+            Action::Chat(pid) => {
+                self.show(Page::Chat);
+                self.show_chat_of(Some(pid), cx);
+            }
+            Action::Type(pid, command) => {
+                self.type_into(pid, command);
+            }
+            Action::ToggleDll(pid) => self.toggle_dll(pid),
+            Action::Close(pid) => self.input.close(pid),
+            Action::Launch(i, options) => {
+                self.ticked.remove(&i);
+                self.launch_accounts(vec![i], options);
+            }
+            Action::Pick(i) => self.toggle_picked(i),
+        }
+    }
+
+    /// The menu that's open, over everything else.
+    pub fn context_menu(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let menu = self.menu.as_ref()?;
+        let at = menu.at;
+        let groups = menu.groups.clone();
+        let now: Vec<Item> = self.menu_items(menu.target).into_iter().flatten().collect();
+        if now.is_empty() {
+            // It's gone.
+            self.menu = None;
+            return None;
+        }
+        let mut n = 0usize;
+        let mut rows = Vec::new();
+        for (i, group) in groups.into_iter().enumerate() {
+            if i > 0 {
+                rows.push(div().my_1().h(px(1.0)).bg(rgb(BORDER)).into_any_element());
+            }
+            for item in group {
+                let label = item.0.clone();
+                let row = div()
+                    .id(("menu-item", n))
+                    .debug_selector({
+                        let label = label.clone();
+                        move || format!("menu-{label}")
+                    })
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(matches!(item.1, Action::Close(_)), |row| {
+                        row.text_color(rgb(BAD))
+                    })
+                    .child(label)
+                    .map(|row| {
+                        if !now.contains(&item) {
+                            return row.text_color(rgb(MUTED));
+                        }
+                        row.cursor_pointer()
+                            .hover(|row| row.bg(rgb(HOVER)))
+                            .on_click(cx.listener(move |wall, _, _, cx| wall.choose(&item, cx)))
+                    });
+                rows.push(row.into_any_element());
+                n += 1;
+            }
+        }
+        let panel = div()
+            .debug_selector(|| "context-menu".into())
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .min_w(px(180.0))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x363a44))
+            .bg(rgb(0x1f2228))
+            .shadow_lg()
+            .text_sm()
+            .children(rows);
+        Some(
+            div()
+                .id("menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                // A click outside the menu only closes it.
+                .occlude()
+                .on_any_mouse_down(cx.listener(|wall, _, _, cx| {
+                    wall.menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(deferred(
+                    anchored()
+                        .position(at)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(panel),
+                )),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use futures::channel::mpsc::unbounded;
+    use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use libalembic::link::{Report, Status};
+
+    use super::*;
+    use crate::backend::Backend;
+    use crate::capture::Frames;
+    use crate::message::WM_CLOSE;
+    use crate::sidebar::View;
+    use crate::{Event, fake};
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Wall>, Log, &mut VisualTestContext) {
+        cx.update(|cx| fake::config(true).share(cx));
+        let log = Log::default();
+        let [sent, launched, injected, typed] = std::array::from_fn(|_| log.clone());
+        let backend = Backend {
+            send: Box::new(move |message| {
+                if message.id == WM_CLOSE {
+                    sent.borrow_mut().push(format!("close {}", message.pid));
+                }
+            }),
+            watch: Box::new(|_| {}),
+            launch: Box::new(move |accounts, options| {
+                for (_, account) in accounts {
+                    let line = format!("launch {} {}", account.username, options.without_relay);
+                    launched.borrow_mut().push(line);
+                }
+            }),
+            configure: Box::new(|_| {}),
+            reconnect: Box::new(|| {}),
+            inject: Box::new(move |pid, on| {
+                injected.borrow_mut().push(format!("inject {pid} {on}"));
+            }),
+            type_line: Box::new(move |pid, line| {
+                typed.borrow_mut().push(format!("type {pid} {line}"));
+                Ok(())
+            }),
+        };
+        let (wall, cx) = cx.add_window_view(|window, cx| {
+            let events = unbounded().1;
+            let view = View::default();
+            Wall::new(view, backend, Frames::default(), events, None, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (wall, log, cx)
+    }
+
+    fn press(cx: &mut VisualTestContext, selector: &'static str, button: MouseButton) {
+        let bounds = cx.debug_bounds(selector);
+        let at = bounds.unwrap_or_else(|| panic!("{selector} isn't shown"));
+        cx.simulate_mouse_down(at.center(), button, Modifiers::default());
+        cx.simulate_mouse_up(at.center(), button, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn pick(cx: &mut VisualTestContext, on: &'static str, item: &'static str) {
+        press(cx, on, MouseButton::Right);
+        press(cx, item, MouseButton::Left);
+        assert!(cx.debug_bounds("context-menu").is_none());
+    }
+
+    #[gpui::test]
+    fn accounts_can_be_launched_and_picked(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        let name = wall.read_with(cx, |wall, _| wall.accounts[1].username.clone());
+        pick(cx, "account-1", "menu-Launch");
+        pick(cx, "account-1", "menu-Launch without Relay");
+        assert_eq!(
+            *log.borrow(),
+            [
+                format!("launch {name} false"),
+                format!("launch {name} true")
+            ]
+        );
+        // That was only for once.
+        wall.read_with(cx, |wall, _| assert!(!wall.view.launch.without_relay));
+
+        pick(cx, "account-1", "menu-Pick");
+        wall.read_with(cx, |wall, _| assert!(wall.ticked.contains(&1)));
+        pick(cx, "account-1", "menu-Unpick");
+        wall.read_with(cx, |wall, _| assert!(wall.ticked.is_empty()));
+    }
+
+    #[gpui::test]
+    fn clients_offer_what_they_can_do(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        let handle = |cx: &mut VisualTestContext, event| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(event);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        handle(cx, Event::Appeared(7));
+        press(cx, "tile-7", MouseButton::Right);
+        assert!(cx.debug_bounds("menu-Show Chat").is_none());
+        assert!(cx.debug_bounds("menu-Recall to Lifestone").is_none());
+        press(cx, "menu-Inject Relay", MouseButton::Left);
+
+        handle(cx, Event::ReportsStarted(7, 1));
+        handle(cx, Event::InjectDone(7));
+        handle(
+            cx,
+            Event::Report(7, Report::Status(Some(Status::default()))),
+        );
+        pick(cx, "tile-7", "menu-Recall to Lifestone");
+        pick(cx, "tile-7", "menu-Eject Relay");
+        handle(cx, Event::InjectDone(7));
+        pick(cx, "tile-7", "menu-Close Client");
+        assert_eq!(
+            *log.borrow(),
+            [
+                "inject 7 true",
+                "type 7 @lifestone",
+                "inject 7 false",
+                "close 7"
+            ]
+        );
+        pick(cx, "tile-7", "menu-Show Chat");
+        wall.read_with(cx, |wall, _| assert!(wall.can_type()));
+        wall.update(cx, |wall, cx| {
+            wall.show(Page::Clients);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        pick(cx, "tile-7", "menu-Play");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(7)));
+    }
+
+    /// A client whose character is in the world.
+    fn in_world(wall: &Entity<Wall>, cx: &mut VisualTestContext) {
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Appeared(7));
+            wall.handle(Event::ReportsStarted(7, 1));
+            wall.handle(Event::Report(7, Report::Status(Some(Status::default()))));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn stays_put_when_the_client_changes(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        in_world(&wall, cx);
+        press(cx, "tile-7", MouseButton::Right);
+        let close = cx.debug_bounds("menu-Close Client");
+        let recall = cx.debug_bounds("menu-Recall to Marketplace");
+        let recall = recall.unwrap().center();
+        cx.simulate_mouse_down(recall, MouseButton::Left, Modifiers::default());
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(7, Report::Status(None)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(recall, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(log.borrow().is_empty());
+        assert_eq!(cx.debug_bounds("menu-Close Client"), close);
+        // The rest still works.
+        press(cx, "menu-Close Client", MouseButton::Left);
+        assert_eq!(*log.borrow(), ["close 7"]);
+    }
+
+    #[gpui::test]
+    fn does_only_what_can_still_be_done(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        in_world(&wall, cx);
+        press(cx, "tile-7", MouseButton::Right);
+        wall.update(cx, |wall, cx| {
+            // Before it's drawn again.
+            wall.handle(Event::Report(7, Report::Status(None)));
+            wall.choose(
+                &("Recall to House".into(), Action::Type(7, "@house recall")),
+                cx,
+            );
+            assert!(wall.menu.is_none());
+        });
+        assert!(log.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn goes_away_with_what_is_under_it(cx: &mut TestAppContext) {
+        let (wall, _, cx) = open(cx);
+        in_world(&wall, cx);
+        press(cx, "tile-7", MouseButton::Right);
+        wall.update(cx, |wall, cx| {
+            wall.show(Page::Vitals);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu").is_none());
+
+        press(cx, "account-1", MouseButton::Right);
+        assert!(cx.debug_bounds("context-menu").is_some());
+        wall.update_in(cx, |wall, window, cx| {
+            wall.open_setup(window, cx);
+            assert!(wall.menu.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn does_not_open_over_a_client_being_played(cx: &mut TestAppContext) {
+        let (wall, _, cx) = open(cx);
+        in_world(&wall, cx);
+        wall.update(cx, |wall, cx| {
+            wall.play(Some(7));
+            wall.open_menu(Target::Account(1), &MouseDownEvent::default(), cx);
+            assert!(wall.menu.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn goes_away_without_doing_anything(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Appeared(7));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        press(cx, "tile-7", MouseButton::Right);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu").is_none());
+
+        // A click outside only closes it, even on something else.
+        press(cx, "tile-7", MouseButton::Right);
+        press(cx, "account-1", MouseButton::Left);
+        assert!(cx.debug_bounds("context-menu").is_none());
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.ticked.is_empty() && wall.playing.is_none());
+        });
+
+        press(cx, "tile-7", MouseButton::Right);
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Gone(7));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu").is_none());
+        assert!(log.borrow().is_empty());
+    }
+}
