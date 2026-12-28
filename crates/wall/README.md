@@ -92,6 +92,8 @@ How you set up the client list is remembered only until you quit. The clients ar
 
 On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux without `Ctrl+Alt` or `Super`. It does see `Ctrl` and `Alt` themselves being pressed.
 
+Closing a client, with the shortcut or its menu, asks first. Until you answer, the game gets no input. `Tab` moves between the buttons, `Return` presses the one that's highlighted, which is **Cancel** at first, and `Escape` cancels.
+
 On X11, unlike Wayland, mouse look stops at the edge of the screen.
 
 **Alembic → Check for Updates…** compares this version with the releases on GitHub, betas included. It only checks when you ask.

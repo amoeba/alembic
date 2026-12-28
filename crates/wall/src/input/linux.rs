@@ -79,6 +79,8 @@ struct Press {
     down: bool,
     /// Whether what gpui last said was the key being pressed, not repeating.
     fresh: bool,
+    /// Whether it was pressed while input was paused, so its repeats aren't for the client.
+    ours: bool,
 }
 
 /// What's in both gpui's events and ours, to keep the two in step.
@@ -207,13 +209,23 @@ impl Input {
             if fresh {
                 press.keystroke = keystroke.clone();
                 (press.code, press.key, press.types) = (None, None, None);
-                press.down = false;
+                (press.down, press.ours) = (false, false);
             }
         }
         if waiting {
             self.catch_up_to(Some(Mark::Press));
         }
         fresh
+    }
+
+    /// Whether the last key that gpui mentioned was repeating.
+    pub fn is_repeating(&self) -> bool {
+        !self.native.borrow().press.fresh
+    }
+
+    /// Keep what the last key pressed still types from the client.
+    pub(super) fn leave_out_repeats(&self) {
+        self.native.borrow_mut().press.ours = true;
     }
 
     /// Get what has come in. With `all`, that's everything gpui could have heard by now.
@@ -354,7 +366,7 @@ impl Input {
     /// Press this key in the client, for the one with this code.
     fn press(&self, code: u32, key: Key) {
         let mut state = self.state.borrow_mut();
-        let Some(pid) = state.playing else {
+        let Some(pid) = state.target() else {
             return;
         };
         // Two keys can act as the same one.
@@ -369,7 +381,7 @@ impl Input {
     /// nothing if it was before playing, or as part of a shortcut.
     fn let_go(&self, code: u32) {
         let mut state = self.state.borrow_mut();
-        if let Some(pid) = state.playing
+        if let Some(pid) = state.target()
             && let Some(key) = state.held.remove(&(code as u16))
             && !state.held.values().any(|held| *held == key)
         {
@@ -379,7 +391,7 @@ impl Input {
 
     fn turned(&self, x: f64, y: f64) {
         let mut state = self.state.borrow_mut();
-        if let Some(pid) = state.playing
+        if let Some(pid) = state.target()
             && let Some(by) = state.turn(x, y)
         {
             self.send(pid, MOUSE_MOVED, 0, by);
@@ -404,7 +416,7 @@ impl Input {
     /// Returns whether the event went to a client, so nothing else should get it. This
     /// comes after `pressed`, and after gpui has taken out the launcher's shortcuts.
     pub fn key_down(&self, event: &KeyDownEvent) -> bool {
-        let Some(pid) = self.state.borrow().playing else {
+        let Some(pid) = self.state.borrow().target() else {
             return false;
         };
         if is_shortcut(&event.keystroke.modifiers) {
@@ -415,7 +427,8 @@ impl Input {
             let press = &self.native.borrow().press;
             let held = &self.state.borrow().held;
             let is_held = |code: u32| held.contains_key(&(code as u16));
-            !press.fresh && press.key.is_some() && !press.code.is_some_and(is_held)
+            let elsewhere = press.key.is_some() && !press.code.is_some_and(is_held);
+            !press.fresh && (press.ours || elsewhere)
         };
         if !left_out {
             for unit in typed(&event.keystroke).encode_utf16() {
@@ -458,7 +471,8 @@ impl Input {
         let input = self.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture
-                && input.mouse_button(event.button, true, event.position)
+                && (input.goes_on(event.click_count)
+                    || input.mouse_button(event.button, true, event.position))
             {
                 cx.stop_propagation();
             }
@@ -500,7 +514,7 @@ impl Input {
     /// PID, and the LPARAM for the position.
     fn point(&self, at: Point<Pixels>) -> Option<(u32, u32)> {
         let mut state = self.state.borrow_mut();
-        let pid = state.playing?;
+        let pid = state.target()?;
         let (x, y) = (f64::from(at.x), f64::from(at.y));
         let position = match state.viewport.locate(x, y) {
             Some(position) => position,
@@ -515,6 +529,15 @@ impl Input {
             self.send(pid, WM_MOUSEMOVE, state.buttons, lparam);
         }
         Some((pid, lparam))
+    }
+
+    /// See `State::goes_on`.
+    fn goes_on(&self, click_count: usize) -> bool {
+        let goes_on = self.state.borrow_mut().goes_on(click_count);
+        if goes_on {
+            self.catch_up_to(Some(Mark::Button));
+        }
+        goes_on
     }
 
     fn mouse_button(&self, button: MouseButton, down: bool, at: Point<Pixels>) -> bool {
