@@ -31,6 +31,8 @@ const TURN: f32 = 0.01;
 pub struct Click {
     /// The message it went down with, which says which button it is.
     pub message: u32,
+    /// Which side button it is, as they share a message. Zero for other buttons.
+    pub side: u32,
     pub down: (i32, i32),
     pub up: Option<(i32, i32)>,
 }
@@ -232,7 +234,7 @@ impl Input {
                     self.turned.1 += (mouse.1 - self.mouse.1) as f32 * TURN;
                 }
                 self.mouse = mouse;
-                self.click(message, mouse);
+                self.click(message, wparam >> 16, mouse);
             }
             _ => return,
         }
@@ -240,11 +242,12 @@ impl Input {
     }
 
     /// Keep track of clicks, if this message is part of one.
-    fn click(&mut self, message: u32, at: (i32, i32)) {
+    fn click(&mut self, message: u32, side: u32, at: (i32, i32)) {
         match message {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                 let click = Click {
                     message,
+                    side,
                     down: at,
                     up: None,
                 };
@@ -254,7 +257,7 @@ impl Input {
                 // Each comes right after its button's down.
                 let down = message - 1;
                 let mut clicks = self.clicks.iter_mut().rev();
-                if let Some(click) = clicks.find(|click| click.message == down) {
+                if let Some(click) = clicks.find(|c| (c.message, c.side) == (down, side)) {
                     click.up.get_or_insert(at);
                 }
             }
@@ -310,7 +313,12 @@ mod tests {
         input.handle(WM_MOUSEMOVE, 0x1, 0x0016_000c);
         input.handle(WM_RBUTTONDOWN, 0x3, 0x0016_000c);
         input.handle(WM_LBUTTONUP, 0x2, 0x0018_000e);
-        let click = |message, down, up| Click { message, down, up };
+        let click = |message, down, up| Click {
+            message,
+            side: 0,
+            down,
+            up,
+        };
         assert_eq!(
             input.clicks,
             [
@@ -328,6 +336,17 @@ mod tests {
         }
         assert_eq!(input.clicks.len(), MAX_CLICKS);
         assert_eq!(input.recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn tells_side_buttons_apart() {
+        let mut input = Input::default();
+        input.handle(WM_XBUTTONDOWN, 0x0001_0020, 0x0001_0001);
+        input.handle(WM_XBUTTONDOWN, 0x0002_0060, 0x0002_0002);
+        input.handle(WM_XBUTTONUP, 0x0001_0040, 0x0003_0003);
+        input.handle(WM_XBUTTONUP, 0x0002_0000, 0x0004_0004);
+        let clicks: Vec<_> = input.clicks.iter().map(|c| (c.down, c.up)).collect();
+        assert_eq!(clicks, [((1, 1), Some((3, 3))), ((2, 2), Some((4, 4)))]);
     }
 
     #[test]
