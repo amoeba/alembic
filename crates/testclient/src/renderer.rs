@@ -1,5 +1,5 @@
-//! Draws a spinning cube, a crosshair at the mouse, and a panel of text, with Direct3D 9
-//! as the game does.
+//! Draws a spinning cube, a crosshair at the mouse, marks where it was clicked, and a panel
+//! of text, with Direct3D 9 as the game does.
 
 use std::ffi::c_void;
 use std::time::Instant;
@@ -8,13 +8,17 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Direct3D9::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_RBUTTONDOWN};
 use windows::core::{BOOL, HRESULT};
 use windows_numerics::Matrix4x4;
 
-use crate::window::Input;
+use crate::window::{Click, Input};
 
 /// Size of the panel, in pixels. Powers of two suit every graphics card.
-const PANEL: (u32, u32) = (512, 128);
+const PANEL: (u32, u32) = (512, 256);
+/// How much of its height is shown while idle, without the latest input. Otherwise it would
+/// hide most of the cube in a launcher's small picture.
+const IDLE_PANEL: f32 = 0.5;
 const BACKGROUND: u32 = 0xff20_2838;
 const CROSSHAIR: u32 = 0xffff_ff00;
 /// `D3DTS_WORLDMATRIX(0)`, which is a macro.
@@ -42,12 +46,40 @@ struct Pixel {
 }
 const PIXEL: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
-fn pixel(x: f32, y: f32, texture: [f32; 2]) -> Pixel {
+fn pixel(x: f32, y: f32, color: u32, texture: [f32; 2]) -> Pixel {
     Pixel {
         position: [x, y, 0.0, 1.0],
-        color: CROSSHAIR,
+        color,
         texture,
     }
+}
+
+/// The lines that mark a click: a square where the button went down, and a line from there
+/// to where it came up.
+fn mark(click: &Click) -> Vec<Pixel> {
+    const SIZE: f32 = 6.0;
+    let color = match click.message {
+        WM_LBUTTONDOWN => 0xff60_ff60,
+        WM_RBUTTONDOWN => 0xffff_6060,
+        _ => 0xff60_c0ff,
+    };
+    let at = |(x, y): (i32, i32)| (x as f32, y as f32);
+    let (x, y) = at(click.down);
+    let (left, top, right, bottom) = (x - SIZE, y - SIZE, x + SIZE, y + SIZE);
+    let (to_x, to_y) = at(click.up.unwrap_or(click.down));
+    let points = [
+        (left, top),
+        (right, top),
+        (right, top),
+        (right, bottom),
+        (right, bottom),
+        (left, bottom),
+        (left, bottom),
+        (left, top),
+        (x, y),
+        (to_x, to_y),
+    ];
+    points.map(|(x, y)| pixel(x, y, color, [0.0; 2])).into()
 }
 
 pub struct Renderer {
@@ -135,9 +167,14 @@ impl Renderer {
         }
 
         let typed: String = input.typed.iter().collect();
+        let recent = if input.active {
+            input.recent.iter().cloned().collect::<Vec<_>>().join("\n")
+        } else {
+            String::new()
+        };
         let text = format!(
             "{title}\n{}\n{}x{}  {:.0} fps  frame {}  {}\nMouse {},{}  wheel {}  {}\n\
-             Keys {}\nTyped {typed}\n{} messages",
+             Keys {}\nTyped {typed}\n{} messages\n\n{recent}",
             self.adapter,
             size.0,
             size.1,
@@ -235,17 +272,23 @@ impl Renderer {
         let device = &self.device;
         let (width, height) = (PANEL.0 as f32, PANEL.1 as f32);
         // Direct3D 9 puts the middle of a pixel, not its corner, at whole numbers.
-        let corner = |u: f32, v: f32| pixel(8.0 + u * width - 0.5, 8.0 + v * height - 0.5, [u, v]);
-        let panel = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| corner(u, v));
+        let corner = |u: f32, v: f32| {
+            let (x, y) = (8.0 + u * width - 0.5, 8.0 + v * height - 0.5);
+            pixel(x, y, CROSSHAIR, [u, v])
+        };
+        let bottom = if input.active { 1.0 } else { IDLE_PANEL };
+        let panel = [(0.0, 0.0), (1.0, 0.0), (0.0, bottom), (1.0, bottom)];
+        let panel = panel.map(|(u, v)| corner(u, v));
 
         let (x, y) = (input.mouse.0 as f32, input.mouse.1 as f32);
-        let line = |x: f32, y: f32| pixel(x, y, [0.0; 2]);
-        let crosshair = [
+        let line = |x: f32, y: f32| pixel(x, y, CROSSHAIR, [0.0; 2]);
+        let mut lines: Vec<Pixel> = input.clicks.iter().flat_map(mark).collect();
+        lines.extend([
             line(x - 12.0, y),
             line(x + 13.0, y),
             line(x, y - 12.0),
             line(x, y + 13.0),
-        ];
+        ]);
         unsafe {
             device.SetRenderState(D3DRS_ZENABLE, 0)?;
             device.SetTexture(0, &self.panel)?;
@@ -254,7 +297,7 @@ impl Renderer {
             self.draw_points(D3DPT_TRIANGLESTRIP, 2, PIXEL, &panel)?;
             device.SetTexture(0, None)?;
             device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE)?;
-            self.draw_points(D3DPT_LINELIST, 2, PIXEL, &crosshair)
+            self.draw_points(D3DPT_LINELIST, lines.len() as u32 / 2, PIXEL, &lines)
         }
     }
 

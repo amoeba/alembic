@@ -14,7 +14,7 @@ cd crates/wall
 cargo run --release
 ```
 
-Set `WALL_LOG=1` to log events, frame rate and delay.
+Set `WALL_LOG=1` to log events, frame rate and delay. `WALL_LOG=input` also logs every click, key and other input sent to a client, with positions in the client's own pixels. That includes anything you type, even passwords. The [test client](../testclient/README.md#checking-input) prints what it gets in the same words.
 
 What each client you launch prints, and when its output ends, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.
 

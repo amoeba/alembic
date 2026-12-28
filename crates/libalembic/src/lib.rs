@@ -6,6 +6,7 @@ pub mod command_line;
 pub mod community;
 pub mod inject_config;
 pub mod injector;
+pub mod input_log;
 pub mod launcher;
 pub mod link;
 pub mod msg;

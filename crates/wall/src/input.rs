@@ -21,6 +21,7 @@ use objc2::runtime::AnyObject;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
 
+use libalembic::input_log;
 use libalembic::link::MOUSE_MOVED;
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{
@@ -128,6 +129,9 @@ impl State {
 pub struct Input {
     send: Rc<Send>,
     state: Rc<RefCell<State>>,
+    /// Whether to log what's sent, with `WALL_LOG=input`. Not with any other value, since
+    /// that includes everything typed.
+    log: bool,
     #[cfg(target_os = "linux")]
     native: Rc<RefCell<linux::Native>>,
 }
@@ -137,12 +141,18 @@ impl Input {
         Self {
             send: Rc::new(send),
             state: Default::default(),
+            log: std::env::var_os("WALL_LOG").is_some_and(|log| log == "input"),
             #[cfg(target_os = "linux")]
             native: Default::default(),
         }
     }
 
     pub fn send(&self, pid: u32, id: u32, wparam: u32, lparam: u32) {
+        if self.log
+            && let Some(line) = input_log::line(pid, id, wparam, lparam)
+        {
+            eprintln!("{line}");
+        }
         (self.send)(Message {
             pid,
             id,
