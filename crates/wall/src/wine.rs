@@ -300,7 +300,11 @@ pub fn launch(
                 return;
             }
             let event = match launch_one(&client, address, graphics, server, account) {
-                Ok(pid) => Event::Launched(pid, AccountKey::new(server, account)),
+                Ok(pid) => {
+                    #[cfg(target_os = "linux")]
+                    crate::stacking::lower_when_open(pid);
+                    Event::Launched(pid, AccountKey::new(server, account))
+                }
                 Err(error) => {
                     Event::LaunchFailed(AccountKey::new(server, account), format!("{error:#}"))
                 }

@@ -28,6 +28,8 @@ mod prompt;
 mod settings;
 mod setup;
 mod sidebar;
+#[cfg(target_os = "linux")]
+mod stacking;
 mod tell;
 mod text_field;
 mod titlebar;
