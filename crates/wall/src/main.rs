@@ -787,9 +787,17 @@ impl Wall {
             return None;
         }
         let switch = |i, label, part| {
-            let on = clients.iter().all(|(_, shown)| shown.get(part));
+            let count = clients.iter().filter(|(_, shown)| shown.get(part)).count();
+            let (on, some) = (count == clients.len(), count > 0);
             ui::pill(("show-part", i), on)
-                .when(on, |pill| pill.text_color(rgb(ui::TEXT)))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .when(some, |pill| pill.text_color(rgb(ui::TEXT)))
+                // Only in some of them.
+                .when(some && !on, |pill| {
+                    pill.border_color(rgb(ui::ACCENT))
+                        .child(div().debug_selector(move || format!("mixed-part-{i}")))
+                })
                 .child(label)
                 .on_click(cx.listener(move |wall, _, _, cx| {
                     wall.toggle_part(part);
@@ -807,6 +815,14 @@ impl Wall {
                 .child(switch(0, "UI", Part::Ui))
                 .child(switch(1, "World", Part::World)),
         )
+    }
+
+    /// Whether a client's picture is black because it draws nothing. Outside the world, it
+    /// always draws its UI.
+    fn draws_nothing(&self, pid: u32) -> bool {
+        self.clients.get(&pid).is_some_and(|client| {
+            client.status.is_some() && client.shown.is_some_and(|shown| !shown.ui && !shown.world)
+        })
     }
 
     /// The clients on the wall, in its order.
@@ -979,6 +995,23 @@ impl Wall {
             .h(px(at.h))
             .bg(rgb(0x000000))
             .children(crate::capture::tile_child(&self.frames, pid))
+            .when(self.draws_nothing(pid), |picture| {
+                // Or it would look broken.
+                picture.child(
+                    div()
+                        .debug_selector(move || format!("draws-nothing-{pid}"))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(ui::MUTED))
+                        .child("UI and world hidden"),
+                )
+            })
     }
 
     fn size(&self, pid: u32) -> (f64, f64) {
@@ -2252,6 +2285,26 @@ mod tests {
         assert_eq!(showed.take(), [(1, Part::Ui, false), (2, Part::Ui, false)]);
         click(cx, "show-part-1");
         assert_eq!(showed.take(), [(1, Part::World, false), (2, Part::World, false)]);
+
+        // Only in the world is there nothing to see.
+        assert!(cx.debug_bounds("draws-nothing-1").is_none());
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(1, Report::Status(Some(Status::default()))));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("draws-nothing-1").is_some());
+        assert!(cx.debug_bounds("draws-nothing-2").is_none());
+
+        // The switch for the world says that they differ.
+        assert!(cx.debug_bounds("mixed-part-1").is_none());
+        wall.update(cx, |wall, cx| {
+            wall.show_part_of(2, Part::World, true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mixed-part-1").is_some());
+        assert!(cx.debug_bounds("mixed-part-0").is_none());
 
         // What a client says itself counts, and nothing is known once its DLL is out.
         wall.update(cx, |wall, cx| {
