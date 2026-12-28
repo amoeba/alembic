@@ -23,6 +23,8 @@ use crate::config::{Config, Sources};
 /// The account that never launches.
 pub(crate) const BROKEN: &str = "Broken account";
 
+pub mod places;
+
 static CAN_RECORD: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
@@ -113,6 +115,7 @@ pub fn config(configured: bool) -> Config {
         },
         can_record: || CAN_RECORD.load(Ordering::Relaxed),
         ask_to_record: || CAN_RECORD.store(true, Ordering::Relaxed),
+        map: places::open,
     };
     Config::unsaved(settings, sources)
 }

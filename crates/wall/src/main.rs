@@ -17,6 +17,7 @@ mod graphics;
 mod http;
 mod input;
 mod link;
+mod map;
 #[cfg(target_os = "macos")]
 mod menu;
 mod message;
@@ -54,6 +55,7 @@ use capture::Frames;
 use config::{Config, Sources};
 use context_menu::Target;
 use input::{Input, Viewport};
+use map::MapState;
 use pages::{ChatLog, Page};
 use settings::OpenSettings;
 use sidebar::View;
@@ -309,6 +311,7 @@ struct Wall {
     /// By PID. The wall shows the ones that are open, in this order.
     clients: BTreeMap<u32, Client>,
     chat: ChatLog,
+    map: MapState,
     /// Where to type commands for the client picked on the chat page.
     line: Entity<TextField>,
     /// Whether what's typed there was for a character who has left.
@@ -465,6 +468,7 @@ impl Wall {
             type_line: backend.type_line,
             clients: BTreeMap::new(),
             chat: ChatLog::default(),
+            map: MapState::default(),
             line,
             drop_draft: false,
             page: Page::default(),
@@ -555,6 +559,7 @@ impl Wall {
             Event::Gone(pid) => {
                 self.clients.remove(&pid);
                 self.chat.remove(pid);
+                self.map.forget(pid);
                 if self.playing == Some(pid) || self.zoom.is_some_and(|(p, ..)| p == pid) {
                     self.play(None);
                     self.end_zoom();
@@ -585,6 +590,7 @@ impl Wall {
                 // The rest won't be.
                 self.launching.clear();
                 self.chat = ChatLog::default();
+                self.map.pick(None);
             }
             Event::Scanned => {
                 // Not the ones that are starting, or whose DLL is still talking to us.
@@ -593,6 +599,7 @@ impl Wall {
                 for pid in gone.map(|(pid, _)| *pid).collect::<Vec<_>>() {
                     self.clients.remove(&pid);
                     self.chat.remove(pid);
+                    self.map.forget(pid);
                 }
             }
             Event::Relay(status) => {
@@ -631,6 +638,7 @@ impl Wall {
                     self.forget_teller(pid);
                 }
                 self.client(pid).status = status;
+                self.track_on_map();
             }
             Event::Report(pid, Report::Chat { text, .. }) => {
                 self.chat.add(pid, &text);
@@ -672,6 +680,7 @@ impl Wall {
                     // the next relay knows, and we still know whose it is.
                     if self.relay.0 == RelayStatus::Connected || !self.client(pid).opened {
                         self.clients.remove(&pid);
+                        self.map.forget(pid);
                     }
                 }
                 self.look();
@@ -1150,6 +1159,9 @@ impl Render for Wall {
                 self.end_zoom();
             }
         }
+        if self.page == Page::Map && zoomed < 1.0 {
+            self.prepare_map(window, cx);
+        }
         let front = self.playing.or(self.zoom.map(|(pid, ..)| pid));
 
         let front = front.map(|pid| {
@@ -1204,6 +1216,7 @@ impl Render for Wall {
                     Page::Clients => None,
                     Page::Vitals => Some(self.vitals_page(cx)),
                     Page::Chat => Some(self.chat_page(cx)),
+                    Page::Map => Some(self.map_page(area, cx)),
                 };
                 if let Some(page) = page {
                     return root
@@ -1322,6 +1335,7 @@ fn sources() -> Sources {
         community: || community::parse(&http::get(community::URL)?),
         can_record: platform::can_record,
         ask_to_record: platform::ask_to_record,
+        map: map::open,
     }
 }
 
@@ -2291,6 +2305,7 @@ mod tests {
                 stamina: vital,
                 mana: vital,
                 place: None,
+                position: None,
             };
             wall.handle(Event::Report(1, Report::Status(Some(status))));
         });
@@ -2316,6 +2331,223 @@ mod tests {
             assert!(bars.right() <= row.right() && bars.bottom() <= row.bottom());
             assert_eq!(bars.left() < row.left() + px(100.0), wrapped, "{width}");
         }
+    }
+
+    #[gpui::test]
+    fn the_map_follows_characters_into_dungeons(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        decorate(cx);
+        let tell = |cx: &mut VisualTestContext, pid: u32, client: u32| {
+            wall.update(cx, |wall, cx| {
+                let mut status = Status::default();
+                fake::places::put(&mut status, client * 40, (0.0, 0.0), 0.0);
+                wall.handle(Event::Report(pid, Report::Status(Some(status))));
+                cx.notify();
+            });
+            // The files, the rooms and the picture come one after another.
+            cx.run_until_parked();
+        };
+        wall.update(cx, |wall, _| wall.handle(Event::Appeared(2)));
+        tell(cx, 1, 1);
+        tell(cx, 2, 3);
+        click(cx, "map-tab");
+        assert!(cx.debug_bounds("marker-1").is_some());
+        assert!(cx.debug_bounds("marker-2").is_none());
+
+        click(cx, "on-map-2");
+        assert!(cx.debug_bounds("marker-1").is_none());
+        assert!(cx.debug_bounds("marker-2").is_some());
+        assert!(cx.debug_bounds("map-level-1").is_some());
+        // Following one onto the land, in the middle of the map.
+        tell(cx, 2, 2);
+        assert!(cx.debug_bounds("map-level-1").is_none());
+        let (map, marker) = ("map", "marker-2");
+        let middle = |cx: &mut VisualTestContext, id| cx.debug_bounds(id).unwrap().center();
+        let apart = middle(cx, map) - middle(cx, marker);
+        assert!(apart.x.abs() < px(1.0) && apart.y.abs() < px(1.0), "{apart:?}");
+        // Dragging leaves it behind, and closer clients share a label's place.
+        let from = middle(cx, map) + gpui::point(px(100.0), px(100.0));
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+        let to = from + gpui::point(px(50.0), px(0.0));
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let moved = middle(cx, marker) - middle(cx, map);
+        assert!((moved.x - px(50.0)).abs() < px(1.0), "{moved:?}");
+        click(cx, "map-reset-0");
+        // Also by its arrow, which isn't a click.
+        let from = middle(cx, marker);
+        let to = from + gpui::point(px(50.0), px(0.0));
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        assert_eq!(middle(cx, marker), to);
+        click(cx, "map-reset-0");
+
+        // In a portal, the map stays where it was.
+        let view = |cx: &mut VisualTestContext| {
+            wall.read_with(cx, |wall, _| format!("{:?}", wall.map_camera()))
+        };
+        let portal = |cx: &mut VisualTestContext, pid| {
+            wall.update(cx, |wall, cx| {
+                let report = Report::Status(Some(Status::default()));
+                wall.handle(Event::Report(pid, report));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let before = view(cx);
+        portal(cx, 2);
+        assert!(cx.debug_bounds(marker).is_none());
+        assert_eq!(view(cx), before);
+        // Also in a dungeon, but not for someone else.
+        tell(cx, 2, 4);
+        let before = view(cx);
+        portal(cx, 2);
+        assert_eq!(view(cx), before);
+        assert!(cx.debug_bounds("map-level-1").is_some());
+        portal(cx, 1);
+        click(cx, "on-map-1");
+        assert!(cx.debug_bounds("map-level-1").is_none());
+
+        // Resetting also goes back to the character's level.
+        tell(cx, 2, 4);
+        click(cx, "on-map-2");
+        assert!(cx.debug_bounds("map-reset-0").is_none());
+        click(cx, "map-level-0");
+        click(cx, "map-reset-0");
+        assert!(cx.debug_bounds("map-reset-0").is_none());
+
+        // All of a tall dungeon's levels can be reached.
+        wall.update(cx, |wall, cx| {
+            let mut status = Status::default();
+            fake::places::put_in_tower(&mut status);
+            wall.handle(Event::Report(2, Report::Status(Some(status))));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let levels = cx.debug_bounds("map-levels").unwrap();
+        let zoom = cx.debug_bounds("map-zoom-0").unwrap();
+        assert!(levels.bottom() < zoom.top(), "{levels:?} {zoom:?}");
+        let before = view(cx);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: levels.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(view(cx), before);
+        let lowest = cx.debug_bounds("map-level-0").unwrap();
+        assert!(levels.contains(&lowest.center()), "{levels:?} {lowest:?}");
+
+        // Inside, DLLs from before positions say nothing, so there's nothing to follow.
+        let old = |cx: &mut VisualTestContext, place| {
+            wall.update(cx, |wall, cx| {
+                let status = Status { place, ..Status::default() };
+                wall.handle(Event::Report(2, Report::Status(Some(status))));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        click(cx, "on-map-0");
+        let whole = view(cx);
+        old(cx, Some(libalembic::link::Place { north: 10.0, east: 10.0 }));
+        click(cx, "on-map-2");
+        assert_ne!(view(cx), whole);
+        // Its view stays while it connects again, but not when it goes inside.
+        click(cx, "map-zoom-1");
+        let before = view(cx);
+        let handle = |cx: &mut VisualTestContext, event| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(event);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let world = |screen| Event::State(2, ClientState { screen, ..Default::default() });
+        handle(cx, world(Screen::World));
+        handle(cx, Event::ReportsStarted(2, 9));
+        handle(cx, Event::ReportsEnded(2, 9));
+        assert_eq!(view(cx), before);
+        old(cx, None);
+        assert_eq!(view(cx), whole);
+
+        // It can go elsewhere while another page is open.
+        tell(cx, 2, 4);
+        assert!(cx.debug_bounds("map-level-1").is_some());
+        click(cx, "vitals-tab");
+        tell(cx, 2, 2);
+        portal(cx, 2);
+        click(cx, "map-tab");
+        assert!(cx.debug_bounds("map-level-1").is_none());
+        assert_ne!(view(cx), whole);
+
+        // The DLL can lose touch for a moment, unlike when the character leaves.
+        tell(cx, 2, 4);
+        click(cx, "map-level-0");
+        click(cx, "map-zoom-1");
+        let before = view(cx);
+        handle(cx, Event::ReportsStarted(2, 1));
+        handle(cx, Event::ReportsEnded(2, 1));
+        assert_eq!(view(cx), before);
+        handle(cx, Event::ReportsStarted(2, 2));
+        assert_eq!(view(cx), before);
+        tell(cx, 2, 4);
+        assert_eq!(view(cx), before);
+        assert!(cx.debug_bounds("map-reset-0").is_some());
+        tell(cx, 2, 2);
+        click(cx, "map-zoom-1");
+        handle(cx, Event::Report(2, Report::Status(None)));
+        assert_eq!(view(cx), whole);
+
+        // Without the DLL, the relay says that.
+        tell(cx, 2, 4);
+        assert_ne!(view(cx), whole);
+        handle(cx, Event::ReportsEnded(2, 2));
+        assert_ne!(view(cx), whole);
+        handle(cx, world(Screen::default()));
+        assert_eq!(view(cx), whole);
+
+        // Dragging keeps the scale, also once there's nobody to follow.
+        tell(cx, 2, 2);
+        let from = middle(cx, map);
+        let to = from + gpui::point(px(50.0), px(0.0));
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let before = view(cx);
+        handle(cx, Event::Report(2, Report::Status(None)));
+        assert_eq!(view(cx), before);
+        click(cx, "map-reset-0");
+        assert_eq!(view(cx), whole);
+
+        // A drag ends wherever the button is let go.
+        let row = middle(cx, "on-map-1");
+        let inside = middle(cx, map);
+        cx.simulate_mouse_down(inside, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(row, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_down(row, gpui::MouseButton::Left, Modifiers::default());
+        let to = inside + gpui::point(px(90.0), px(0.0));
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(view(cx), whole);
+
+        // Another client can get the PID of one that's gone.
+        tell(cx, 2, 2);
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::Gone(2));
+            wall.handle(Event::Appeared(2));
+        });
+        tell(cx, 2, 2);
+        assert_eq!(view(cx), whole);
+
+        click(cx, "on-map-2");
+        click(cx, marker);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(2)));
     }
 
     #[gpui::test]

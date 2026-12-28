@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::{AccountKey, Character, ClientState, Screen};
-use libalembic::link::{Place, Report, Status, Vital};
+use libalembic::link::{Report, Status, Vital};
 use libalembic::settings::{Account, ServerInfo};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
@@ -31,7 +31,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSDictionary, NSString};
 
-use super::{BROKEN, settings};
+use super::{BROKEN, places, settings};
 use crate::Event;
 use crate::backend::Backend;
 use crate::capture::{self, Captured, Frame, Frames};
@@ -377,18 +377,15 @@ impl Client {
                 now: (fraction * f64::from(max)).round() as u32,
                 max,
             };
-            // Coordinates have one decimal place in the game too.
-            let round = |value: f64| (value * 10.0).round() / 10.0;
-            Status {
+            let mut status = Status {
                 // Different for each client, to have something to look at.
                 health: vital(1.0 - f64::from(self.pid / 40 % 5) * 0.2, 250),
                 stamina: vital(self.stamina, 300),
                 mana: vital(1.0 - f64::from(self.pid / 40 % 3) * 0.3, 200),
-                place: Some(Place {
-                    north: round(42.1 + self.position.1 / 24.0),
-                    east: round(-33.6 + self.position.0 / 24.0),
-                }),
-            }
+                ..Status::default()
+            };
+            places::put(&mut status, self.pid, self.position, self.heading.to_degrees());
+            status
         })
     }
 

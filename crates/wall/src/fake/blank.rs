@@ -7,10 +7,10 @@ use std::sync::mpsc;
 
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::{AccountKey, Character, ClientState, Screen};
-use libalembic::link::{Place, Report, Status, Vital};
+use libalembic::link::{Report, Status, Vital};
 use libalembic::settings::{Account, ServerInfo};
 
-use super::settings;
+use super::{places, settings};
 use crate::Event;
 use crate::backend::Backend;
 use crate::capture::{Captured, Frames};
@@ -98,15 +98,13 @@ fn announce(
     };
     let _ = events.unbounded_send(Event::State(pid, state));
     let vital = |now, max| Vital { now, max };
-    let status = Status {
+    let mut status = Status {
         health: vital(200, 250),
         stamina: vital(240, 300),
         mana: vital(140, 200),
-        place: Some(Place {
-            north: 42.1,
-            east: -33.6,
-        }),
+        ..Status::default()
     };
+    places::put(&mut status, pid, (0.0, 0.0), f64::from(pid));
     let _ = events.unbounded_send(Event::Report(pid, Report::Status(Some(status))));
     for text in [
         "Welcome to Asheron's Call!\n".to_string(),

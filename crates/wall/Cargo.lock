@@ -5955,6 +5955,7 @@ dependencies = [
  "block2 0.6.2",
  "dispatch2",
  "futures",
+ "image",
  "libalembic",
  "libc",
  "objc2 0.6.5",

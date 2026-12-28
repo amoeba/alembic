@@ -8,12 +8,22 @@ use std::mem::transmute;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use libalembic::link::{Place, Status, Vital, is_command};
+use libalembic::link::{Place, Position, Status, Vital, is_command};
 
 /// `CPlayerSystem *`
 const PLAYER_SYSTEM: usize = 0x0087_119C;
 /// `CPlayerSystem::player_initialized`
 const PLAYER_INITIALIZED: usize = 0x215;
+
+/// `SmartBox *SmartBox::smartbox`
+const SMART_BOX: usize = 0x0083_DA58;
+/// `SmartBox::player`, a `CPhysicsObj *`
+const PLAYER: usize = 0xF8;
+/// `CPhysicsObj::m_position`: `objcell_id`, and `frame.m_fOrigin`
+const CELL_ID: usize = 0x4C;
+const ORIGIN: usize = 0x84;
+/// `CPhysicsObj::cell`, which is null while it's nowhere, such as in a portal.
+const CELL: usize = 0x90;
 
 /// `Turbine_GUID`s of the player description's class and interface.
 const PLAYER_DESC_CLASS: usize = 0x007B_5AD0;
@@ -36,6 +46,8 @@ type InqPlayerCoords =
     extern "thiscall" fn(This: *mut c_void, east: *mut f64, north: *mut f64) -> bool;
 /// `bool CPlayerSystem::IsOutside()`
 type IsOutside = extern "thiscall" fn(This: *mut c_void) -> bool;
+/// `float CPhysicsObj::get_heading() const`
+type GetHeading = extern "thiscall" fn(This: *mut c_void) -> f32;
 
 /// `static ClientCommunicationSystem *ClientCommunicationSystem::GetCommunicationSystem()`
 type GetCommunicationSystem = extern "cdecl" fn() -> *mut c_void;
@@ -161,6 +173,38 @@ pub unsafe fn type_line(line: &str) {
     }
 }
 
+/// Round to a tenth, so that a character who's standing still has nothing new to report.
+fn tenth(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
+}
+
+/// Where the player's character is. None while it's in a portal.
+unsafe fn position() -> Option<Position> {
+    unsafe {
+        let smart_box = *(SMART_BOX as *const *mut c_void);
+        if smart_box.is_null() {
+            return None;
+        }
+        let player = *smart_box.byte_add(PLAYER).cast::<*mut c_void>();
+        if player.is_null() || (*player.byte_add(CELL).cast::<*mut c_void>()).is_null() {
+            return None;
+        }
+        let [x, y, z] = *player.byte_add(ORIGIN).cast::<[f32; 3]>();
+        let heading = transmute::<usize, GetHeading>(0x0051_2010)(player);
+        // JSON has no way to write others, and then nothing would be sent.
+        if ![x, y, z, heading].iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        Some(Position {
+            cell: *player.byte_add(CELL_ID).cast::<u32>(),
+            x: tenth(x),
+            y: tenth(y),
+            z: tenth(z),
+            heading: heading.round(),
+        })
+    }
+}
+
 /// None when no character is in the world.
 pub unsafe fn status() -> Option<Status> {
     unsafe {
@@ -184,6 +228,7 @@ pub unsafe fn status() -> Option<Status> {
             stamina: vital(3),
             mana: vital(5),
             place: found.then_some(Place { north, east }),
+            position: position(),
         })
     }
 }
