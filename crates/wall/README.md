@@ -17,6 +17,8 @@ This also builds cork and Alembic's DLL, which are in the main workspace, and st
 
 On macOS, wall (`Alembic`) and the command line (`alembic`) have the same file name, as case doesn't matter there. Both are built in `target/debug` or `target/release`, so whichever was built last replaces the other.
 
+On macOS, `cargo run` puts the launcher in `Alembic.app`, next to the program it built, and runs that. This is how it gets its own entry under Screen Recording, instead of using your terminal's. It keeps the permission when you rebuild, but that's because macOS recognizes it only by its identifier, which any other program could claim. So don't give out this build. Running `target/release/Alembic` directly still uses the terminal's permission.
+
 Set `WALL_LOG=1` to log events, frame rate and delay. `WALL_LOG=input` also logs every click, key and other input sent to a client, with positions in the client's own pixels. That includes anything you type, even passwords. The [test client](../testclient/README.md#checking-input) prints what it gets in the same words.
 
 What each client you launch prints, and when its output ends, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.

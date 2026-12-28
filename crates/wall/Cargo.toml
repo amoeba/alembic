@@ -9,7 +9,7 @@ publish = false
 description = "Prototype gpui launcher with a live wall of game clients (macOS and Linux)"
 license = "MIT"
 
-# macOS shows this name, as the app has no bundle.
+# On macOS, `cargo xtask run` puts this in a bundle of the same name.
 [[bin]]
 name = "Alembic"
 path = "src/main.rs"
@@ -33,6 +33,7 @@ gpui_platform = { package = "xgpui-platform", version = "8.0.0" }
 gpui_platform = { package = "xgpui-platform", version = "8.0.0", features = ["font-kit", "runtime_shaders"] }
 block2 = "0.6"
 dispatch2 = "0.3"
+libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
