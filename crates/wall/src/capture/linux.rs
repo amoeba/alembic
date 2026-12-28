@@ -39,6 +39,10 @@ use crate::Event;
 /// How often to rescan for new, closed and resized client windows.
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long to keep copying a window after it was last drawn to. We can hear about that
+/// before the GPU is done, and the last frame has to be a finished one.
+const SETTLE_TIME: Duration = Duration::from_millis(30);
+
 /// A captured client tile: its client-area size (for layout) and, once capture
 /// is running, the interop surface the UI paints plus when it last presented.
 pub struct Captured {
@@ -216,7 +220,7 @@ pub fn start(
                         match captures.get(&pid) {
                             Some(capture) => *capture.wanted.lock().unwrap() = wanted,
                             None => {
-                                let capture = open(&engine, pid, window, wanted, &frames);
+                                let capture = open(&engine, pid, window, wanted, &frames, &events);
                                 captures.insert(pid, capture);
                             }
                         }
@@ -258,6 +262,7 @@ fn open(
     window: XWindow,
     wanted: ((f64, f64), bool),
     frames: &Frames,
+    events: &UnboundedSender<Event>,
 ) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
     let wanted = Arc::new(Mutex::new(wanted));
@@ -269,11 +274,11 @@ fn open(
         .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
 
     let join = std::thread::spawn({
-        let (engine, frames) = (engine.clone(), frames.clone());
+        let (engine, frames, events) = (engine.clone(), frames.clone(), events.clone());
         let (stop, wanted) = (stop.clone(), wanted.clone());
         move || {
             if let Err(error) =
-                capture_loop(&engine, window, &frames, pid, &stop, &wanted, &last_frame)
+                capture_loop(&engine, window, &frames, &events, pid, &stop, &wanted, &last_frame)
             {
                 // Windows close all the time; don't alarm the user, just log. The
                 // scan thread drops this capture once the window is gone.
@@ -290,10 +295,12 @@ fn open(
 
 /// The per-client capture loop: redirect, import, then copy→present each frame,
 /// re-importing when the window resizes or the slot size changes.
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     engine: &Engine,
     window: XWindow,
     frames: &Frames,
+    events: &UnboundedSender<Event>,
     pid: u32,
     stop: &AtomicBool,
     wanted: &Mutex<((f64, f64), bool)>,
@@ -324,6 +331,7 @@ fn capture_loop(
     // the stale pixmap until the next event).
     let mut pending_rebind = true;
     let mut pace = Pace::new(Instant::now());
+    let mut drawn = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         let mut reconfigured = false;
@@ -341,6 +349,7 @@ fn capture_loop(
                 XEvent::ReparentNotify(_) => reconfigured = true,
                 // Mapping allocates a new pixmap even at an unchanged size.
                 XEvent::MapNotify(_) => pending_rebind = true,
+                XEvent::DamageNotify(_) => drawn = Instant::now(),
                 _ => {}
             }
         }
@@ -351,7 +360,9 @@ fn capture_loop(
         {
             pending_rebind = true;
         }
+        // So that we hear about the next damage.
         let _ = conn.damage_subtract(damage, 0u32, 0u32);
+        let _ = conn.flush();
 
         let want = *wanted.lock().unwrap();
         // The size here is from the last scan. We've often noticed a resize ourselves
@@ -379,6 +390,10 @@ fn capture_loop(
             }
         }
         let b = bound.as_mut().unwrap();
+        if b.shown && drawn.elapsed() > SETTLE_TIME {
+            std::thread::sleep(pace.wait(Instant::now()));
+            continue;
+        }
 
         let slot = match b.target.surface().acquire() {
             Ok(slot) => slot,
@@ -401,6 +416,9 @@ fn capture_loop(
             b.shown = true;
             drop(replaced.take());
         }
+        // Nothing else has the window drawn again, so without this it would keep showing
+        // the last frame that it happened to be drawn with.
+        let _ = events.unbounded_send(Event::Frame);
 
         if let Some(reason) = b.target.surface().unsupported() {
             bail!("compositor cannot import slots: {}", reason.reason());
