@@ -1,0 +1,45 @@
+//! Puts everything that a release contains into one directory.
+
+use std::env::consts::EXE_SUFFIX;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+use crate::build::{self, Package};
+use crate::install::install_file;
+use crate::{run, wall, win32, workspace_root};
+
+pub fn dist(dir: Option<PathBuf>) -> Result<()> {
+    let root = workspace_root();
+    let dir = match dir {
+        Some(dir) => std::path::absolute(dir)?,
+        None => root.join("target/dist"),
+    };
+    fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+
+    build::build(Package::RELEASED, true, &[])?;
+    let native = root.join("target/release");
+    let win32 = root.join("target").join(win32::TARGET).join("release");
+    for name in ["desktop", "alembic"] {
+        let name = format!("{name}{EXE_SUFFIX}");
+        install_file(&native.join(&name), &dir.join(&name))?;
+    }
+    // The launchers look for these next to themselves.
+    for name in ["cork.exe", "alembic.dll"] {
+        install_file(&win32.join(name), &dir.join(name))?;
+    }
+
+    // It only runs on macOS and Linux. On macOS, its name is the CLI's, as case doesn't
+    // matter there. So it's built once that has been copied, and gets another name.
+    if cfg!(unix) {
+        println!("Building wall...");
+        run(&mut wall::cargo_build())?;
+        install_file(&native.join(wall::NAME), &dir.join("alembic-wall"))?;
+    }
+
+    for name in ["README.md", "LICENSE"] {
+        install_file(&root.join(name), &dir.join(name))?;
+    }
+    Ok(())
+}

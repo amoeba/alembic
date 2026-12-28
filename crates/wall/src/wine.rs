@@ -15,7 +15,8 @@ use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::AccountKey;
 use libalembic::client_config::WineClientConfig;
-use libalembic::launcher::wine::{cork_command, find_cork};
+use libalembic::cork::find_cork;
+use libalembic::launcher::wine::cork_command;
 use libalembic::link::ADDRESS_VARIABLE;
 use libalembic::settings::{Account, ServerInfo};
 

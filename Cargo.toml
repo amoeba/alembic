@@ -8,6 +8,7 @@ members = [
   "crates/libalembic",
   "crates/testclient",
   "crates/tui",
+  "crates/xtask",
 ]
 # gpui and egui pin incompatible versions of unicode-properties, so wall has its
 # own workspace and lockfile.

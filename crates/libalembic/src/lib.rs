@@ -4,6 +4,7 @@ pub mod characters;
 pub mod client_config;
 pub mod command_line;
 pub mod community;
+pub mod cork;
 pub mod inject_config;
 pub mod injector;
 pub mod input_log;

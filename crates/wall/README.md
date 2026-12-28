@@ -6,13 +6,14 @@ The first time you run it, a wizard sets it up. It shares its settings with Alem
 
 ## Running
 
-Build cork and Alembic's DLL first, then run from this directory, which has its own workspace and lockfile:
+Install [MinGW](../../README.md#prerequisites), then run from this directory, which has its own workspace and lockfile:
 
 ```sh
-cargo build --target i686-pc-windows-gnu -p cork -p dll # from the repository root
 cd crates/wall
 cargo run --release
 ```
+
+This also builds cork and Alembic's DLL, which are in the main workspace, and stops if it can't. `cargo build` doesn't, so if you start the program yourself, run `cargo xtask build -p cork -p dll` first, with `--release` if wall is a release build.
 
 Set `WALL_LOG=1` to log events, frame rate and delay. `WALL_LOG=input` also logs every click, key and other input sent to a client, with positions in the client's own pixels. That includes anything you type, even passwords. The [test client](../testclient/README.md#checking-input) prints what it gets in the same words.
 
@@ -43,7 +44,7 @@ This only changes the sidebar: the wall always shows every running client, and t
 
 ### Fake clients
 
-To work on the launcher itself, run it with pretend clients. This needs no Wine, server, settings or screen recording permission:
+To work on the launcher itself, run it with pretend clients. This needs no Wine, MinGW, server, settings or screen recording permission:
 
 ```sh
 cargo run -- --fake    # 6 clients
@@ -89,7 +90,7 @@ Pick one client on the **Chat** page to type commands into it, or to recall it w
 **Eject** on the Vitals page takes the DLL out of a running client, which carries on without it, and **Inject** puts it in, even into a client that was started elsewhere. So you can rebuild the DLL and try it without restarting the client:
 
 ```sh
-cargo build --target i686-pc-windows-gnu -p dll
+cargo xtask build -p dll
 ```
 
 Ejecting fails if another DLL has since hooked the same functions, and changes nothing then.

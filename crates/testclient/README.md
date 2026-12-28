@@ -9,7 +9,7 @@ It draws a spinning cube, a crosshair where it thinks the mouse is, a square whe
 From the repository root:
 
 ```sh
-cargo build --target i686-pc-windows-gnu -p cork -p testclient
+cargo xtask build -p cork -p testclient
 WINEPREFIX=~/.wine wine target/i686-pc-windows-gnu/debug/testclient.exe
 ```
 
@@ -67,7 +67,7 @@ python3 crates/testclient/input.py
 `injection.py` uses it to put the DLL into a running client and take it out again many times, with the real relay. It also has it type commands. Use a **32-bit prefix** of its own, as a 64-bit one has something else at those addresses:
 
 ```sh
-cargo build --target i686-pc-windows-gnu -p cork -p dll -p testclient --bins --lib --example hooked
+cargo xtask build -p cork -p dll -p testclient -- --bins --lib --example hooked
 export WINEPREFIX=/tmp/hooked-prefix WINEARCH=win32
 wineboot -i
 wineserver -p300

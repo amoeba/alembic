@@ -1,3 +1,13 @@
 # Share the main target dir, so libalembic finds cork.exe next to our binary.
 [build]
 target-dir = "../../target"
+
+# Here `cargo run` builds cork and the DLL before it starts wall. They're in the main
+# workspace, so Cargo doesn't know that wall needs them.
+[target.'cfg(unix)']
+runner = "cargo xtask run"
+
+# Cargo uses the runner above for xtask too, which would never end, so replace it with one
+# that only runs what it's given.
+[alias]
+xtask = "run --quiet --config target.'cfg(unix)'.runner='env' --manifest-path ../../Cargo.toml --package xtask --"
