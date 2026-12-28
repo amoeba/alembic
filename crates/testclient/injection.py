@@ -26,6 +26,8 @@ class Launcher:
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.reports = Counter()
         self.typed = []
+        self.drew = ""
+        self.shown = None
         self.tells = []
         self.links = 0
         self.open_links = 0
@@ -67,6 +69,10 @@ class Launcher:
             self.reports[kind] += 1
             if kind == "chat" and "yped" in report["text"]:
                 self.typed.append(report["text"])
+            if kind == "chat" and report["text"].startswith("Frame"):
+                self.drew = report["text"].split(": ")[1]
+            if kind == "shown":
+                self.shown = report
             if kind == "message":
                 self.tells.append(bytes(report))
         self.open_links -= 1
@@ -81,6 +87,10 @@ class Launcher:
         self.sockets[-1].sendall(commands[:5].encode())
         time.sleep(0.3)
         self.sockets[-1].sendall(commands[5:].encode())
+
+    def show(self, part, on):
+        command = json.dumps({"show": {"part": part, "on": on}}) + "\n"
+        self.sockets[-1].sendall(command.encode())
 
     def close(self):
         self.relay.stdin.close()
@@ -142,6 +152,21 @@ time.sleep(0.5)
 assert first.typed == [f"Typed {line}" for line in lines], first.typed
 assert len(first.tells) == 2 and lines[1].encode() in first.tells[1], first.tells
 print("Typed commands, and nothing else, and got tells")
+
+for part, ui, world in ("ui", 0, 1), ("world", 0, 0):
+    first.show(part, False)
+    wait(lambda: first.drew == f"ui {ui}, world {world}, alone 1", f"hiding the {part}")
+    assert first.shown == {"ui": bool(ui), "world": bool(world)}, first.shown
+first.show("ui", True)
+wait(lambda: first.drew == "ui 1, world 0, alone 1", "showing the ui")
+first.show("ui", False)
+wait(lambda: first.drew == "ui 0, world 0, alone 1", "hiding the ui again")
+# Ejecting brings everything back. The UI was drawn while it was alone, which only
+# another try can tell.
+first.eject(pid)
+first.inject(pid)
+wait(lambda: first.drew == "ui 1, world 1, alone 1", "showing everything after ejecting")
+print("Hid the UI and the world, and got them back")
 
 first.send(f"{pid} {HOOK_TOO} 1 0")
 first.send(f"eject {pid}")

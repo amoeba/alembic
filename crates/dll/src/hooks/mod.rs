@@ -3,12 +3,16 @@ pub mod frame;
 pub mod input;
 pub mod message;
 pub mod net;
+pub mod world;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use libalembic::link::Part;
 use once_cell::sync::Lazy;
 use retour::{Function, GenericDetour};
+
+use crate::game;
 
 /// A hook, or why there can't be one, such as when another DLL's is in the way.
 pub type Hook<T> = Lazy<Result<GenericDetour<T>, retour::Error>>;
@@ -46,12 +50,13 @@ impl Drop for Running {
 }
 
 /// The functions that `enable` hooks.
-const TARGETS: [usize; 5] = [
+const TARGETS: [usize; 6] = [
     chat::ADD_TEXT_TO_SCROLL,
     frame::USE_TIME,
     input::USE_TIME,
     input::WINDOW_PROC,
     message::PROCESS_MESSAGE,
+    world::DRAW,
 ];
 
 /// How the hooked functions begin while our hooks are in place.
@@ -96,6 +101,7 @@ unsafe fn switch(on: bool) -> Result<(), String> {
             one(&input::Hook_UseTime, on),
             one(&input::Hook_WindowProc, on),
             one(&message::Hook_ProcessMessage, on),
+            one(&world::Hook_Draw, on),
         ]
     };
     results.into_iter().collect()
@@ -127,6 +133,10 @@ pub unsafe fn disable() -> Result<(), String> {
     if result.is_err() {
         // Some of them may be out.
         let _ = unsafe { enable() };
+    } else {
+        // Nothing else would bring it back. The world comes back without our hook.
+        game::show(Part::Ui, true);
+        unsafe { game::update_ui() };
     }
     result
 }

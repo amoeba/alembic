@@ -19,7 +19,10 @@ use serde::Deserialize;
 
 use crate::settings::{self, CloseWindow, OpenSettings};
 use crate::text_field::{Copy, Cut, Paste, SelectAll};
-use crate::{CloseClient, LaunchPicked, NextClient, OpenSetup, PreviousClient, ShowWall};
+use crate::{
+    CloseClient, LaunchPicked, NextClient, OpenSetup, PreviousClient, ShowWall, ToggleUi,
+    ToggleWorld,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENTATION: &str = "https://amoeba.github.io/alembic/";
@@ -117,6 +120,9 @@ pub fn show(cx: &App) {
             MenuItem::action("Switch Between Wall and Client", ShowWall),
             MenuItem::action("Next Client", NextClient),
             MenuItem::action("Previous Client", PreviousClient),
+            MenuItem::separator(),
+            MenuItem::action("Show or Hide UI", ToggleUi),
+            MenuItem::action("Show or Hide World", ToggleWorld),
             MenuItem::separator(),
             MenuItem::action("Toggle Full Screen", FullScreen),
         ]),

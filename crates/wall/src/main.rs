@@ -48,11 +48,11 @@ use gpui::{
     Window, WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use libalembic::characters::{AccountKey, ClientState, Screen};
-use libalembic::link::{Report, Status};
+use libalembic::link::{Part, Report, Shown, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
-use backend::{Backend, Configure, Inject, Launch, LaunchOptions, Reconnect, TypeLine, Watch};
+use backend::{Backend, Configure, Inject, Launch, LaunchOptions, Reconnect, ShowPart, TypeLine, Watch};
 use capture::Frames;
 use config::{Config, Sources};
 use context_menu::Target;
@@ -91,7 +91,9 @@ actions!(
         PreviousClient,
         CloseClient,
         LaunchPicked,
-        OpenSetup
+        OpenSetup,
+        ToggleUi,
+        ToggleWorld
     ]
 );
 
@@ -264,6 +266,8 @@ struct Client {
     state: Option<ClientState>,
     /// What Alembic's DLL last told us, if a character is in the world.
     status: Option<Status>,
+    /// What it draws, if Alembic's DLL in it can change that.
+    shown: Option<Shown>,
     /// Whether it's in mouse look.
     looking: bool,
     /// The connections from Alembic's DLL in it. There can be another for a moment when it
@@ -303,6 +307,7 @@ struct Wall {
     reconnect: Reconnect,
     inject: Inject,
     type_line: TypeLine,
+    show_part: ShowPart,
     /// Keeps held keys from repeating shortcuts while the window is open.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     _shortcuts: Option<gpui::Subscription>,
@@ -468,6 +473,7 @@ impl Wall {
             reconnect: backend.reconnect,
             inject: backend.inject,
             type_line: backend.type_line,
+            show_part: backend.show_part,
             clients: BTreeMap::new(),
             chat: ChatLog::default(),
             map: MapState::default(),
@@ -651,6 +657,9 @@ impl Wall {
                     self.chat.told(pid, name);
                 }
             }
+            Event::Report(pid, Report::Shown(shown)) => {
+                self.client(pid).shown = Some(shown);
+            }
             Event::Report(pid, Report::MouseLook(on)) => {
                 self.client(pid).looking = on;
                 self.look();
@@ -667,7 +676,7 @@ impl Wall {
                 if !client.links.is_empty() {
                     return;
                 }
-                (client.status, client.looking) = (None, false);
+                (client.status, client.shown, client.looking) = (None, None, false);
                 client.injecting = false;
                 // It often connects again right away, so what's being typed stays, if the relay
                 // will say when the character leaves.
@@ -739,6 +748,65 @@ impl Wall {
         let inject = client.links.is_empty();
         self.error = None;
         (self.inject)(pid, inject);
+    }
+
+    /// The clients that the controls in the status bar are for, and what they draw: the one
+    /// being played, or all of them. Leaves out those that can't change it.
+    fn drawing(&self) -> Vec<(u32, Shown)> {
+        let pids = self.open_clients().filter(|pid| self.playing.is_none_or(|p| p == *pid));
+        pids.filter_map(|pid| Some((pid, self.clients[&pid].shown?))).collect()
+    }
+
+    /// Have a client draw a part of the game, or leave it out.
+    fn show_part_of(&mut self, pid: u32, part: Part, on: bool) {
+        if let Err(error) = (self.show_part)(pid, part, on) {
+            self.error = Some(format!("{}: {error:#}", self.name(pid)).into());
+        } else if let Some(shown) = &mut self.client(pid).shown {
+            // It says so too, but idle clients take a moment.
+            shown.set(part, on);
+        }
+    }
+
+    /// Have the client being played, or all of them, leave out a part of the game. If any
+    /// does already, they all draw it again instead.
+    fn toggle_part(&mut self, part: Part) {
+        let clients = self.drawing();
+        self.error = None;
+        let on = !clients.iter().all(|(_, shown)| shown.get(part));
+        for (pid, shown) in clients {
+            if shown.get(part) != on {
+                self.show_part_of(pid, part, on);
+            }
+        }
+    }
+
+    /// Switches for what clients draw.
+    fn part_switches(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let clients = self.drawing();
+        if clients.is_empty() {
+            return None;
+        }
+        let switch = |i, label, part| {
+            let on = clients.iter().all(|(_, shown)| shown.get(part));
+            ui::pill(("show-part", i), on)
+                .when(on, |pill| pill.text_color(rgb(ui::TEXT)))
+                .child(label)
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    wall.toggle_part(part);
+                    cx.notify();
+                }))
+        };
+        let label = if self.playing.is_some() { "Show" } else { "Show in all" };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(div().mr_1().child(label))
+                .child(switch(0, "UI", Part::Ui))
+                .child(switch(1, "World", Part::World)),
+        )
     }
 
     /// The clients on the wall, in its order.
@@ -939,6 +1007,16 @@ impl Wall {
                 cx.notify();
             }))
             // The menu bar enables these only while they're handled.
+            .when(!self.drawing().is_empty(), |root| {
+                root.on_action(cx.listener(|wall, _: &ToggleUi, _, cx| {
+                    wall.toggle_part(Part::Ui);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|wall, _: &ToggleWorld, _, cx| {
+                    wall.toggle_part(Part::World);
+                    cx.notify();
+                }))
+            })
             .when_some(self.playing, |root, pid| {
                 root.on_action(cx.listener(move |wall, _: &CloseClient, _, cx| {
                     wall.ask_to_close(pid, cx);
@@ -1108,6 +1186,7 @@ impl Wall {
                     .items_center()
                     .gap_3()
                     .text_color(rgb(0x8b919c))
+                    .children(self.part_switches(cx))
                     // They belong in the title bar, but that isn't always ours.
                     .when(!frame.is_drawn(), |right| {
                         right
@@ -1396,6 +1475,8 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(shortcut!("["), PreviousClient, None),
         KeyBinding::new(shortcut!("w"), CloseClient, None),
         KeyBinding::new(shortcut!("l"), LaunchPicked, None),
+        KeyBinding::new(shortcut!("u"), ToggleUi, None),
+        KeyBinding::new(shortcut!("g"), ToggleWorld, None),
         KeyBinding::new(shortcut!(","), OpenSettings, None),
     ]);
     cx.bind_keys(
@@ -2128,6 +2209,71 @@ mod tests {
         cx.dispatch_action(ShowWall);
         wall.read_with(cx, |wall, _| {
             assert_eq!((wall.playing, wall.page), (None, Page::Clients))
+        });
+    }
+
+    #[gpui::test]
+    fn parts_are_hidden_in_one_client_or_all(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        let showed = Rc::new(RefCell::new(Vec::new()));
+        let log = showed.clone();
+        let all = Shown { ui: true, world: true };
+        wall.update(cx, |wall, cx| {
+            wall.show_part = Box::new(move |pid, part, on| {
+                anyhow::ensure!(pid != 4, "can't be reached");
+                log.borrow_mut().push((pid, part, on));
+                Ok(())
+            });
+            for pid in [1, 2, 3] {
+                wall.handle(Event::Appeared(pid));
+                wall.handle(Event::ReportsStarted(pid, pid as usize));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // Their DLLs are too old.
+        assert!(cx.debug_bounds("show-part-0").is_none());
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(1, Report::Shown(all)));
+            wall.handle(Event::Report(2, Report::Shown(all)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Only the one being played.
+        click(cx, "show-part-0");
+        assert_eq!(showed.take(), [(1, Part::Ui, false)]);
+        // All that can, on the wall. As one has it hidden, it's shown again first.
+        cx.dispatch_action(ShowWall);
+        cx.simulate_keystrokes(shortcut!("u"));
+        assert_eq!(showed.take(), [(1, Part::Ui, true)]);
+        click(cx, "show-part-0");
+        assert_eq!(showed.take(), [(1, Part::Ui, false), (2, Part::Ui, false)]);
+        click(cx, "show-part-1");
+        assert_eq!(showed.take(), [(1, Part::World, false), (2, Part::World, false)]);
+
+        // What a client says itself counts, and nothing is known once its DLL is out.
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Report(1, Report::Shown(all)));
+            assert_eq!(wall.clients[&1].shown, Some(all));
+            wall.handle(Event::ReportsEnded(1, 1));
+            wall.handle(Event::ReportsEnded(2, 2));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("show-part-0").is_none());
+
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::Appeared(4));
+            wall.handle(Event::Report(4, Report::Shown(all)));
+            wall.toggle_part(Part::Ui);
+            assert_eq!(wall.clients[&4].shown, Some(all));
+            assert_eq!(wall.error.as_deref(), Some("Client 4: can't be reached"));
+            // It's about the last try only.
+            wall.show_part = Box::new(|_, _, _| Ok(()));
+            wall.toggle_part(Part::Ui);
+            assert!(wall.error.is_none() && !wall.clients[&4].shown.unwrap().ui);
         });
     }
 

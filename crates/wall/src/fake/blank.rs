@@ -57,6 +57,7 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
         reconnect: Box::new(|| {}),
         inject,
         type_line,
+        show_part: super::show_part(),
         launch: Box::new(move |accounts, _| {
             let _ = launch.send(Command::Launch(accounts));
         }),
@@ -80,7 +81,7 @@ fn announce(
     frames.lock().unwrap().insert(pid, Captured::blank(WORLD_SIZE));
     let _ = events.unbounded_send(Event::Launched(pid, key));
     let _ = events.unbounded_send(Event::Appeared(pid));
-    let _ = events.unbounded_send(Event::ReportsStarted(pid, 0));
+    super::connect(events, pid);
     let characters = ["Archer", "Mage", "Mule", "Old mule"]
         .iter()
         .zip(1..)

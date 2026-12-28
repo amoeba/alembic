@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::AccountKey;
-use libalembic::link::Command;
+use libalembic::link::{Command, Part};
 use libalembic::settings::{Account, ClientConfigType, ServerInfo};
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,7 @@ pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
 pub type Reconnect = Box<dyn Fn()>;
 pub type Inject = Box<dyn Fn(u32, bool)>;
 pub type TypeLine = Box<dyn Fn(u32, String) -> anyhow::Result<()>>;
+pub type ShowPart = Box<dyn Fn(u32, Part, bool) -> anyhow::Result<()>>;
 
 /// Besides these, a backend fills in `Frames` and reports `Event`s.
 pub struct Backend {
@@ -51,6 +52,9 @@ pub struct Backend {
     pub inject: Inject,
     /// Do what typing this command into a client's chat window does. Needs Alembic's DLL.
     pub type_line: TypeLine,
+    /// Have a client draw a part of the game, or leave it out. Needs Alembic's DLL, which
+    /// reports what's drawn after that.
+    pub show_part: ShowPart,
 }
 
 /// The game client in use, and what connects us to the ones where it
@@ -96,6 +100,7 @@ impl Backend {
             reconnect: Box::new(|| {}),
             inject: Box::new(|_, _| {}),
             type_line: Box::new(|_, _| Ok(())),
+            show_part: Box::new(|_, _, _| Ok(())),
         }
     }
 
@@ -166,6 +171,10 @@ impl Backend {
             type_line: Box::new({
                 let current = current.clone();
                 move |pid, line| current.borrow().links.send(pid, &Command::Type(line))
+            }),
+            show_part: Box::new({
+                let current = current.clone();
+                move |pid, part, on| current.borrow().links.send(pid, &Command::Show { part, on })
             }),
             reconnect: Box::new({
                 let (current, events) = (current.clone(), events.clone());
