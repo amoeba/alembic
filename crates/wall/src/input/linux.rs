@@ -124,7 +124,7 @@ impl Input {
         }
         // While the mouse is held in place, gpui hears nothing when it moves.
         let (state, native) = (Rc::downgrade(&self.state), Rc::downgrade(&self.native));
-        let send = Rc::downgrade(&self.send);
+        let (send, log) = (Rc::downgrade(&self.send), self.log);
         cx.spawn(async move |cx| {
             loop {
                 let wait = {
@@ -136,6 +136,7 @@ impl Input {
                     let input = Input {
                         send,
                         state,
+                        log,
                         native,
                     };
                     input.tick();
