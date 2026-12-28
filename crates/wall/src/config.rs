@@ -9,6 +9,8 @@ use libalembic::community::CommunityServer;
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
+use crate::graphics::Graphics;
+
 /// Things that setting up needs from outside, so that they can be faked. The first
 /// three are slow.
 #[derive(Clone, Copy)]
@@ -28,6 +30,8 @@ pub struct Config {
     saved: bool,
     /// How many clients are running. The game client can't be changed under them.
     pub running: usize,
+    /// What draws the game on Linux. The wall saves this with its own choices.
+    pub graphics: Graphics,
     /// Why the last change wasn't saved.
     pub error: Option<String>,
 }
@@ -52,6 +56,7 @@ impl Config {
             sources,
             saved: false,
             running: 0,
+            graphics: Graphics::default(),
             error: None,
         }
     }
@@ -89,6 +94,11 @@ impl Config {
         {
             self.error = Some(format!("Couldn't save the settings: {error:#}"));
         }
+        cx.notify();
+    }
+
+    pub fn choose_graphics(&mut self, graphics: Graphics, cx: &mut Context<Self>) {
+        self.graphics = graphics;
         cx.notify();
     }
 

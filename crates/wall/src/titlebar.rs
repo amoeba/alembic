@@ -1,8 +1,8 @@
-//! The window's frame: a title bar, a shadow, and edges to resize it by.
+//! A window's frame: a title bar, a shadow, and edges to resize it by.
 //!
 //! Only drawn when the desktop leaves it to us, as GNOME does for every Wayland window.
-//! macOS and some Linux desktops draw their own, and then the only thing here that shows
-//! is the tabs, in the status bar.
+//! macOS and some Linux desktops draw their own, and then the only things here that show
+//! are the wall's tabs and Settings button, in the status bar.
 
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, CursorStyle, Decorations, Div, MouseButton,
@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::pages::Page;
 use crate::ui::{BORDER, CHOSEN, HOVER, RAISED, TEXT};
-use crate::{Rect, Wall};
+use crate::{Rect, Wall, settings};
 
 const HEIGHT: f32 = 38.0;
 /// The transparent margin around the window, with its shadow and the edges to drag.
@@ -83,6 +83,21 @@ impl Frame {
             w: w - left - right,
             h: h - top - bottom,
         }
+    }
+
+    /// A box over the whole visible window.
+    #[cfg(target_os = "linux")]
+    pub fn cover(self) -> Div {
+        let corner = |tiled| if tiled { 0.0 } else { ROUNDING };
+        let (left, right) = self.tiling.map_or((0.0, 0.0), |tiling| {
+            (
+                corner(tiling.top || tiling.left),
+                corner(tiling.top || tiling.right),
+            )
+        });
+        place(self.window())
+            .rounded_tl(px(left))
+            .rounded_tr(px(right))
     }
 
     /// Everything below the title bar.
@@ -191,7 +206,6 @@ enum Icon {
 /// Drawn rather than typed, so it doesn't depend on the fonts installed.
 fn icon(icon: Icon, color: u32) -> impl IntoElement {
     const SIZE: f32 = 10.0;
-    // Lines through points in a square of SIZE.
     let lines: &[&[(f32, f32)]] = match icon {
         Icon::Expose => &[
             &[(0.5, 0.5), (3.5, 0.5), (3.5, 3.5), (0.5, 3.5), (0.5, 0.5)],
@@ -207,12 +221,36 @@ fn icon(icon: Icon, color: u32) -> impl IntoElement {
         ],
         Icon::Close => &[&[(0.5, 0.5), (9.5, 9.5)], &[(9.5, 0.5), (0.5, 9.5)]],
     };
+    draw(SIZE, lines.iter().map(|line| line.to_vec()).collect(), color)
+}
+
+/// A gear, for Settings.
+fn gear(color: u32) -> impl IntoElement {
+    const SIZE: f32 = 14.0;
+    const TEETH: usize = 8;
+    let at = |radius: f32, turn: f32| {
+        let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+        (SIZE / 2.0 + radius * cos, SIZE / 2.0 + radius * sin)
+    };
+    // Each tooth is narrower at its tip.
+    let tooth = |i: usize| {
+        [(4.7, -0.3), (6.5, -0.18), (6.5, 0.18), (4.7, 0.3)]
+            .map(|(radius, turn)| at(radius, (i as f32 + turn) / TEETH as f32))
+    };
+    let mut outline: Vec<_> = (0..TEETH).flat_map(tooth).collect();
+    outline.push(outline[0]);
+    let hole = (0..=16).map(|i| at(2.0, i as f32 / 16.0)).collect();
+    draw(SIZE, vec![outline, hole], color)
+}
+
+/// Lines through points in a square of this size.
+fn draw(size: f32, lines: Vec<Vec<(f32, f32)>>, color: u32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
             let at = |(x, y): (f32, f32)| bounds.origin + point(px(x), px(y));
             let mut path = PathBuilder::stroke(px(1.0));
-            for line in lines {
+            for line in &lines {
                 path.move_to(at(line[0]));
                 for to in &line[1..] {
                     path.line_to(at(*to));
@@ -224,7 +262,7 @@ fn icon(icon: Icon, color: u32) -> impl IntoElement {
         },
     )
     .flex_none()
-    .size(px(SIZE))
+    .size(px(size))
 }
 
 /// Keep a press on a control from also dragging the window by the title bar.
@@ -273,8 +311,38 @@ impl Wall {
             .child(tab("chat-tab", "Chat", Page::Chat))
     }
 
+    /// Opens Settings, which macOS has in the menu bar instead.
+    pub fn settings_button(&self) -> Option<impl IntoElement + use<>> {
+        // The close prompt doesn't cover the title bar.
+        let asking = self.closing.is_some();
+        cfg!(target_os = "linux").then(|| {
+            control("settings")
+                .size(px(24.0))
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|button| button.bg(rgb(BORDER)))
+                .child(gear(TEXT))
+                .when(!asking, |button| {
+                    button.on_click(|_, _, cx| cx.defer(settings::open))
+                })
+        })
+    }
+}
+
+/// A window whose frame we draw, if that's up to us.
+pub trait Framed: Sized + 'static {
+    const TITLE: &'static str;
+
+    /// Whether the title bar is pressed, but hasn't been dragged yet.
+    fn grabbed(&mut self) -> &mut bool;
+
+    /// What the title bar has on each side, besides the window's buttons.
+    fn controls(&self, _: &mut Context<Self>) -> [Option<AnyElement>; 2] {
+        [None, None]
+    }
+
     /// Put the window's frame around its content, if that's up to us.
-    pub fn framed(
+    fn framed(
         &self,
         frame: Frame,
         content: AnyElement,
@@ -294,8 +362,8 @@ impl Wall {
             .size_full()
             // Dragging can leave the title bar before we hear that it moved at all.
             .on_mouse_move(
-                cx.listener(|wall, event: &gpui::MouseMoveEvent, window, _| {
-                    if std::mem::take(&mut wall.grabbed)
+                cx.listener(|view, event: &gpui::MouseMoveEvent, window, _| {
+                    if std::mem::take(view.grabbed())
                         && event.pressed_button == Some(MouseButton::Left)
                     {
                         window.start_window_move();
@@ -331,7 +399,8 @@ impl Wall {
             .into_any_element()
     }
 
-    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<Self> {
+        let [left, right] = self.controls(cx);
         let layout = cx.button_layout().unwrap_or(BUTTONS);
         let can = window.window_controls();
         let maximized = window.is_maximized();
@@ -378,7 +447,7 @@ impl Wall {
             .text_color(rgb(TEXT))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|wall, _, _, _| wall.grabbed = true),
+                cx.listener(|view, _, _, _| *view.grabbed() = true),
             )
             .on_mouse_down(MouseButton::Right, |event, window, _| {
                 window.show_window_menu(event.position)
@@ -391,10 +460,34 @@ impl Wall {
             .child(
                 side()
                     .children(buttons(layout.left))
-                    .when(self.setup.is_none(), |side| side.child(self.page_tabs(cx))),
+                    .children(left),
             )
-            .child(div().flex_none().child("Alembic"))
-            .child(side().justify_end().children(buttons(layout.right)))
+            .child(div().flex_none().child(Self::TITLE))
+            .child(
+                side()
+                    .justify_end()
+                    .children(right)
+                    .children(buttons(layout.right)),
+            )
+    }
+}
+
+impl Framed for Wall {
+    const TITLE: &'static str = "Alembic";
+
+    fn grabbed(&mut self) -> &mut bool {
+        &mut self.grabbed
+    }
+
+    fn controls(&self, cx: &mut Context<Self>) -> [Option<AnyElement>; 2] {
+        if self.setup.is_some() {
+            return [None, None];
+        }
+        let settings = self.settings_button();
+        [
+            Some(self.page_tabs(cx).into_any_element()),
+            settings.map(|button| button.into_any_element()),
+        ]
     }
 }
 

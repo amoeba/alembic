@@ -4,6 +4,7 @@ use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
+use libalembic::characters::AccountKey;
 use libalembic::client_config::WineClientConfig;
 use libalembic::link::Command;
 use libalembic::settings::{Account, ClientConfigType, ServerInfo};
@@ -83,6 +84,21 @@ impl Current {
 }
 
 impl Backend {
+    /// Does nothing. Tests replace only the parts they look at, so that a change to the
+    /// rest is made here and not in each of them.
+    #[cfg(test)]
+    pub fn inert() -> Self {
+        Self {
+            send: Box::new(|_| {}),
+            watch: Box::new(|_| {}),
+            launch: Box::new(|_, _| {}),
+            configure: Box::new(|_| {}),
+            reconnect: Box::new(|| {}),
+            inject: Box::new(|_, _| {}),
+            type_line: Box::new(|_, _| Ok(())),
+        }
+    }
+
     /// Real clients, run by cork and captured by ScreenCaptureKit.
     pub fn real(
         title_bar: f64,
@@ -119,8 +135,11 @@ impl Backend {
                 move |accounts, options| {
                     let mut current = current.borrow_mut();
                     let Some(client) = current.client.clone() else {
-                        let error = "Choose a game client in Settings first".into();
-                        let _ = events.unbounded_send(Event::Failed(error));
+                        for (server, account) in &accounts {
+                            let error = "choose a game client in Settings first".into();
+                            let key = AccountKey::new(server, account);
+                            let _ = events.unbounded_send(Event::LaunchFailed(key, error));
+                        }
                         return;
                     };
                     // We may have given up on it, but we wouldn't see the clients.

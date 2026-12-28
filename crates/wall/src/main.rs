@@ -18,6 +18,8 @@ mod menu;
 mod message;
 mod pages;
 mod platform;
+#[cfg(target_os = "linux")]
+mod prompt;
 mod settings;
 mod setup;
 mod sidebar;
@@ -49,9 +51,10 @@ use config::{Config, Sources};
 use context_menu::Target;
 use input::{Input, Viewport};
 use pages::{ChatLog, Page};
+use settings::OpenSettings;
 use sidebar::View;
 use text_field::{Submitted, TextField};
-use titlebar::Frame;
+use titlebar::{Frame, Framed as _};
 use wine::RelayStatus;
 use wizard::Wizard;
 
@@ -68,6 +71,9 @@ const TILE_WIDTH: f32 = 312.0;
 /// How long the relay can take to start before we offer to start another. Wine takes a
 /// while to set up a prefix.
 const RELAY_START: Duration = Duration::from_secs(45);
+
+/// How long a client can take to open its window. After this, it most likely never will.
+const CLIENT_START: Duration = Duration::from_secs(45);
 
 actions!(
     wall,
@@ -120,6 +126,8 @@ pub enum Event {
     /// Why Alembic's DLL couldn't be put into a running client, or taken out.
     InjectFailed(u32, String),
     Failed(String),
+    /// Why a client couldn't be launched for this account.
+    LaunchFailed(AccountKey, String),
     /// Something that had failed with this error works again.
     Recovered(String),
     /// Focus has moved. This is which client's own window has the keyboard now, if any.
@@ -240,6 +248,8 @@ struct Client {
     opened: bool,
     /// Whose it is, if we launched it.
     account: Option<AccountKey>,
+    /// When we launched it.
+    launched: Option<Instant>,
     state: Option<ClientState>,
     /// What Alembic's DLL last told us, if a character is in the world.
     status: Option<Status>,
@@ -264,6 +274,8 @@ struct Wall {
     accounts: Vec<Account>,
     /// Indices of accounts ticked for launch.
     ticked: HashSet<usize>,
+    /// Accounts whose clients are still to be launched, which happens one at a time.
+    launching: HashSet<AccountKey>,
     view: View,
     /// Whether the panel to change the view is open.
     view_open: bool,
@@ -388,6 +400,9 @@ impl Wall {
         cx.observe_window_activation(window, |wall, window, _| {
             wall.active = window.is_window_active();
             if !wall.active {
+                // We may not hear when the last one is let go of, such as `Ctrl+Alt+,`.
+                #[cfg(target_os = "linux")]
+                wall.input.key_up();
                 wall.input.release();
             }
             wall.look();
@@ -411,6 +426,7 @@ impl Wall {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let config = Config::shared(cx);
+        config.update(cx, |config, _| config.graphics = list.launch.graphics);
         cx.observe(&config, |wall, _, cx| wall.refresh(cx)).detach();
         let line = cx.new(|cx| TextField::new("A command, like @tell Bob, hello", cx));
         cx.subscribe(&line, |wall, _, _: &Submitted, cx| wall.submit(cx))
@@ -421,6 +437,7 @@ impl Wall {
             servers: Vec::new(),
             accounts: Vec::new(),
             ticked: HashSet::new(),
+            launching: HashSet::new(),
             view: list,
             view_open: false,
             menu: None,
@@ -455,7 +472,7 @@ impl Wall {
         };
         #[cfg(target_os = "linux")]
         {
-            wall._shortcuts = Some(wall.input.guard_shortcuts(cx));
+            wall._shortcuts = Some(wall.input.guard_shortcuts(window, cx));
             wall.input.watch(window, cx);
         }
         wall.refresh(cx);
@@ -476,6 +493,7 @@ impl Wall {
             self.ticked.clear();
             self.menu = None;
         }
+        self.view.choose_graphics(config.graphics);
         (self.configure)(config.client());
         cx.notify();
     }
@@ -554,6 +572,8 @@ impl Wall {
             }
             Event::ClientChanged => {
                 self.clients.clear();
+                // The rest won't be.
+                self.launching.clear();
                 self.chat = ChatLog::default();
             }
             Event::Scanned => {
@@ -573,6 +593,7 @@ impl Wall {
                 }
             }
             Event::Launched(pid, key) => {
+                self.launching.remove(&key);
                 // It can have been picked again while it was starting.
                 let (servers, accounts) = (&self.servers, &self.accounts);
                 self.ticked.retain(|i| {
@@ -581,7 +602,8 @@ impl Wall {
                         server.is_none_or(|server| AccountKey::new(server, account) != key)
                     })
                 });
-                self.client(pid).account = Some(key);
+                let client = self.client(pid);
+                (client.account, client.launched) = (Some(key), Some(Instant::now()));
             }
             Event::State(pid, state) => {
                 // Alembic's DLL says if a character leaves too, but not while it's not connected.
@@ -656,6 +678,10 @@ impl Wall {
                 let error = format!("{}: {error}", self.name(pid));
                 eprintln!("{error}");
                 self.error = Some(error.into());
+            }
+            Event::LaunchFailed(key, error) => {
+                self.launching.remove(&key);
+                self.handle(Event::Failed(format!("{}: {error}", key.username)));
             }
             Event::Failed(error) => {
                 eprintln!("{error}");
@@ -800,6 +826,7 @@ impl Wall {
         for i in indices {
             let account = self.accounts[i].clone();
             if let Some(server) = self.servers.get(account.server_index) {
+                self.launching.insert(AccountKey::new(server, &account));
                 accounts.push((server.clone(), account));
             } else {
                 let error = format!("{}: its server doesn't exist", account.username);
@@ -1042,7 +1069,11 @@ impl Wall {
                     .gap_3()
                     .text_color(rgb(0x8b919c))
                     // They belong in the title bar, but that isn't always ours.
-                    .when(!frame.is_drawn(), |right| right.child(self.page_tabs(cx)))
+                    .when(!frame.is_drawn(), |right| {
+                        right
+                            .child(self.page_tabs(cx))
+                            .children(self.settings_button())
+                    })
                     .child(hint),
             )
     }
@@ -1129,9 +1160,12 @@ impl Render for Wall {
             .key_context("Wall")
             // Nothing but an answer does anything while asking.
             .map(|root| match self.closing {
-                Some(_) => root.capture_key_down(cx.listener(|wall, event, _, cx| {
-                    wall.closing_key_down(event, cx);
-                })),
+                Some(_) => root
+                    .capture_key_down(cx.listener(|wall, event, _, cx| {
+                        wall.closing_key_down(event, cx);
+                    }))
+                    // Otherwise the app would handle it, whatever the window is doing.
+                    .on_action(|_: &OpenSettings, _, _| {}),
                 None => self.with_shortcuts(root, cx),
             })
             .relative()
@@ -1317,6 +1351,7 @@ fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(shortcut!("["), PreviousClient, None),
         KeyBinding::new(shortcut!("w"), CloseClient, None),
         KeyBinding::new(shortcut!("l"), LaunchPicked, None),
+        KeyBinding::new(shortcut!(","), OpenSettings, None),
     ]);
     cx.bind_keys(
         [
@@ -1370,6 +1405,7 @@ fn main() -> Result<()> {
                 // On Linux, a title bar of our own has room for the button back to the
                 // wall. macOS ignores this and keeps its native one.
                 window_decorations: Some(WindowDecorations::Client),
+                app_id: Some(platform::APP_ID.into()),
                 // Playing should never be held back by a power-saving frame limit.
                 inactive_frame_interval: None,
                 low_power_frame_interval: None,
@@ -1434,16 +1470,13 @@ mod tests {
         let (sent, configured, reconnected) = (log.clone(), log.clone(), log.clone());
         let backend = Backend {
             send: Box::new(move |message| sent.borrow_mut().push(format!("{:#x}", message.id))),
-            watch: Box::new(|_| {}),
-            launch: Box::new(|_, _| {}),
             configure: Box::new(move |client| {
                 if client.is_none() {
                     configured.borrow_mut().push("stop".into());
                 }
             }),
             reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
-            inject: Box::new(|_, _| {}),
-            type_line: Box::new(|_, _| Ok(())),
+            ..Backend::inert()
         };
         let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {
@@ -1744,6 +1777,162 @@ mod tests {
         // Other pages have to be in reach from there too.
         click(cx, "chat-tab");
         wall.read_with(cx, |wall, _| assert_eq!(wall.page, Page::Chat));
+    }
+
+    /// The Settings window, if it's open.
+    fn settings_window(cx: &VisualTestContext) -> Option<gpui::WindowHandle<settings::SettingsWindow>> {
+        let mut windows = cx.cx.windows().into_iter();
+        windows.find_map(|window| window.downcast())
+    }
+
+    #[gpui::test]
+    fn settings_open_from_either_title_bar(cx: &mut TestAppContext) {
+        let (_wall, _, cx) = walking(cx);
+        cx.update(|_, cx| platform::init_menu(cx));
+        for decorated in [false, true] {
+            if decorated {
+                decorate(cx);
+            } else {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+            // It's in the menu bar on macOS.
+            if cfg!(target_os = "macos") {
+                assert!(cx.debug_bounds("settings").is_none());
+                continue;
+            }
+            click(cx, "settings");
+            click(cx, "settings");
+            let window = settings_window(cx).expect("Settings didn't open");
+            assert_eq!(cx.cx.windows().len(), 2);
+            window.update(&mut cx.cx, |_, window, _| window.remove_window()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn settings_choose_the_graphics(cx: &mut TestAppContext) {
+        use graphics::Graphics;
+
+        let (wall, _, cx) = walking(cx);
+        let path = std::env::temp_dir().join(format!("wall-graphics-{}.json", std::process::id()));
+        wall.update(cx, |wall, _| wall.view = View::load(&path));
+        cx.update(|_, cx| settings::open(cx));
+        cx.run_until_parked();
+        let window = settings_window(cx).unwrap();
+        let mut settings = VisualTestContext::from_window(window.into(), cx);
+        if cfg!(not(target_os = "linux")) {
+            assert!(settings.debug_bounds("graphics-2").is_none());
+            return;
+        }
+        click(&mut settings, "graphics-2");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.view.launch.graphics, Graphics::Wine));
+        assert_eq!(View::load(&path).launch.graphics, Graphics::Wine);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn settings_leave_the_client_alone(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        cx.update(|_, cx| {
+            platform::init_menu(cx);
+            bind_shortcuts(cx);
+        });
+        // The first press after losing the window has to count, even if we never heard that
+        // the last was let go of.
+        for deaf in [false, true] {
+            if deaf {
+                wall.read_with(cx, |wall, _| wall.input.stop_hearing());
+            }
+            for _ in 0..2 {
+                if !deaf {
+                    wall.read_with(cx, |wall, _| wall.input.hear_key(51, true));
+                }
+                cx.simulate_keystrokes("ctrl-alt-,");
+                cx.run_until_parked();
+                let window = settings_window(cx).expect("Settings didn't open");
+                let mut settings = VisualTestContext::from_window(window.into(), cx);
+                settings.update(|window, _| window.activate_window());
+                settings.run_until_parked();
+                log.borrow_mut().clear();
+                settings.simulate_keystrokes("w ctrl-v");
+                settings.simulate_keystrokes("ctrl-alt-w");
+                cx.run_until_parked();
+                assert!(settings_window(cx).is_none(), "{deaf}");
+                assert!(log.borrow().is_empty());
+                wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    /// Nothing says when a key is let go of in another window, so the next press there
+    /// would look like a repeat.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn settings_close_again_with_the_same_shortcut(cx: &mut TestAppContext) {
+        let (_wall, _, cx) = walking(cx);
+        cx.update(|_, cx| {
+            platform::init_menu(cx);
+            bind_shortcuts(cx);
+        });
+        for _ in 0..2 {
+            cx.update(|_, cx| settings::open(cx));
+            cx.run_until_parked();
+            let window = settings_window(cx).unwrap();
+            let mut settings = VisualTestContext::from_window(window.into(), cx);
+            settings.simulate_keystrokes("ctrl-alt-w");
+            cx.run_until_parked();
+            assert!(settings_window(cx).is_none());
+        }
+    }
+
+    /// The window that's left can get the rest of a held key's repeats.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn holding_the_shortcut_only_closes_settings(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| {
+            platform::init_menu(cx);
+            bind_shortcuts(cx);
+        });
+        wall.read_with(cx, |wall, _| wall.input.stop_hearing());
+        cx.update(|_, cx| settings::open(cx));
+        cx.run_until_parked();
+        let window = settings_window(cx).unwrap();
+        VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("ctrl-alt-w");
+        cx.run_until_parked();
+        assert!(settings_window(cx).is_none());
+        cx.simulate_keystrokes("ctrl-alt-w ctrl-alt-w");
+        assert!(!asks(cx));
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::default(),
+        });
+        cx.simulate_keystrokes("ctrl-alt-w");
+        assert!(asks(cx));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn the_shortcut_works_again_after_closing_settings(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| {
+            platform::init_menu(cx);
+            bind_shortcuts(cx);
+        });
+        // We hear that this is pressed, but not that it's let go of in Settings.
+        press(&wall, cx, 51, "ctrl-alt-,");
+        cx.run_until_parked();
+        let window = settings_window(cx).unwrap();
+        VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("ctrl-alt-w");
+        cx.run_until_parked();
+        // On Wayland, gpui makes up the repeats, so we don't hear about them.
+        cx.simulate_keystrokes("ctrl-alt-w ctrl-alt-w");
+        assert!(!asks(cx));
+        press(&wall, cx, 17, "ctrl-alt-w");
+        assert!(asks(cx));
     }
 
     #[gpui::test]
@@ -2234,6 +2423,39 @@ mod tests {
 
     fn names(ids: &[u32]) -> Vec<String> {
         ids.iter().map(|id| format!("{id:#x}")).collect()
+    }
+
+    #[gpui::test]
+    fn settings_wait_for_an_answer(cx: &mut TestAppContext) {
+        let (_, _, cx) = walking(cx);
+        cx.update(|_, cx| {
+            platform::init_menu(cx);
+            bind_shortcuts(cx);
+        });
+        let windows = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| cx.windows().len())
+        };
+        ask(cx);
+        cx.simulate_keystrokes(shortcut!(","));
+        assert_eq!(windows(cx), 1);
+        cx.dispatch_action(OpenSettings);
+        assert_eq!(windows(cx), 1);
+        if cfg!(target_os = "linux") {
+            click(cx, "settings");
+            assert_eq!(windows(cx), 1);
+            // Our own title bar isn't under the prompt.
+            decorate(cx);
+            click(cx, "settings");
+            assert_eq!(windows(cx), 1);
+        }
+        click(cx, "cancel-close");
+        // It was held until now.
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::default(),
+        });
+        cx.simulate_keystrokes(shortcut!(","));
+        assert_eq!(windows(cx), 2);
     }
 
     #[gpui::test]

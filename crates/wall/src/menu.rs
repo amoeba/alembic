@@ -17,7 +17,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDictionary, NSString};
 use serde::Deserialize;
 
-use crate::settings;
+use crate::settings::{self, CloseWindow, OpenSettings};
 use crate::text_field::{Copy, Cut, Paste, SelectAll};
 use crate::{CloseClient, LaunchPicked, NextClient, OpenSetup, PreviousClient, ShowWall};
 
@@ -31,12 +31,10 @@ actions!(
     [
         About,
         CheckForUpdates,
-        OpenSettings,
         Hide,
         HideOthers,
         ShowAll,
         Quit,
-        CloseWindow,
         Undo,
         Redo,
         FullScreen,
@@ -64,7 +62,6 @@ pub fn init(cx: &mut App) {
 
     // Menus show the first shortcut for each action.
     cx.bind_keys([
-        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-q", Quit, None),
