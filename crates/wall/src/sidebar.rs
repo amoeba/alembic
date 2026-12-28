@@ -13,6 +13,7 @@ use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::LaunchOptions;
+use crate::graphics::Graphics;
 use crate::ui::{ACCENT, CHOSEN, HOVER, MUTED, pill};
 use crate::{Client, SIDEBAR, STATUS_BAR, Wall};
 
@@ -317,6 +318,9 @@ impl Wall {
             // Nothing can be picked while only running clients are listed.
             .when(self.view.show != Show::Running, |sidebar| {
                 sidebar
+                    .when(cfg!(target_os = "linux"), |sidebar| {
+                        sidebar.child(self.graphics_choice(cx))
+                    })
                     .child(self.relay_choice(cx))
                     .child(self.launch_button(cx))
             })
@@ -512,6 +516,32 @@ impl Wall {
             }))
     }
 
+    fn graphics_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let choice = |label: &'static str, graphics: Graphics| {
+            let chosen = self.view.launch.graphics == graphics;
+            pill(("graphics", graphics as usize), chosen)
+                .child(label)
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    wall.set_view(|view| view.launch.graphics = graphics, cx);
+                }))
+        };
+        div()
+            .flex_none()
+            .mx_3()
+            .mt_2()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .child(div().text_color(rgb(MUTED)).child("Graphics"))
+            .child(div().flex().gap_1().children([
+                choice("Automatic", Graphics::Automatic),
+                choice("DXVK", Graphics::Dxvk),
+                choice("Wine", Graphics::Wine),
+            ]))
+    }
+
     fn relay_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let without = self.view.launch.without_relay;
         div()
@@ -659,6 +689,9 @@ mod tests {
                     let names = accounts.into_iter().map(|(s, a)| (s.name, a.username));
                     launched.borrow_mut().extend(names);
                     assert!(options.without_relay);
+                    if cfg!(target_os = "linux") {
+                        assert_eq!(options.graphics, Graphics::Wine);
+                    }
                 }
             }),
         };
@@ -695,6 +728,9 @@ mod tests {
         click(cx, "heading-0");
         assert!(cx.debug_bounds("account-1").is_none());
         click(cx, "account-13");
+        if cfg!(target_os = "linux") {
+            click(cx, "graphics-2");
+        }
         click(cx, "without-relay");
         click(cx, "launch");
         assert_eq!(

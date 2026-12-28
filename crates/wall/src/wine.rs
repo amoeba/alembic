@@ -21,6 +21,7 @@ use libalembic::link::ADDRESS_VARIABLE;
 use libalembic::settings::{Account, ServerInfo};
 
 use crate::Event;
+use crate::graphics::Graphics;
 use crate::link::Live;
 use crate::message::Message;
 use log::LaunchLog;
@@ -227,6 +228,7 @@ fn parse_state(line: &str) -> Option<Event> {
 pub fn launch(
     client: WineClientConfig,
     address: Option<SocketAddr>,
+    graphics: Graphics,
     live: Live,
     accounts: Vec<(ServerInfo, Account)>,
     events: UnboundedSender<Event>,
@@ -239,7 +241,7 @@ pub fn launch(
             if !live.get() {
                 return;
             }
-            let event = match launch_one(&client, address, server, account) {
+            let event = match launch_one(&client, address, graphics, server, account) {
                 Ok(pid) => Event::Launched(pid, AccountKey::new(server, account)),
                 Err(error) => Event::Failed(format!("{}: {error:#}", account.username)),
             };
@@ -251,10 +253,15 @@ pub fn launch(
 fn launch_one(
     client: &WineClientConfig,
     address: Option<SocketAddr>,
+    #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] graphics: Graphics,
     server: &ServerInfo,
     account: &Account,
 ) -> Result<u32> {
     let mut command = cork_command(client)?;
+    #[cfg(target_os = "linux")]
+    if let Some(overrides) = crate::graphics::overrides(graphics, client)? {
+        command.env(crate::graphics::VARIABLE, overrides);
+    }
     command.args(["launch", "--multi"]);
     // It also keeps clicks on the client's own window from activating it, which leaves the
     // client slow there. So on Linux we do without, though then each client that opens can

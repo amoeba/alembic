@@ -46,6 +46,12 @@ This only changes the sidebar: the wall always shows every running client, and t
 
 Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them, except that turning the camera by holding the right button doesn't work properly, as the client then follows and moves the real mouse. A DLL chosen in Alembic, like Decal, is still injected.
 
+On Linux, **Graphics** is what draws the game in clients you launch:
+
+- **Automatic** follows any `d3d9` override you set in Wine or in the client's launch settings. If there's none, it uses DXVK if that's installed in the Wine prefix, as Lutris does by default, and otherwise Wine's own Direct3D.
+- **DXVK** always uses DXVK. It has to be installed in the prefix already, as Alembic doesn't install it, and your GPU needs a 32-bit Vulkan driver.
+- **Wine** always uses Wine's own Direct3D, even if DXVK is installed.
+
 ### Fake clients
 
 To work on the launcher itself, run it with pretend clients. This needs no Wine, MinGW, server, settings or screen recording permission:
