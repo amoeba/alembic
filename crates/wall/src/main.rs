@@ -1160,9 +1160,12 @@ impl Render for Wall {
             .key_context("Wall")
             // Nothing but an answer does anything while asking.
             .map(|root| match self.closing {
-                Some(_) => root.capture_key_down(cx.listener(|wall, event, _, cx| {
-                    wall.closing_key_down(event, cx);
-                })),
+                Some(_) => root
+                    .capture_key_down(cx.listener(|wall, event, _, cx| {
+                        wall.closing_key_down(event, cx);
+                    }))
+                    // Otherwise the app would handle it, whatever the window is doing.
+                    .on_action(|_: &OpenSettings, _, _| {}),
                 None => self.with_shortcuts(root, cx),
             })
             .relative()
@@ -1890,7 +1893,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn holding_the_shortcut_only_closes_settings(cx: &mut TestAppContext) {
-        let (wall, log, cx) = walking(cx);
+        let (wall, _, cx) = walking(cx);
         cx.update(|_, cx| {
             platform::init_menu(cx);
             bind_shortcuts(cx);
@@ -1902,20 +1905,19 @@ mod tests {
         VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("ctrl-alt-w");
         cx.run_until_parked();
         assert!(settings_window(cx).is_none());
-        let close = format!("{WM_CLOSE:#x}");
         cx.simulate_keystrokes("ctrl-alt-w ctrl-alt-w");
-        assert!(!log.borrow().contains(&close));
+        assert!(!asks(cx));
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::default(),
         });
         cx.simulate_keystrokes("ctrl-alt-w");
-        assert!(log.borrow().contains(&close));
+        assert!(asks(cx));
     }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn the_shortcut_works_again_after_closing_settings(cx: &mut TestAppContext) {
-        let (wall, log, cx) = walking(cx);
+        let (wall, _, cx) = walking(cx);
         cx.update(|_, cx| {
             platform::init_menu(cx);
             bind_shortcuts(cx);
@@ -1926,12 +1928,11 @@ mod tests {
         let window = settings_window(cx).unwrap();
         VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("ctrl-alt-w");
         cx.run_until_parked();
-        let close = format!("{WM_CLOSE:#x}");
         // On Wayland, gpui makes up the repeats, so we don't hear about them.
         cx.simulate_keystrokes("ctrl-alt-w ctrl-alt-w");
-        assert!(!log.borrow().contains(&close));
+        assert!(!asks(cx));
         press(&wall, cx, 17, "ctrl-alt-w");
-        assert!(log.borrow().contains(&close));
+        assert!(asks(cx));
     }
 
     #[gpui::test]
@@ -2422,6 +2423,39 @@ mod tests {
 
     fn names(ids: &[u32]) -> Vec<String> {
         ids.iter().map(|id| format!("{id:#x}")).collect()
+    }
+
+    #[gpui::test]
+    fn settings_wait_for_an_answer(cx: &mut TestAppContext) {
+        let (_, _, cx) = walking(cx);
+        cx.update(|_, cx| {
+            platform::init_menu(cx);
+            bind_shortcuts(cx);
+        });
+        let windows = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| cx.windows().len())
+        };
+        ask(cx);
+        cx.simulate_keystrokes(shortcut!(","));
+        assert_eq!(windows(cx), 1);
+        cx.dispatch_action(OpenSettings);
+        assert_eq!(windows(cx), 1);
+        if cfg!(target_os = "linux") {
+            click(cx, "settings");
+            assert_eq!(windows(cx), 1);
+            // Our own title bar isn't under the prompt.
+            decorate(cx);
+            click(cx, "settings");
+            assert_eq!(windows(cx), 1);
+        }
+        click(cx, "cancel-close");
+        // It was held until now.
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::default(),
+        });
+        cx.simulate_keystrokes(shortcut!(","));
+        assert_eq!(windows(cx), 2);
     }
 
     #[gpui::test]

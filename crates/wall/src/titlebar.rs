@@ -313,6 +313,8 @@ impl Wall {
 
     /// Opens Settings, which macOS has in the menu bar instead.
     pub fn settings_button(&self) -> Option<impl IntoElement + use<>> {
+        // The close prompt doesn't cover the title bar.
+        let asking = self.closing.is_some();
         cfg!(target_os = "linux").then(|| {
             control("settings")
                 .size(px(24.0))
@@ -320,7 +322,9 @@ impl Wall {
                 .cursor_pointer()
                 .hover(|button| button.bg(rgb(BORDER)))
                 .child(gear(TEXT))
-                .on_click(|_, _, cx| cx.defer(settings::open))
+                .when(!asking, |button| {
+                    button.on_click(|_, _, cx| cx.defer(settings::open))
+                })
         })
     }
 }
