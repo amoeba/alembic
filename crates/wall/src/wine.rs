@@ -564,14 +564,18 @@ mod tests {
 
     #[test]
     fn ends_a_stuck_relay_and_what_it_started() {
-        // The shell waits for this, as Flatpak does for Wine.
-        let (relay, events) = run_relay("sleep 60; true");
+        // The shell waits for this, as Flatpak does for Wine. What it says doesn't count as
+        // being ready.
+        let (relay, events) = run_relay("sleep 60 & echo done 7; wait");
+        let mut events = futures::executor::block_on_stream(events);
+        // On macOS, a process that's just being started can miss its group's signal.
+        assert!(matches!(events.next(), Some(Event::InjectDone(7))));
         let (exited, started) = (relay.exited.clone(), Instant::now());
         relay.end_if_stuck();
         std::thread::sleep(Duration::from_millis(100));
         drop(relay);
         // We asked for this, so it's not news. This ends once the relay has.
-        assert_eq!(futures::executor::block_on_stream(events).count(), 0);
+        assert_eq!(events.count(), 0);
         assert!(exited.load(Ordering::Relaxed));
         assert!(started.elapsed() < Duration::from_secs(30));
     }
