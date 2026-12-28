@@ -88,6 +88,8 @@ pub enum Event {
     /// A client's window appeared or went away.
     Appeared(u32),
     Gone(u32),
+    /// Wine draws a client's window this many times larger than the client knows.
+    Enlarged(u32, f64),
     /// We've lost touch with every client. Any that are still running appear again once
     /// there's a new relay, which there will be if `retrying`.
     Disconnected {
@@ -245,6 +247,8 @@ struct Client {
     links: HashSet<usize>,
     /// Whether the DLL is on its way in or out.
     injecting: bool,
+    /// How many times larger than it knows its window is, if Wine enlarges it.
+    enlarged: Option<f64>,
 }
 
 struct Wall {
@@ -506,6 +510,7 @@ impl Wall {
             }
             #[cfg(any(test, target_os = "linux"))]
             Event::Focused(pid) => self.focus_client(pid),
+            Event::Enlarged(pid, factor) => self.client(pid).enlarged = Some(factor),
             Event::Gone(pid) => {
                 self.clients.remove(&pid);
                 self.chat.remove(pid);
@@ -1032,12 +1037,15 @@ impl Render for Wall {
             let from = pids.iter().position(|p| *p == pid).map(|i| tiles[i]);
             let at = from.unwrap_or(target).towards(target, zoomed);
             if self.playing == Some(pid) {
+                // It takes the mouse in the pixels that it knows of.
+                let enlarged = self.clients.get(&pid).and_then(|c| c.enlarged);
+                let enlarged = enlarged.unwrap_or(1.0);
                 self.input.set_viewport(Viewport {
                     x: (content.x + at.x).into(),
                     y: (content.y + at.y).into(),
                     width: at.w.into(),
                     height: at.h.into(),
-                    client,
+                    client: (client.0 / enlarged, client.1 / enlarged),
                 });
                 if let Some(time) = crate::capture::frame_time(&self.frames, pid) {
                     self.stats.record(time);

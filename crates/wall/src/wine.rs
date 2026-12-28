@@ -175,6 +175,7 @@ impl Relay {
                 let event = match line.trim().split_once(' ') {
                     None if line.trim() == "scanned" => Some(Event::Scanned),
                     Some(("client", pid)) => pid.parse().ok().map(Event::Appeared),
+                    Some(("enlarged", enlarged)) => parse_enlarged(enlarged),
                     Some(("gone", pid)) => pid.parse().ok().map(Event::Gone),
                     Some(("state", state)) => parse_state(state),
                     Some(("done", pid)) => pid.parse().ok().map(Event::InjectDone),
@@ -221,6 +222,13 @@ fn parse_state(line: &str) -> Option<Event> {
         pid.parse().ok()?,
         serde_json::from_str(state).ok()?,
     ))
+}
+
+/// Parse `<pid> <factor>`.
+fn parse_enlarged(enlarged: &str) -> Option<Event> {
+    let (pid, factor) = enlarged.split_once(' ')?;
+    let factor = factor.parse().ok().filter(|f: &f64| f.is_normal() && *f > 0.0)?;
+    Some(Event::Enlarged(pid.parse().ok()?, factor))
 }
 
 /// Launch a client for each account, one after another, until it isn't `live`. They report
@@ -531,6 +539,15 @@ mod tests {
         command.args(["-c", script]);
         let (sender, events) = futures::channel::mpsc::unbounded();
         (Relay::run(command, sender).unwrap(), events)
+    }
+
+    #[test]
+    fn reads_how_much_wine_enlarges_a_client() {
+        let event = parse_enlarged("7 2.5");
+        assert!(matches!(event, Some(Event::Enlarged(7, 2.5))));
+        for bad in ["7", "7 0", "7 -1", "7 inf", "7 NaN", "x 2"] {
+            assert!(parse_enlarged(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
