@@ -1467,16 +1467,13 @@ mod tests {
         let (sent, configured, reconnected) = (log.clone(), log.clone(), log.clone());
         let backend = Backend {
             send: Box::new(move |message| sent.borrow_mut().push(format!("{:#x}", message.id))),
-            watch: Box::new(|_| {}),
-            launch: Box::new(|_, _| {}),
             configure: Box::new(move |client| {
                 if client.is_none() {
                     configured.borrow_mut().push("stop".into());
                 }
             }),
             reconnect: Box::new(move || reconnected.borrow_mut().push("reconnect".into())),
-            inject: Box::new(|_, _| {}),
-            type_line: Box::new(|_, _| Ok(())),
+            ..Backend::inert()
         };
         let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {

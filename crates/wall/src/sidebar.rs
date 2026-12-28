@@ -723,12 +723,6 @@ mod tests {
         assert_eq!(accounts[13].server_index, 1);
         let launched = Rc::new(RefCell::new(Vec::new()));
         let backend = Backend {
-            send: Box::new(|_| {}),
-            watch: Box::new(|_| {}),
-            configure: Box::new(|_| {}),
-            reconnect: Box::new(|| {}),
-            inject: Box::new(|_, _| {}),
-            type_line: Box::new(|_, _| Ok(())),
             launch: Box::new({
                 let launched = launched.clone();
                 move |accounts, options| {
@@ -738,6 +732,7 @@ mod tests {
                     assert_eq!(options.graphics, Graphics::Wine);
                 }
             }),
+            ..Backend::inert()
         };
         cx.update(|cx| fake::config(true).share(cx));
         let (events, receiver) = unbounded();

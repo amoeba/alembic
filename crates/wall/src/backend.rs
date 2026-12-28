@@ -84,6 +84,21 @@ impl Current {
 }
 
 impl Backend {
+    /// Does nothing. Tests replace only the parts they look at, so that a change to the
+    /// rest is made here and not in each of them.
+    #[cfg(test)]
+    pub fn inert() -> Self {
+        Self {
+            send: Box::new(|_| {}),
+            watch: Box::new(|_| {}),
+            launch: Box::new(|_, _| {}),
+            configure: Box::new(|_| {}),
+            reconnect: Box::new(|| {}),
+            inject: Box::new(|_, _| {}),
+            type_line: Box::new(|_, _| Ok(())),
+        }
+    }
+
     /// Real clients, run by cork and captured by ScreenCaptureKit.
     pub fn real(
         title_bar: f64,
