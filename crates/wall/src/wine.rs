@@ -330,13 +330,11 @@ fn launch_one(
     }
     command.args(["launch", "--multi"]);
     // New clients shouldn't take the keyboard from the one being played. On macOS that also
-    // takes keeping clicks on the client's own window from activating it, and Windows does
-    // the same. On Linux it doesn't, and there it would leave the client slow in its own
-    // window.
-    command.arg(if cfg!(target_os = "linux") {
-        "--inactive"
-    } else {
+    // takes keeping clicks on the client's own window from activating it.
+    command.arg(if cfg!(target_os = "macos") {
         "--background"
+    } else {
+        "--inactive"
     });
     command
         .arg("--client")

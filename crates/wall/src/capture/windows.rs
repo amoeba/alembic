@@ -464,6 +464,8 @@ pub(super) fn capture_loop(
             let size = (session.size.Width as u32, session.size.Height as u32);
             if shared.as_ref().is_none_or(|shared| shared.size != size) {
                 shared = Some(Shared::new(engine, size)?);
+                // The game may bring its window to the front when it resizes it.
+                put_behind_us(window);
             }
             let shared = shared.as_ref().unwrap();
             unsafe {
