@@ -102,3 +102,45 @@ jobs:
           Write-Host "✓ 32-bit artifacts verified"
           Write-Host "  - $dllPath"
           Write-Host "  - $corkPath"
+
+  # The gpui launcher is a workspace of its own, so the job above leaves it out.
+  wall:
+    name: Launcher (wall)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    defaults:
+      run:
+        working-directory: crates/wall
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libxcb1-dev libxkbcommon-x11-dev
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v6
+        with:
+          # Its config puts its build in the main workspace's folder.
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-wall-${{ hashFiles('crates/wall/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wall-
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Run tests
+        run: cargo test --locked
