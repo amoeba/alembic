@@ -279,7 +279,7 @@ fn control(id: &'static str) -> Stateful<Div> {
 
 impl Wall {
     /// What to show: all the clients, which is also the way back from playing one, their
-    /// vitals, or their chat.
+    /// vitals, their chat, or where they are.
     pub fn page_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = |id, label, page| {
             let current = self.playing.is_none() && self.page == page;
@@ -309,6 +309,7 @@ impl Wall {
             .child(tab("expose", "All Clients", Page::Clients))
             .child(tab("vitals-tab", "Vitals", Page::Vitals))
             .child(tab("chat-tab", "Chat", Page::Chat))
+            .child(tab("map-tab", "Map", Page::Map))
     }
 
     /// Opens Settings, which macOS has in the menu bar instead.

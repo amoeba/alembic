@@ -86,6 +86,9 @@ pub struct Status {
     pub mana: Vital,
     /// None indoors, where there are no map coordinates.
     pub place: Option<Place>,
+    /// None from DLLs that don't say yet.
+    #[serde(default)]
+    pub position: Option<Position>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -109,6 +112,32 @@ impl Vital {
 pub struct Place {
     pub north: f64,
     pub east: f64,
+}
+
+/// Where a character is in the game's own terms, which also work indoors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    /// The landblock in the upper half, and which part of it in the lower: a square of
+    /// land, or a room from 0x100 on.
+    pub cell: u32,
+    /// Meters east, north and up, from the southwest corner of the landblock.
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// Which way it faces, in degrees clockwise from north.
+    pub heading: f32,
+}
+
+impl Position {
+    pub fn landblock(self) -> u16 {
+        (self.cell >> 16) as u16
+    }
+
+    /// The number of the room, or None outdoors.
+    pub fn room(self) -> Option<u16> {
+        let number = self.cell as u16;
+        (number >= 0x100).then_some(number)
+    }
 }
 
 impl std::fmt::Display for Place {
@@ -157,6 +186,43 @@ mod tests {
             serde_json::to_string(&status).unwrap(),
             r#"{"status":null}"#
         );
+    }
+
+    #[test]
+    fn launchers_and_dlls_of_different_ages_understand_each_other() {
+        let vital = r#"{"now":1,"max":2}"#;
+        let old = format!(
+            r#"{{"status":{{"health":{vital},"stamina":{vital},"mana":{vital},"place":null}}}}"#
+        );
+        let Report::Status(Some(status)) = serde_json::from_str(&old).unwrap() else {
+            panic!("not a status");
+        };
+        assert_eq!(status.position, None);
+        // What an old launcher does with a field that it doesn't know.
+        #[derive(Deserialize)]
+        struct OldStatus {
+            place: Option<Place>,
+        }
+        let status = Status {
+            position: Some(Position::default()),
+            ..status
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OldStatus>(&json).unwrap().place,
+            None
+        );
+    }
+
+    #[test]
+    fn rooms_are_indoors() {
+        let at = |cell| Position {
+            cell,
+            ..Position::default()
+        };
+        assert_eq!(at(0xa9b4_0019).room(), None);
+        assert_eq!(at(0x01e3_0100).room(), Some(0x100));
+        assert_eq!(at(0x01e3_0100).landblock(), 0x01e3);
     }
 
     #[test]

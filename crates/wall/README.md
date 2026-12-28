@@ -78,7 +78,9 @@ Each one draws the input it gets: a crosshair where it thinks the mouse is, the 
 
 On Linux and Windows they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see the messages they get instead. Holding the right button does start mouse look.
 
-How you set up the client list is remembered only until you quit. The clients are in `src/fake.rs`, behind the same `Backend` as real clients.
+The **Map** page has a pretend island and dungeon. To see the real ones, set `WALL_MAP_DATA` to the folder of a game client, with its `.dat` files.
+
+How you set up the client list is remembered only until you quit. The clients are in `src/fake`, behind the same `Backend` as real clients.
 
 ### The test client
 
@@ -97,7 +99,7 @@ How you set up the client list is remembered only until you quit. The clients ar
 
 `⌘W` closes Settings when that's in front. On Linux and Windows, `Ctrl+Alt+W` does.
 
-**All Clients** also goes back to the wall, and **Vitals** and **Chat** beside it open [those](#vitals-coordinates-and-chat). They're in the title bar on Linux, and in the status bar on macOS, Windows and in fullscreen.
+**All Clients** also goes back to the wall, and **Vitals**, **Chat** and **Map** beside it open those pages (see below). They're in the title bar on Linux, and in the status bar on macOS, Windows and in fullscreen.
 
 On macOS, these and the usual shortcuts are in the menu bar. While you play, the game gets every key without `⌘`, or on Linux and Windows without `Ctrl+Alt` or `Super`. On Windows, `Alt+F4` closes the launcher, and what you type with `AltGr` goes to the game even where that's `Ctrl+Alt` and a shortcut's key. It does see `Ctrl` and `Alt` themselves being pressed.
 
@@ -120,6 +122,14 @@ cargo xtask build -p dll
 ```
 
 Ejecting fails if another DLL has since hooked the same functions, and changes nothing then.
+
+### Map
+
+**Map** shows where every character is: on a map of Dereth, or on a floor plan of the dungeon it's in. Pick a character in the list to follow it from one to the other, or **Dereth** for the whole land. Drag to move the map and scroll to zoom. **Reset** goes back to following. Click a character on the map to play it.
+
+A floor plan shows the character's level over the others, and the buttons in the corner show another one. Characters in buildings stay on the map of the land, except in rooms from which the outside can't be seen, like basements.
+
+The maps are drawn from `client_cell_1.dat` and `client_portal.dat`, in the folder of the game client that's set up. Those files are only read. Where characters are comes from Alembic's DLL. Older versions of it don't say which way a character faces, or where it is indoors, so it's only in the list then.
 
 ## How it works
 

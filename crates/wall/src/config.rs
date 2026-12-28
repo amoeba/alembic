@@ -10,6 +10,7 @@ use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
 use crate::graphics::Graphics;
+use crate::map::MapData;
 
 /// Things that setting up needs from outside, so that they can be faked. The first
 /// three are slow.
@@ -21,6 +22,8 @@ pub struct Sources {
     /// Whether we're allowed to record the screen, and asking to be.
     pub can_record: fn() -> bool,
     pub ask_to_record: fn(),
+    /// Open the files of a game client that maps are drawn from. Also slow.
+    pub map: fn(&ClientConfigType) -> Result<Box<dyn MapData>>,
 }
 
 pub struct Config {

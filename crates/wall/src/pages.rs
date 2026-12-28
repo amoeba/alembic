@@ -1,5 +1,5 @@
 //! What the wall can show other than the clients' pictures: everyone's vitals, and
-//! everyone's chat. Both come from Alembic's DLL.
+//! everyone's chat. Both come from Alembic's DLL. The map is in `map`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -31,6 +31,7 @@ pub enum Page {
     Clients,
     Vitals,
     Chat,
+    Map,
 }
 
 struct Line {
@@ -158,7 +159,7 @@ impl Wall {
     }
 
     /// The number of a client's tile, and its name.
-    fn numbered_name(&self, pid: u32) -> String {
+    pub fn numbered_name(&self, pid: u32) -> String {
         let i = self.open_clients().position(|p| p == pid);
         let number = i.map(|i| format!("{}  ", i + 1)).unwrap_or_default();
         format!("{number}{}", self.name(pid))
@@ -248,7 +249,7 @@ impl Wall {
     }
 
     /// Puts Alembic's DLL into a running client, or takes it out.
-    fn dll_button(&self, pid: u32, client: &Client, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn dll_button(&self, pid: u32, client: &Client, cx: &mut Context<Self>) -> impl IntoElement {
         let label = match (client.injecting, !client.links.is_empty()) {
             (true, true) => "Ejecting…",
             (true, false) => "Injecting…",
@@ -318,6 +319,7 @@ impl Wall {
     pub fn forget_teller(&mut self, pid: u32) {
         self.chat.tellers.remove(&pid);
         self.drop_draft |= self.chat.only == Some(pid);
+        self.map.left_world(pid);
     }
 
     pub fn show_chat_of(&mut self, only: Option<u32>, cx: &mut Context<Self>) {
