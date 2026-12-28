@@ -23,11 +23,13 @@ mod overrides {
 
     use anyhow::{Result, bail};
     use libalembic::client_config::WineClientConfig;
+    use libalembic::scanner::windows_to_unix_path;
 
     use super::Graphics;
 
     /// Which DLLs Wine uses, like `d3d9,d3d8=n,b;winmm=`. It beats the registry.
     pub const VARIABLE: &str = "WINEDLLOVERRIDES";
+    const DLL: &str = "d3d9.dll";
     /// DXVK's DLL, or Wine's own if that can't be loaded.
     const NATIVE: &str = "n,b";
     const BUILTIN: &str = "b";
@@ -41,28 +43,28 @@ mod overrides {
             Some(current) => current.clone(),
             None => std::env::var(VARIABLE).unwrap_or_default(),
         };
-        let path = client.client_path.to_string_lossy();
-        let game = path.rsplit(['\\', '/']).next().unwrap_or_default();
-        choose(graphics, &current, &client.prefix(), game)
+        choose(graphics, &current, &client.prefix(), &client.client_path)
     }
 
     fn choose(
         graphics: Graphics,
         current: &str,
         prefix: &Path,
-        game: &str,
+        client: &Path,
     ) -> Result<Option<String>> {
         let order = match graphics {
             Graphics::Automatic => {
                 let registry = std::fs::read(prefix.join("user.reg")).unwrap_or_default();
+                let path = client.to_string_lossy();
+                let game = path.rsplit(['\\', '/']).next().unwrap_or_default();
                 let chosen =
                     in_variable(current) || in_registry(&String::from_utf8_lossy(&registry), game);
-                if chosen || !has_dxvk(prefix) {
+                if chosen || !has_dxvk(prefix, client) {
                     return Ok(None);
                 }
                 NATIVE
             }
-            Graphics::Dxvk if !has_dxvk(prefix) => bail!(
+            Graphics::Dxvk if !has_dxvk(prefix, client) => bail!(
                 "DXVK isn't installed in {}. Install it there, or choose other graphics",
                 prefix.display()
             ),
@@ -72,17 +74,23 @@ mod overrides {
         Ok(Some(with_d3d9(current, order)))
     }
 
-    /// Whether the DLL that the game, which is 32-bit, would find is DXVK's.
-    fn has_dxvk(prefix: &Path) -> bool {
+    /// Whether DXVK is where the game, which is 32-bit, looks for DLLs: beside it, or in
+    /// Windows' folder for them.
+    fn has_dxvk(prefix: &Path, client: &Path) -> bool {
         let windows = prefix.join("drive_c/windows");
         // Only 64-bit prefixes have this one, and then the other is for 64-bit DLLs.
         let wow64 = windows.join("syswow64");
-        let folder = if wow64.is_dir() {
+        let system = if wow64.is_dir() {
             wow64
         } else {
             windows.join("system32")
         };
-        let Ok(dll) = std::fs::read(folder.join("d3d9.dll")) else {
+        let beside = windows_to_unix_path(prefix, client).map(|game| game.with_file_name(DLL));
+        is_dxvk(&system.join(DLL)) || beside.is_ok_and(|dll| is_dxvk(&dll))
+    }
+
+    fn is_dxvk(dll: &Path) -> bool {
+        let Ok(dll) = std::fs::read(dll) else {
             return false;
         };
         let wines = dll
@@ -93,15 +101,22 @@ mod overrides {
 
     /// Whether an override's name, like `*d3d9` or `d3d9.dll`, is for Direct3D 9.
     fn is_d3d9(name: &str) -> bool {
-        let name = name.trim().trim_start_matches('*').to_ascii_lowercase();
+        let name = name.trim_start_matches('*').to_ascii_lowercase();
         name.strip_suffix(".dll").unwrap_or(&name) == "d3d9"
+    }
+
+    /// The DLLs in an override. Wine takes spaces between them as well as commas.
+    fn split(names: &str) -> impl Iterator<Item = &str> {
+        names
+            .split([',', ' ', '\t'])
+            .filter(|name| !name.is_empty())
     }
 
     fn in_variable(current: &str) -> bool {
         current
             .split(';')
             .filter_map(|entry| entry.split('=').next())
-            .any(|names| names.split(',').any(is_d3d9))
+            .any(|names| split(names).any(is_d3d9))
     }
 
     /// Whether `user.reg` has an override for every program, or for the game.
@@ -134,7 +149,7 @@ mod overrides {
                 Some((names, value)) => (names, Some(value)),
                 None => (entry, None),
             };
-            let names: Vec<_> = names.split(',').filter(|name| !is_d3d9(name)).collect();
+            let names: Vec<_> = split(names).filter(|name| !is_d3d9(name)).collect();
             if !names.is_empty() {
                 let names = names.join(",");
                 entries.push(match value {
@@ -154,6 +169,7 @@ mod overrides {
         use super::*;
 
         const GAME: &str = "acclient.exe";
+        const CLIENT: &str = r"C:\AC\acclient.exe";
 
         /// A prefix that's deleted when dropped.
         struct Prefix(PathBuf);
@@ -168,7 +184,7 @@ mod overrides {
             }
 
             fn dll(&self, folder: &str, marker: &[u8], text: &[u8]) {
-                let folder = self.0.join("drive_c/windows").join(folder);
+                let folder = self.0.join("drive_c").join(folder);
                 std::fs::create_dir_all(&folder).unwrap();
                 let mut dll = vec![0; WINES_AT];
                 dll.extend(marker);
@@ -177,7 +193,11 @@ mod overrides {
             }
 
             fn choose(&self, graphics: Graphics, current: &str) -> Option<String> {
-                choose(graphics, current, &self.0, GAME).unwrap()
+                choose(graphics, current, &self.0, Path::new(CLIENT)).unwrap()
+            }
+
+            fn has_dxvk(&self) -> bool {
+                has_dxvk(&self.0, Path::new(CLIENT))
             }
         }
 
@@ -190,19 +210,23 @@ mod overrides {
         #[test]
         fn finds_dxvk() {
             let prefix = Prefix::new("find");
-            assert!(!has_dxvk(&prefix.0));
-            prefix.dll("system32", WINES, b"DXVK");
-            assert!(!has_dxvk(&prefix.0));
+            assert!(!prefix.has_dxvk());
+            prefix.dll("windows/system32", WINES, b"DXVK");
+            assert!(!prefix.has_dxvk());
             // Microsoft's, say.
-            prefix.dll("system32", b"", b"Direct3D");
-            assert!(!has_dxvk(&prefix.0));
-            prefix.dll("system32", b"", b"xDXVK: ");
-            assert!(has_dxvk(&prefix.0));
+            prefix.dll("windows/system32", b"", b"Direct3D");
+            assert!(!prefix.has_dxvk());
+            prefix.dll("windows/system32", b"", b"xDXVK: ");
+            assert!(prefix.has_dxvk());
             // The game can't load a 64-bit one.
-            prefix.dll("syswow64", WINES, b"");
-            assert!(!has_dxvk(&prefix.0));
-            prefix.dll("syswow64", b"", b"DXVK");
-            assert!(has_dxvk(&prefix.0));
+            prefix.dll("windows/syswow64", WINES, b"");
+            assert!(!prefix.has_dxvk());
+            prefix.dll("windows/syswow64", b"", b"DXVK");
+            assert!(prefix.has_dxvk());
+            // It can also be beside the game.
+            prefix.dll("windows/syswow64", WINES, b"");
+            prefix.dll("AC", b"", b"DXVK");
+            assert!(prefix.has_dxvk());
         }
 
         #[test]
@@ -211,10 +235,10 @@ mod overrides {
             let set = |order: &str| Some(format!("winmm=;d3d9={order}"));
             assert_eq!(prefix.choose(Graphics::Automatic, "winmm="), None);
             assert_eq!(prefix.choose(Graphics::Wine, "winmm="), set("b"));
-            let error = choose(Graphics::Dxvk, "", &prefix.0, GAME).unwrap_err();
+            let error = choose(Graphics::Dxvk, "", &prefix.0, Path::new(CLIENT)).unwrap_err();
             assert!(error.to_string().contains("DXVK isn't installed"));
 
-            prefix.dll("system32", b"", b"DXVK");
+            prefix.dll("windows/system32", b"", b"DXVK");
             assert_eq!(prefix.choose(Graphics::Automatic, "winmm="), set("n,b"));
             assert_eq!(prefix.choose(Graphics::Dxvk, "winmm="), set("n,b"));
             assert_eq!(prefix.choose(Graphics::Wine, "winmm="), set("b"));
@@ -249,7 +273,12 @@ mod overrides {
                 with_d3d9("d3d8,D3D9.dll=n;*d3d9=b;;winmm=", "n,b"),
                 "d3d8=n;winmm=;d3d9=n,b"
             );
+            assert_eq!(
+                with_d3d9("d3d8 d3d9\t winmm=b", "n,b"),
+                "d3d8,winmm=b;d3d9=n,b"
+            );
             assert!(in_variable("winmm=;d3d8,d3d9=n"));
+            assert!(in_variable("d3d8 d3d9=b"));
             assert!(!in_variable("winmm=d3d9;d3d8=n"));
         }
     }
