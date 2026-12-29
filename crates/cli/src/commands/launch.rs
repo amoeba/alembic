@@ -104,6 +104,7 @@ pub fn preset_launch(
             anyhow::anyhow!("No client selected. Use 'alembic config client select <index>'")
         })?;
 
+    let both = server_name.is_some() && account_name.is_some();
     if let (Some(server), Some(account)) = (&server_name, &account_name) {
         let identity = Identity::load()?;
         if identity.knows(server, account) {
@@ -114,7 +115,7 @@ pub fn preset_launch(
     // Get server (by name override or selected index)
     let server_info = if let Some(name) = server_name {
         SettingsManager::get(|s| s.servers.iter().find(|srv| srv.name == name).cloned())
-            .with_context(|| not_found("Server", &name))?
+            .with_context(|| not_found("Server", &name, both))?
     } else {
         SettingsManager::get(|s| s.get_selected_server().cloned()).ok_or_else(|| {
             anyhow::anyhow!("No server selected. Use 'alembic config server select <index>'")
@@ -129,7 +130,7 @@ pub fn preset_launch(
                 .find(|acc| acc.username == username)
                 .cloned()
         })
-        .with_context(|| not_found("Account", &username))?
+        .with_context(|| not_found("Account", &username, both))?
     } else {
         SettingsManager::get(|s| s.get_selected_account().cloned()).ok_or_else(|| {
             anyhow::anyhow!("No account selected. Use 'alembic config account select <index>'")
@@ -163,9 +164,14 @@ pub fn preset_launch(
     run_launcher(client_config, inject_config, server_info, account_info)
 }
 
-fn not_found(what: &str, name: &str) -> String {
+fn not_found(what: &str, name: &str, both: bool) -> String {
+    let advice = if both {
+        "create the account first: alembic account create <server> <name>"
+    } else {
+        "give both --server and --account"
+    };
     format!(
-        "{what} '{name}' not found in settings. If you play with your identity and no password, create the account first: alembic account create <server> <name>"
+        "{what} '{name}' not found in settings. If you play with your identity and no password, {advice}"
     )
 }
 

@@ -17,9 +17,12 @@ use asheron_rs::writers::{ACWritable, write_i32, write_string, write_string32l, 
 
 /// What the retail client calls its version.
 const CLIENT_VERSION: &str = "1802";
-/// How long to wait before sending something again, as packets get lost.
+/// How long to wait before sending the login again, as packets get lost. ACE ends logins that it
+/// gets twice, so this gives it time to answer.
+const REPEAT_LOGIN: Duration = Duration::from_secs(5);
+/// How long to wait with the other packet, which ACE ignores if it gets that twice.
 const REPEAT: Duration = Duration::from_secs(1);
-const PATIENCE: Duration = Duration::from_secs(15);
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a server's packet means for us.
 #[derive(Debug, PartialEq)]
@@ -61,7 +64,12 @@ fn ask_for(host: &str, port: u16, account: &str, ticket: &str, patience: Duratio
     let mut buffer = [0; 2048];
     while Instant::now() < end {
         socket.send_to(&packet, to)?;
-        let repeat = Instant::now() + REPEAT;
+        let wait = if to == login_port {
+            REPEAT_LOGIN
+        } else {
+            REPEAT
+        };
+        let repeat = Instant::now() + wait.min(patience);
         while let Some(left) = repeat.checked_duration_since(Instant::now()) {
             socket.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
             // On Windows, this also fails if nobody listens there.
@@ -198,8 +206,8 @@ mod tests {
         }
     }
 
-    /// Ask a server that answers with `last` in the end. It ignores the first of everything, as
-    /// if it got lost.
+    /// Ask a server that answers with `last` in the end. It takes its time with the login, and the
+    /// first packet to its other port gets lost.
     fn ask_server(last: Vec<u8>) -> Result<()> {
         let welcome = read(&last) == Some(Answer::Welcome);
         let (login, world, port) = server();
@@ -207,15 +215,21 @@ mod tests {
             let mut buffer = [0; 2048];
             let mut receive = |socket: &UdpSocket| {
                 socket.set_read_timeout(Some(PATIENCE)).unwrap();
-                let first = socket.recv_from(&mut buffer).unwrap();
-                let first = (buffer[..first.0].to_vec(), first.1);
                 let (length, from) = socket.recv_from(&mut buffer).unwrap();
-                assert_eq!((buffer[..length].to_vec(), from), first);
-                first
+                (buffer[..length].to_vec(), from)
             };
             let (request, from) = receive(&login);
+            std::thread::sleep(2 * REPEAT);
+            login.set_nonblocking(true).unwrap();
+            assert!(
+                login.recv_from(&mut [0; 2048]).is_err(),
+                "it was sent again"
+            );
+            login.set_nonblocking(false).unwrap();
             login.send_to(&connect_request(77), from).unwrap();
+            let lost = receive(&world);
             let (response, from) = receive(&world);
+            assert_eq!((&response, from), (&lost.0, lost.1));
             assert_eq!(
                 response,
                 build_packet(PacketHeaderFlags::CONNECT_RESPONSE, 0, &77u64.to_le_bytes())
