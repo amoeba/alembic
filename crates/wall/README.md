@@ -163,7 +163,7 @@ The maps are drawn from `client_cell_1.dat` and `client_portal.dat`, in the fold
 ## How it works
 
 - **Launching:** `cork launch --multi` opens the DAT files read-only and skips the client's check for another running client. The check is only patched in the final (2016) `acclient.exe`.
-- **Video:** ScreenCaptureKit, XComposite on Linux or Windows.Graphics.Capture captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU. It takes at most 60 frames a second from a client, even on faster displays.
+- **Video:** ScreenCaptureKit, XComposite on Linux or Windows.Graphics.Capture captures each client's window, even behind other windows, and gpui draws the frames without copying them off the GPU. It takes at most 60 frames a second from a client, even on faster displays. While no client is being played, it redraws for new frames at most 20 times a second, so that many clients don't redraw the window many times as often.
 - **Input:** `cork relay` runs in the same Wine prefix and sends clients window messages, which is where the client gets all of its mouse and keyboard input. Clients don't need to be focused, and nothing is injected for this.
   The status bar shows whether the relay is connected. If it stops, clients keep running but the launcher can't see or control them. It's started again by itself, unless it never got going or stopped within 10 seconds. Then **Restart** in the status bar tries again.
 - **Characters:** `cork relay` reads each client's character list and current screen from its memory, for the final (2016) `acclient.exe` only.
