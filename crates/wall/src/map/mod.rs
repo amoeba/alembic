@@ -90,7 +90,7 @@ fn folder_of(client: &ClientConfigType) -> Result<PathBuf> {
 }
 
 /// Where a client in a Wine prefix is, whichever drive it's on.
-fn in_prefix(prefix: &Path, path: &Path) -> Result<PathBuf> {
+pub fn in_prefix(prefix: &Path, path: &Path) -> Result<PathBuf> {
     let text = path.to_string_lossy().replace('\\', "/");
     let (drive, rest) = text
         .split_once(":/")
@@ -105,7 +105,7 @@ fn in_prefix(prefix: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 /// A file or folder by its name, in which capitals don't matter to Wine and Windows.
-fn in_folder(folder: &Path, name: &str) -> PathBuf {
+pub fn in_folder(folder: &Path, name: &str) -> PathBuf {
     let exact = folder.join(name);
     if exact.exists() {
         return exact;

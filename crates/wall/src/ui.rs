@@ -1,6 +1,8 @@
 //! Colours and controls that more than one window uses.
 
-use gpui::{Div, ElementId, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    AnyView, App, Context, Div, ElementId, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb,
+};
 
 pub const TEXT: u32 = 0xe6e8ec;
 pub const MUTED: u32 = 0x8b919c;
@@ -55,4 +57,30 @@ fn colored_button(id: SharedString, label: SharedString, color: u32, hover: u32)
         // gpui panics if this is set again.
         .hover(move |button| button.bg(rgb(hover)))
         .child(label)
+}
+
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            // Clear of the pointer.
+            .ml_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(RAISED))
+            .shadow_lg()
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+    }
+}
+
+/// What to say when the pointer rests on something, for `tooltip`.
+pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
 }

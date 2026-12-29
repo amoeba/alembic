@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::unbounded;
-use gpui::{Context, Image, ImageFormat, ObjectFit, RenderImage, SharedString, div, img, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, Image, ImageFormat, ObjectFit, RenderImage, div, img, prelude::*, px, rgb};
 use identity::Identity;
 use identity::sign_in::{DEFAULT_SITE, SignIn};
 use libalembic::characters::AccountKey;
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::Wall;
 use crate::config::Config;
 use crate::context_menu::Target;
-use crate::ui::{ACCENT, BORDER, HOVER, MUTED, RAISED};
+use crate::ui::{ACCENT, HOVER, RAISED, tooltip};
 
 /// How often to look whether the command line changed something.
 const LOOK: Duration = Duration::from_secs(2);
@@ -491,90 +491,63 @@ impl Wall {
     pub fn profile(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let profile = &self.config.read(cx).profile;
         let signed_in = profile.identity.signed_in.as_ref();
-        let (name, detail) = match signed_in {
-            _ if profile.is_signing_in() => ("Signing in…".into(), "Go to your browser".into()),
+        let signing_in = profile.is_signing_in();
+        let is_signed_in = signed_in.is_some();
+        // The picture doesn't say who this is, so the tooltip does.
+        let tip = match signed_in {
+            _ if signing_in => "Signing in  ·  Go to your browser".into(),
             Some(signed_in) => {
-                let detail = match profile.identity.accounts().count() {
+                let accounts = match profile.identity.accounts().count() {
                     0 => "No accounts yet".into(),
                     1 => "1 account".into(),
                     n => format!("{n} accounts"),
                 };
-                (signed_in.name().to_string(), detail)
+                format!("{}  ·  {accounts}", signed_in.name())
             }
-            None => ("Sign In".into(), "Play without passwords".into()),
+            None => "Sign in to play without passwords".to_string(),
         };
-        let signing_in = profile.is_signing_in();
-        let is_signed_in = signed_in.is_some();
         let picture = profile.picture.as_ref().filter(|_| is_signed_in);
         let picture = picture.and_then(|(_, picture)| picture.clone());
-        let initial = signed_in.and_then(|_| name.chars().next());
-        let initial = initial.map_or("?".into(), |c| c.to_uppercase().to_string());
+        let initial = signed_in.and_then(|it| it.name().chars().next());
+        let initial = match initial {
+            _ if signing_in => "…".into(),
+            Some(c) => c.to_uppercase().to_string(),
+            None => "?".into(),
+        };
 
         div()
             .id("profile")
             .debug_selector(|| "profile".into())
             .flex_none()
-            .mx_2()
-            .mb_2()
-            .p_2()
+            .size(px(36.0))
+            .rounded_full()
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(RAISED))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(32.0))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(if is_signed_in { ACCENT } else { BORDER }))
-                    .map(|circle| match picture {
-                        Some(picture) => circle.child(
-                            img(picture)
-                                .size_full()
-                                .rounded_full()
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                        None => circle.child(initial),
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(name))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(SharedString::from(detail)),
-                    ),
-            )
-            .map(|card| {
-                if signing_in {
-                    return card.child(crate::ui::button("cancel-sign-in", "Cancel").on_click(
-                        cx.listener(|wall, _, _, cx| {
-                            wall.config.update(cx, |config, cx| config.cancel_sign_in(cx));
-                        }),
-                    ));
-                }
-                card.cursor_pointer()
-                    .hover(|card| card.bg(rgb(HOVER)))
-                    .on_click(cx.listener(move |wall, event: &gpui::ClickEvent, _, cx| {
-                        if is_signed_in {
-                            wall.open_menu(Target::Profile, event.position(), cx);
-                        } else {
-                            wall.config.update(cx, |config, cx| config.sign_in(cx));
-                        }
-                    }))
+            .justify_center()
+            .cursor_pointer()
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(rgb(if is_signed_in { ACCENT } else { RAISED }))
+            // For where there's no picture to cover it.
+            .hover(|avatar| avatar.bg(rgb(HOVER)))
+            .map(|avatar| match picture {
+                Some(picture) => avatar.child(
+                    img(picture)
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                ),
+                None => avatar.child(initial),
             })
+            .tooltip(tooltip(tip))
+            .on_click(cx.listener(move |wall, event: &gpui::ClickEvent, _, cx| {
+                // While signing in, the menu is how to give up.
+                if is_signed_in || signing_in {
+                    wall.open_menu(Target::Profile, event.position(), cx);
+                } else {
+                    wall.config.update(cx, |config, cx| config.sign_in(cx));
+                }
+            }))
     }
 }
 

@@ -211,7 +211,7 @@ impl Wall {
                     div()
                         .debug_selector(move || format!("vital-bars-{pid}"))
                         .flex_1()
-                        .min_w(px(350.0))
+                        .min_w(px(320.0))
                         .max_w(px(480.0))
                         .flex()
                         .gap_4()

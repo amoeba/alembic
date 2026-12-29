@@ -1,8 +1,8 @@
 //! Windows capture backend.
 //!
 //! Windows.Graphics.Capture hands us each frame of a client's window as a Direct3D 11
-//! texture, even while it's behind other windows. We copy that into a texture shared with
-//! a wgpu/Direct3D 12 device, and a compute pass copies the client area of it into an
+//! texture, even while it's behind other windows. We copy the client area of that into a
+//! texture shared with a wgpu/Direct3D 12 device, and a compute pass scales it into an
 //! `xgpui-gpu-interop` slot that gpui composites as the tile. No CPU readback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +23,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11Device1, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
-    ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext,
+    ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
@@ -219,7 +219,7 @@ impl Turns {
     }
 }
 
-/// A copy of the window's last frame that both versions of Direct3D can use.
+/// A copy of the client area in the window's last frame that both versions of Direct3D can use.
 struct Shared {
     d3d11: ID3D11Texture2D,
     view: wgpu::TextureView,
@@ -397,16 +397,16 @@ struct Bound {
     target: WgpuSurfaceTarget,
     crop: wgpu::Buffer,
     slot_size: (u32, u32),
-    /// What this was made for: the frame's size, the client area in it, and whether the
-    /// client is being played.
-    made_for: ((u32, u32), Area, bool),
+    /// What this was made for: the client area's size, and whether the client is being
+    /// played.
+    made_for: ((u32, u32), bool),
     /// Whether the UI has this one's surface, with a frame in it.
     shown: bool,
 }
 
 impl Bound {
-    fn new(engine: &Engine, frame: (u32, u32), area: Area, playing: bool) -> Result<Self> {
-        let (width, height) = area.size;
+    fn new(engine: &Engine, size: (u32, u32), playing: bool) -> Result<Self> {
+        let (width, height) = size;
         let slot = super::output_size((width.into(), height.into()), playing);
         let slot = (slot.0 as u32, slot.1 as u32);
         let target = WgpuSurfaceTarget::new(
@@ -419,12 +419,13 @@ impl Bound {
             &engine.device,
             &engine.queue,
         )?;
-        let crop = Crop::new(frame, area.origin, area.size, slot);
+        // All of it, as only the client area was copied.
+        let crop = Crop::new(size, (0, 0), size, slot);
         Ok(Self {
             target,
             crop: crop.upload(&engine.device, &engine.queue),
             slot_size: slot,
-            made_for: (frame, area, playing),
+            made_for: (size, playing),
             shown: false,
         })
     }
@@ -447,6 +448,8 @@ pub(super) fn capture_loop(
     let mut turns = Turns::new(engine)?;
     let copy = CopyPipeline::new(&engine.device);
     let mut shared: Option<Shared> = None;
+    // The client area that's in `shared`.
+    let mut copied: Option<Area> = None;
     let mut bound: Option<Bound> = None;
     // What was bound before, whose last frame stays up until there's a new one.
     let mut replaced: Option<Bound> = None;
@@ -461,34 +464,48 @@ pub(super) fn capture_loop(
         if let Some(frame) = &frame {
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-            let size = (session.size.Width as u32, session.size.Height as u32);
-            if shared.as_ref().is_none_or(|shared| shared.size != size) {
-                shared = Some(Shared::new(engine, size)?);
-                // The game may bring its window to the front when it resizes it.
-                put_behind_us(window);
-            }
-            let shared = shared.as_ref().unwrap();
-            unsafe {
-                // Not while the last frame is still being read.
-                engine.context.Wait(&turns.theirs, turns.last)?;
-                engine.context.CopyResource(&shared.d3d11, &texture);
-                turns.last += 1;
-                engine.context.Signal(&turns.theirs, turns.last)?;
-                engine.context.Flush();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            let whole = (desc.Width, desc.Height);
+            // Without an area inside this frame, the last picture is kept.
+            if let Some(area) = Area::inside(client_area(window), copied, whole) {
+                if shared
+                    .as_ref()
+                    .is_none_or(|shared| shared.size != area.size)
+                {
+                    shared = Some(Shared::new(engine, area.size)?);
+                    // The game may bring its window to the front when it resizes it.
+                    put_behind_us(window);
+                }
+                let shared = shared.as_ref().unwrap();
+                unsafe {
+                    // Not while the last frame is still being read.
+                    engine.context.Wait(&turns.theirs, turns.last)?;
+                    engine.context.CopySubresourceRegion(
+                        &shared.d3d11,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &texture,
+                        0,
+                        Some(&area.region()),
+                    );
+                    turns.last += 1;
+                    engine.context.Signal(&turns.theirs, turns.last)?;
+                    engine.context.Flush();
+                }
+                copied = Some(area);
             }
         }
         let Some(shared) = &shared else {
             continue;
         };
         // Going to or from being played changes the size we show even an old frame at.
-        let area = client_area(window).filter(|area| area.fits(shared.size));
+        let make_for = (shared.size, playing);
         let current = bound.as_ref().map(|bound| bound.made_for);
-        let Some(area) = area.or(current.map(|(_, area, _)| area)) else {
-            continue;
-        };
-        let make_for = (shared.size, area, playing);
         if current != Some(make_for) {
-            let old = bound.replace(Bound::new(engine, shared.size, area, playing)?);
+            let old = bound.replace(Bound::new(engine, shared.size, playing)?);
             if old.as_ref().is_some_and(|old| old.shown) {
                 replaced = old;
             }
@@ -556,6 +573,26 @@ struct Area {
 }
 
 impl Area {
+    /// The one to copy from a frame of this size: `now`, or else `last`, if it's inside.
+    /// Direct3D 11 mustn't be asked for anything outside.
+    fn inside(now: Option<Self>, last: Option<Self>, frame: (u32, u32)) -> Option<Self> {
+        let fits = |area: &Self| area.fits(frame);
+        now.filter(fits).or(last.filter(fits))
+    }
+
+    /// Where to copy from. Only for an area that fits its frame.
+    fn region(&self) -> D3D11_BOX {
+        let (left, top) = (self.origin.0 as u32, self.origin.1 as u32);
+        D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + self.size.0,
+            bottom: top + self.size.1,
+            back: 1,
+        }
+    }
+
     /// Whether it's inside a frame of this size. It isn't for a moment when resizing.
     fn fits(&self, frame: (u32, u32)) -> bool {
         let fits = |start: i32, length: u32, whole: u32| {
@@ -665,5 +702,32 @@ mod tests {
             }
             .fits((816, 639))
         );
+    }
+
+    #[test]
+    fn keeps_the_last_client_area_when_the_new_one_is_outside_the_frame() {
+        let area = |size| Area {
+            origin: (8, 31),
+            size,
+        };
+        let (old, new) = (area((800, 600)), area((1024, 768)));
+        let frame = (1040, 807);
+        assert_eq!(Area::inside(Some(new), Some(old), frame), Some(new));
+        assert_eq!(Area::inside(None, Some(old), frame), Some(old));
+        assert_eq!(Area::inside(Some(new), Some(old), (816, 639)), Some(old));
+        assert_eq!(Area::inside(Some(new), Some(old), (160, 28)), None);
+        assert_eq!(Area::inside(None, None, frame), None);
+    }
+
+    #[test]
+    fn copies_just_the_client_area() {
+        let region = Area {
+            origin: (8, 31),
+            size: (800, 600),
+        }
+        .region();
+        assert_eq!((region.left, region.right), (8, 808));
+        assert_eq!((region.top, region.bottom), (31, 631));
+        assert_eq!((region.front, region.back), (0, 1));
     }
 }
