@@ -12,6 +12,10 @@ use crate::{
     settings::{ClientConfigType, ServerInfo},
 };
 
+/// CREATE_NO_WINDOW in the Windows API.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// A game client to launch. For any program that launches one: it prints nothing, and
 /// says whether it worked.
 pub struct Launch<'a> {
@@ -40,6 +44,12 @@ impl Launch<'_> {
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output.try_clone()?);
+        // Nobody would read what this makes Wine print, which can include the password.
+        #[cfg(not(windows))]
+        command.env("WINEDEBUG", "-all");
+        // Or programs without a console would open one for cork.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         // So that Ctrl-C doesn't take the client with it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -119,7 +129,11 @@ mod tests {
         let client = ClientConfigType::Wine(WineClientConfig {
             name: "Test".into(),
             client_path: r"C:\AC\acclient.exe".into(),
-            launch_command: LaunchCommand::new("sh").arg("-c").arg(script).arg("sh"),
+            launch_command: LaunchCommand::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .env("WINEDEBUG", "+process"),
             dlls: vec![],
             selected_dll: None,
         });
@@ -168,6 +182,12 @@ mod tests {
         };
         let script = check(r"--password abc --dll C:\Inject.dll --function DecalStartup");
         start(&script, Login::Password("abc"), Some(&dll)).unwrap();
+    }
+
+    #[test]
+    fn keeps_wine_from_printing_the_command_line() {
+        let script = r#"[ "$WINEDEBUG" = -all ] && echo PID 1"#;
+        start(script, Login::Ticket("abc"), None).unwrap();
     }
 
     #[test]
