@@ -90,6 +90,9 @@ enum Commands {
         #[arg(long, allow_hyphen_values = true)]
         account: Option<String>,
     },
+
+    /// Sign in on a website in place of using a password, and launch the selected client
+    SignIn(commands::sign_in::SignInArgs),
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -573,6 +576,8 @@ fn main() -> anyhow::Result<()> {
             env_vars,
         ),
         Commands::Launch { server, account } => commands::launch::preset_launch(server, account),
+
+        Commands::SignIn(args) => commands::sign_in::sign_in(args),
         Commands::Inject => commands::inject::inject(),
     }
 }
