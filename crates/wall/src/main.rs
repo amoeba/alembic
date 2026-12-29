@@ -1687,6 +1687,14 @@ mod tests {
     /// A window playing client 1 with W held down, and what it has told the backend
     /// since.
     fn walking(cx: &mut TestAppContext) -> (Entity<Wall>, Log, &mut VisualTestContext) {
+        walking_with(unbounded().1, cx)
+    }
+
+    /// Like `walking`, but hearing these events.
+    fn walking_with(
+        events: UnboundedReceiver<Event>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Wall>, Log, &mut VisualTestContext) {
         cx.update(|cx| fake::config(true).share(cx));
         let log = Log::default();
         let (sent, configured, reconnected) = (log.clone(), log.clone(), log.clone());
@@ -1702,7 +1710,6 @@ mod tests {
         };
         let list = View::default();
         let (wall, cx) = cx.add_window_view(|window, cx| {
-            let events = unbounded().1;
             Wall::new(list, backend, Frames::default(), events, None, window, cx)
         });
         cx.update(|window, _| window.activate_window());
@@ -1714,6 +1721,50 @@ mod tests {
         });
         log.borrow_mut().clear();
         (wall, log, cx)
+    }
+
+    #[gpui::test]
+    fn only_frames_on_the_wall_wait_to_be_drawn(cx: &mut TestAppContext) {
+        let (sender, events) = unbounded();
+        let (wall, _, cx) = walking_with(events, cx);
+        let redraws = Rc::new(std::cell::Cell::new(0));
+        cx.update(|_, cx| {
+            let redraws = redraws.clone();
+            cx.observe(&wall, move |_, _| redraws.set(redraws.get() + 1)).detach();
+        });
+        // How many redraws this asks for, without time passing.
+        let send = |event, cx: &mut VisualTestContext| {
+            let before = redraws.get();
+            sender.unbounded_send(event).unwrap();
+            cx.run_until_parked();
+            redraws.get() - before
+        };
+        // The first also tells the config about the client.
+        send(Event::Frame, cx);
+
+        // Client 1 is being played.
+        assert_eq!(send(Event::Frame, cx), 1);
+        assert_eq!(send(Event::Frame, cx), 1);
+
+        wall.update(cx, |wall, _| {
+            wall.play(None);
+            wall.end_zoom();
+        });
+        assert_eq!(send(Event::Frame, cx), 1);
+        assert_eq!(send(Event::Frame, cx), 0);
+        assert_eq!(send(Event::Resized(1, (800.0, 600.0)), cx), 1);
+        // Which drew the frame, so there's nothing left to draw.
+        let before = redraws.get();
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), before);
+
+        assert_eq!(send(Event::Frame, cx), 1);
+        assert_eq!(send(Event::Frame, cx), 0);
+        let before = redraws.get();
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), before + 1);
     }
 
     #[gpui::test]
