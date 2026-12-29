@@ -4,7 +4,7 @@ Some servers let you log in with an identity that you already have, such as a Bl
 A website signs you in, and gives Alembic a login ticket that works once:
 
 ```bash
-alembic sign-in https://ac.treestats.net --server localhost --account me
+alembic account login https://ac.treestats.net --server localhost --account me
 ```
 
 This opens your browser, waits until you've signed in there, and launches the client that's

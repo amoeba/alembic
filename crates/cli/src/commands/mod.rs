@@ -3,8 +3,8 @@ pub mod client;
 pub mod dll;
 pub mod inject;
 pub mod launch;
+pub mod login;
 #[cfg(not(target_os = "windows"))]
 pub mod running;
 pub mod scan;
 pub mod server;
-pub mod sign_in;

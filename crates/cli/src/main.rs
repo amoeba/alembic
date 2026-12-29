@@ -91,8 +91,17 @@ enum Commands {
         account: Option<String>,
     },
 
+    /// Use an account without its password
+    Account {
+        #[command(subcommand)]
+        command: LoginCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum LoginCommands {
     /// Sign in on a website in place of using a password, and launch the selected client
-    SignIn(commands::sign_in::SignInArgs),
+    Login(commands::login::LoginArgs),
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -577,7 +586,9 @@ fn main() -> anyhow::Result<()> {
         ),
         Commands::Launch { server, account } => commands::launch::preset_launch(server, account),
 
-        Commands::SignIn(args) => commands::sign_in::sign_in(args),
+        Commands::Account { command } => match command {
+            LoginCommands::Login(args) => commands::login::login(args),
+        },
         Commands::Inject => commands::inject::inject(),
     }
 }
@@ -585,6 +596,12 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logging_in_belongs_to_accounts() {
+        let login = "alembic account login https://ac.example.org --server here --account -me";
+        assert!(Cli::try_parse_from(login.split(' ')).is_ok());
+    }
 
     #[test]
     fn login_details_can_start_with_a_dash() {
