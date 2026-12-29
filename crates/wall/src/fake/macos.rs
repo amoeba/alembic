@@ -228,7 +228,7 @@ impl World {
                 Command::Launch(accounts) => {
                     for (i, start) in accounts.into_iter().enumerate() {
                         let due = Instant::now() + LAUNCH_TIME * (i as u32 + 1);
-                        self.starting.push((due, start.key()));
+                        self.starting.push((due, start.key.clone()));
                     }
                 }
             }

@@ -11,6 +11,7 @@ use futures::channel::mpsc::unbounded;
 use gpui::{Context, Image, ImageFormat, ObjectFit, RenderImage, SharedString, div, img, prelude::*, px, rgb};
 use identity::Identity;
 use identity::sign_in::{DEFAULT_SITE, SignIn};
+use libalembic::characters::AccountKey;
 use libalembic::settings::{Account, ServerInfo};
 use serde::Deserialize;
 
@@ -182,6 +183,9 @@ pub struct Listed {
     pub accounts: Vec<Account>,
     /// For each account that logs in with a ticket, what the website calls its server.
     pub tickets: Vec<Option<String>>,
+    /// What identifies each account, unless its server doesn't exist. This stays the same while a
+    /// client runs, even if they sign out or a server moves.
+    pub keys: Vec<Option<AccountKey>>,
 }
 
 impl Config {
@@ -197,6 +201,8 @@ impl Config {
             }
         }
         let mut tickets = vec![None; accounts.len()];
+        let key = |it: &Account| Some(AccountKey::new(servers.get(it.server_index)?, it));
+        let mut keys: Vec<_> = accounts.iter().map(key).collect();
         for account in self.profile.identity.accounts() {
             let place = account.place();
             let server = ServerInfo {
@@ -225,11 +231,18 @@ impl Config {
                 password: String::new(),
             });
             tickets.push(ticket);
+            // Its server's address can change at any time.
+            keys.push(Some(AccountKey {
+                hostname: account.server.clone(),
+                port: "ticket".into(),
+                username: account.account.clone(),
+            }));
         }
         Listed {
             servers,
             accounts,
             tickets,
+            keys,
         }
     }
 
@@ -623,6 +636,24 @@ mod tests {
             assert!(wall.may_have_client(bob));
             wall.handle(crate::Event::Launched(7, key));
             assert!(wall.launching.is_empty() && wall.may_have_client(bob));
+        });
+    }
+
+    #[gpui::test]
+    fn clients_stay_with_their_account_when_the_player_signs_out(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        // This one has a password too.
+        fake.create_account("fake", "Fake 1").unwrap();
+        let (wall, _, cx) = open(fake, cx);
+        wall.update(cx, |wall, cx| {
+            assert!(wall.tickets[0].is_some());
+            let key = wall.key(0).unwrap();
+            wall.handle(crate::Event::Launched(7, key));
+            wall.config.update(cx, |config, cx| config.sign_out(cx));
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.tickets[0].is_none() && wall.may_have_client(0));
         });
     }
 

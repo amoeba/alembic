@@ -303,9 +303,9 @@ pub fn launch(
                 Ok(pid) => {
                     #[cfg(target_os = "linux")]
                     crate::stacking::lower_when_open(pid);
-                    Event::Launched(pid, start.key())
+                    Event::Launched(pid, start.key.clone())
                 }
-                Err(error) => Event::LaunchFailed(start.key(), format!("{error:#}")),
+                Err(error) => Event::LaunchFailed(start.key.clone(), format!("{error:#}")),
             };
             live.send(&events, event);
         }
@@ -318,7 +318,7 @@ fn launch_one(
     #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] graphics: Graphics,
     start: &Start,
 ) -> Result<u32> {
-    let Start { server, account, ticket } = start;
+    let Start { server, account, ticket, .. } = start;
     let mut command = cork_command(client)?;
     #[cfg(target_os = "linux")]
     if let ClientConfigType::Wine(client) = client

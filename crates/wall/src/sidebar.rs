@@ -12,7 +12,7 @@ use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{LaunchOptions, key};
+use crate::backend::LaunchOptions;
 use crate::context_menu::Target;
 use crate::graphics::Graphics;
 use crate::platform::SETTINGS_KEYS;
@@ -281,9 +281,7 @@ impl Wall {
 
     /// What identifies an account, unless its server doesn't exist.
     pub fn key(&self, i: usize) -> Option<AccountKey> {
-        let account = self.accounts.get(i)?;
-        let server = self.servers.get(account.server_index)?;
-        Some(key(server, account, self.tickets[i].as_deref()))
+        self.keys.get(i)?.clone()
     }
 
     /// Whether this account could have a client, as a second one would take its login. Until

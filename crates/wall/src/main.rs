@@ -292,6 +292,8 @@ struct Wall {
     accounts: Vec<Account>,
     /// For each account that logs in with a ticket, what the website calls its server.
     tickets: Vec<Option<String>>,
+    /// What identifies each account, unless its server doesn't exist.
+    keys: Vec<Option<AccountKey>>,
     /// Indices of accounts ticked for launch.
     ticked: HashSet<usize>,
     /// Accounts whose clients are still to be launched, which happens one at a time.
@@ -463,6 +465,7 @@ impl Wall {
             servers: Vec::new(),
             accounts: Vec::new(),
             tickets: Vec::new(),
+            keys: Vec::new(),
             ticked: HashSet::new(),
             launching: HashSet::new(),
             view: list,
@@ -518,6 +521,7 @@ impl Wall {
         let config = self.config.read(cx);
         let listed = config.listed();
         self.tickets = listed.tickets;
+        self.keys = listed.keys;
         if self.servers != listed.servers || self.accounts != listed.accounts {
             self.servers = listed.servers;
             self.accounts = listed.accounts;
@@ -953,14 +957,14 @@ impl Wall {
                 self.error = Some(format!("{} is already starting or running", account.username).into());
                 continue;
             }
-            if let Some(server) = self.servers.get(account.server_index) {
-                let start = Start {
+            if let (Some(server), Some(key)) = (self.servers.get(account.server_index), self.key(i)) {
+                self.launching.insert(key.clone());
+                accounts.push(Start {
                     server: server.clone(),
                     account,
                     ticket: self.tickets[i].clone(),
-                };
-                self.launching.insert(start.key());
-                accounts.push(start);
+                    key,
+                });
             } else {
                 let error = format!("{}: its server doesn't exist", account.username);
                 eprintln!("{error}");

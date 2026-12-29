@@ -8,7 +8,6 @@ use std::sync::mpsc;
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::{AccountKey, Character, ClientState, Screen};
 use libalembic::link::{Report, Status, Vital};
-use libalembic::settings::ServerInfo;
 
 use super::{places, settings};
 use crate::Event;
@@ -40,7 +39,12 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
                 _ => (&servers[0], format!("Fake {i}")),
             };
             next_pid += 40;
-            announce(&frames, &events, next_pid, server, username);
+            let key = AccountKey {
+                hostname: server.hostname.clone(),
+                port: server.port.clone(),
+                username,
+            };
+            announce(&frames, &events, next_pid, key);
         }
         run(commands, frames, events, next_pid);
     });
@@ -70,14 +74,9 @@ fn announce(
     frames: &Frames,
     events: &UnboundedSender<Event>,
     pid: u32,
-    server: &ServerInfo,
-    username: String,
+    key: AccountKey,
 ) {
-    let key = AccountKey {
-        hostname: server.hostname.clone(),
-        port: server.port.clone(),
-        username: username.clone(),
-    };
+    let username = key.username.clone();
     frames.lock().unwrap().insert(pid, Captured::blank(WORLD_SIZE));
     let _ = events.unbounded_send(Event::Launched(pid, key));
     let _ = events.unbounded_send(Event::Appeared(pid));
@@ -123,7 +122,6 @@ fn run(
     events: UnboundedSender<Event>,
     mut next_pid: u32,
 ) {
-    let (servers, _) = settings();
     let log = std::env::var_os("WALL_LOG").is_some();
     while let Ok(command) = commands.recv() {
         match command {
@@ -145,13 +143,9 @@ fn run(
                 }
             }
             Command::Launch(accounts) => {
-                for Start { server, account, .. } in accounts {
+                for start in accounts {
                     next_pid += 40;
-                    let server = servers
-                        .iter()
-                        .find(|s| s.hostname == server.hostname && s.port == server.port)
-                        .unwrap_or(&server);
-                    announce(&frames, &events, next_pid, server, account.username);
+                    announce(&frames, &events, next_pid, start.key);
                 }
             }
         }

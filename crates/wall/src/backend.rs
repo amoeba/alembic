@@ -26,19 +26,6 @@ pub struct LaunchOptions {
     pub graphics: Graphics,
 }
 
-/// What identifies an account. `ticket` is as in `Start`. If there is one, the server's address
-/// doesn't count, since that can change at any time.
-pub fn key(server: &ServerInfo, account: &Account, ticket: Option<&str>) -> AccountKey {
-    match ticket {
-        None => AccountKey::new(server, account),
-        Some(site_server) => AccountKey {
-            hostname: site_server.into(),
-            port: "ticket".into(),
-            username: account.username.clone(),
-        },
-    }
-}
-
 /// An account to launch a client for.
 #[derive(Clone, Debug)]
 pub struct Start {
@@ -47,12 +34,8 @@ pub struct Start {
     /// What the website where the player signed in calls the server, if this account needs a
     /// login ticket from there instead of a password.
     pub ticket: Option<String>,
-}
-
-impl Start {
-    pub fn key(&self) -> AccountKey {
-        key(&self.server, &self.account, self.ticket.as_deref())
-    }
+    /// What identifies it.
+    pub key: AccountKey,
 }
 
 pub type Send = Box<dyn Fn(Message)>;
@@ -173,7 +156,7 @@ impl Backend {
                     let Some(client) = current.client.clone() else {
                         for start in &accounts {
                             let error = "choose a game client in Settings first".into();
-                            let key = start.key();
+                            let key = start.key.clone();
                             let _ = events.unbounded_send(Event::LaunchFailed(key, error));
                         }
                         return;

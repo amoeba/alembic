@@ -72,6 +72,7 @@ enum Loading<T> {
     Done(T),
 }
 
+const CREATING: &str = "Still creating your account. Give it a moment.";
 const LOOKING: &str = "Still looking for the game. Give it a moment.";
 
 pub struct Panes {
@@ -107,10 +108,13 @@ impl Panes {
         cx.observe(&config, |panes: &mut Self, config, cx| {
             let profile = &config.read(cx).profile;
             let (creating, failed) = (profile.creating, profile.problem.is_some());
-            if std::mem::replace(&mut panes.creating, creating) && !creating && !failed {
-                panes
-                    .identity_account
-                    .update(cx, |name, cx| name.set_text("", cx));
+            if std::mem::replace(&mut panes.creating, creating) && !creating {
+                panes.problem.take_if(|problem| *problem == CREATING);
+                if !failed {
+                    panes
+                        .identity_account
+                        .update(cx, |name, cx| name.set_text("", cx));
+                }
             }
             cx.notify();
         })
@@ -216,7 +220,7 @@ impl Panes {
             Pane::Accounts => {
                 let profile = &self.config.read(cx).profile;
                 if profile.creating {
-                    self.problem = Some("Still creating your account. Give it a moment.".into());
+                    self.problem = Some(CREATING.into());
                     cx.notify();
                     return false;
                 }
