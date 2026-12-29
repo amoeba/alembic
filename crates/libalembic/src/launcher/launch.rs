@@ -40,6 +40,12 @@ pub struct Launched {
 }
 
 impl Launch<'_> {
+    /// Find out what would keep [`Self::start`] from working, as far as that's clear without
+    /// trying. `start` does this too.
+    pub fn check(&self) -> Result<()> {
+        self.command().map(drop)
+    }
+
     /// Launch the client, and wait until it runs. That doesn't mean it has logged in. It
     /// keeps running when we exit.
     pub fn start(&self) -> Result<Launched> {
@@ -150,6 +156,16 @@ mod tests {
         login: Login,
         dll: Option<&InjectConfig>,
     ) -> Result<Launched> {
+        with_launch(prefix, script, login, dll, |launch| launch.start())
+    }
+
+    fn with_launch<T>(
+        prefix: Option<&Path>,
+        script: &str,
+        login: Login,
+        dll: Option<&InjectConfig>,
+        run: impl FnOnce(Launch) -> T,
+    ) -> T {
         let mut command = LaunchCommand::new("sh")
             .arg("-c")
             .arg(script)
@@ -165,7 +181,7 @@ mod tests {
             dlls: vec![],
             selected_dll: None,
         });
-        Launch {
+        run(Launch {
             cork: Path::new("/bin/cork.exe"),
             client: &client,
             server: &ServerInfo {
@@ -176,8 +192,7 @@ mod tests {
             account: "me",
             login,
             dll,
-        }
-        .start()
+        })
     }
 
     #[test]
@@ -250,14 +265,21 @@ mod tests {
             let login = Login::Ticket("abc");
             start_in(Some(prefix.path()), "echo PID 1", login, Some(&dll))
         };
+        let check = || {
+            let (login, script) = (Login::Ticket("abc"), "exit 1");
+            let check = |launch: Launch| launch.check();
+            with_launch(Some(prefix.path()), script, login, Some(&dll), check)
+        };
         let drive = prefix.path().join("drive_c");
         for file in ["AC/acclient.exe", "Inject.dll"] {
             let file = drive.join(file);
             let error = start().unwrap_err().to_string();
             assert!(error.contains(file.to_str().unwrap()), "{error}");
+            assert_eq!(check().unwrap_err().to_string(), error);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "").unwrap();
         }
+        check().unwrap();
         start().unwrap();
     }
 

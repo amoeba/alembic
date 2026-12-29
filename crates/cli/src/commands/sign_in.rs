@@ -76,6 +76,20 @@ pub fn sign_in(args: SignInArgs) -> Result<()> {
         s.get_client_selected_dll(index).cloned()
     });
     let site = parse_site(&args.site)?;
+    let launch = Launch {
+        cork: &cork,
+        client: &client,
+        // The website knows where the server is, and the rest is made up until then too.
+        server: &ServerInfo {
+            name: args.server.clone(),
+            hostname: "localhost".into(),
+            port: "9000".into(),
+        },
+        account: &args.account,
+        login: Login::Ticket("ticket"),
+        dll: dll.as_ref(),
+    };
+    launch.check()?;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Couldn't listen")?;
     let secret = Base64UrlUnpadded::encode_string(&rand::random::<[u8; 32]>());
@@ -100,8 +114,6 @@ pub fn sign_in(args: SignInArgs) -> Result<()> {
         traded.account, server.name
     );
     let launched = Launch {
-        cork: &cork,
-        client: &client,
         server: &ServerInfo {
             name: server.name,
             hostname: server.host,
@@ -109,7 +121,7 @@ pub fn sign_in(args: SignInArgs) -> Result<()> {
         },
         account: &traded.account,
         login: Login::Ticket(&traded.ticket),
-        dll: dll.as_ref(),
+        ..launch
     }
     .start()?;
     for warning in launched.warnings {
