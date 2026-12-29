@@ -1,7 +1,7 @@
-//! Launches a client for whoever signs in on a website, without a password.
+//! Signs the player in on a website, so that they need no password for servers that trust it.
 //!
 //! The website signs them in and sends the browser back to us with a code. We trade that and
-//! a secret of ours for a login ticket. So the code alone is useless. A browser on another
+//! a secret of ours for a session. So the code alone is useless. A browser on another
 //! computer shows the code instead, and the player types it here.
 
 use std::{
@@ -14,15 +14,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use clap::Args;
-use libalembic::{
-    command_line::Login,
-    cork::find_cork,
-    launcher::Launch,
-    settings::{ServerInfo, SettingsManager},
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
+
+use crate::commands::identity::{Identity, SignedIn, TIMEOUT};
 
 /// How long someone can take to sign in.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
@@ -31,14 +27,6 @@ const REQUEST_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
 pub struct LoginArgs {
-    /// The server to play on, such as server.treestats.net. The website lists them
-    pub server: String,
-
-    /// The account to play on, instead of the one named after your handle. If there's none with
-    /// this name, the server may make one
-    #[arg(long, allow_hyphen_values = true)]
-    pub account: Option<String>,
-
     /// The website to sign in at
     #[arg(long, default_value = "https://ac.treestats.net")]
     pub site: String,
@@ -51,17 +39,10 @@ pub struct LoginArgs {
 
 /// What the website gives us.
 #[derive(Debug, Deserialize)]
-struct Traded {
-    ticket: String,
-    account: String,
-    server: Server,
-}
-
-#[derive(Debug, Deserialize)]
-struct Server {
-    name: String,
-    host: String,
-    port: u16,
+struct Session {
+    session: String,
+    did: String,
+    handle: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -71,36 +52,14 @@ struct Trade<'a> {
 }
 
 pub fn login(args: LoginArgs) -> Result<()> {
-    // Find out what's missing before the player signs in.
-    let cork = find_cork()?;
-    let client = SettingsManager::get(|s| s.get_selected_client().cloned())
-        .context("No client selected. Use 'alembic config client select <index>'")?;
-    let dll = SettingsManager::get(|s| {
-        let index = s.selected_client?;
-        s.get_client_selected_dll(index).cloned()
-    });
     let site = parse_site(&args.site)?;
-    let launch = Launch {
-        cork: &cork,
-        client: &client,
-        // The website knows where the server is, and the rest is made up until then too.
-        server: &ServerInfo {
-            name: args.server.clone(),
-            hostname: "localhost".into(),
-            port: "9000".into(),
-        },
-        account: args.account.as_deref().unwrap_or("account"),
-        login: Login::Ticket("ticket"),
-        dll: dll.as_ref(),
-    };
-    launch.check()?;
+    // Find out if that's broken before the player signs in.
+    let mut identity = Identity::load()?;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Couldn't listen")?;
     let secret = Base64UrlUnpadded::encode_string(&rand::random::<[u8; 32]>());
     let page = page(
         &site,
-        &args.server,
-        args.account.as_deref(),
         listener.local_addr()?.port(),
         &secret,
         args.no_browser,
@@ -116,37 +75,33 @@ pub fn login(args: LoginArgs) -> Result<()> {
     }
 
     let typed = read_lines();
-    let traded = loop {
+    let session = loop {
         let code = wait_for_code(&listener, &typed, PATIENCE)?;
-        if let Some(traded) = trade(&site, &code, &secret)? {
-            break traded;
+        if let Some(session) = trade(&site, &code, &secret)? {
+            break session;
         }
         println!("That code is wrong or too old. Type it again, or open the address again:");
     };
-    let server = traded.server;
-    println!(
-        "Launching the client for {} on {}",
-        traded.account, server.name
-    );
-    let launched = Launch {
-        server: &ServerInfo {
-            name: server.name,
-            hostname: server.host,
-            port: server.port.to_string(),
-        },
-        account: &traded.account,
-        login: Login::Ticket(&traded.ticket),
-        ..launch
+    let new = SignedIn {
+        site,
+        session: session.session,
+        did: session.did,
+        handle: session.handle,
+    };
+    println!("Signed in as {}. Your accounts:", new.name());
+    println!("  alembic account list");
+    println!("To create one:");
+    println!("  alembic account create <server> <name>");
+    let old = identity.signed_in.replace(new);
+    identity.save()?;
+    if let Some(old) = old {
+        // It ends by itself if this doesn't work.
+        let _ = old.end();
     }
-    .start()?;
-    for warning in launched.warnings {
-        eprintln!("Warning: {warning}");
-    }
-    println!("Launched the client.");
     Ok(())
 }
 
-/// Tickets would be readable on the way without HTTPS.
+/// Sessions and tickets would be readable on the way without HTTPS.
 fn parse_site(site: &str) -> Result<Url> {
     let site = Url::parse(site).context("That's no address. It starts with https://")?;
     let is_here = matches!(site.host_str(), Some("localhost" | "127.0.0.1"));
@@ -157,23 +112,11 @@ fn parse_site(site: &str) -> Result<Url> {
     Ok(site)
 }
 
-/// Without an account, the website names it after whoever signs in.
 /// `elsewhere` says that the browser can't get back to us.
-fn page(
-    site: &Url,
-    server: &str,
-    account: Option<&str>,
-    port: u16,
-    secret: &str,
-    elsewhere: bool,
-) -> Result<Url> {
+fn page(site: &Url, port: u16, secret: &str, elsewhere: bool) -> Result<Url> {
     let challenge = Base64UrlUnpadded::encode_string(&Sha256::digest(secret));
     let mut page = site.join("/sign-in")?;
     let mut query = page.query_pairs_mut();
-    query.append_pair("server", server);
-    if let Some(account) = account {
-        query.append_pair("account", account);
-    }
     query
         .append_pair("port", &port.to_string())
         .append_pair("challenge", &challenge);
@@ -259,7 +202,7 @@ fn answer(mut stream: TcpStream) -> Result<Option<Answer>> {
     }
     let answer = parse(&String::from_utf8_lossy(&request));
     let (status, text) = match &answer {
-        Some(Answer::Code(_)) => ("200 OK", "You're signed in. The game starts by itself."),
+        Some(Answer::Code(_)) => ("200 OK", "You're signed in. Go back to the terminal."),
         Some(Answer::Error(_)) => ("200 OK", "You weren't signed in. Start again in alembic."),
         None => ("404 Not Found", "There's nothing here."),
     };
@@ -282,10 +225,10 @@ fn parse(request: &str) -> Option<Answer> {
 }
 
 /// Returns nothing if the code is wrong.
-fn trade(site: &Url, code: &str, secret: &str) -> Result<Option<Traded>> {
-    let mut answer = ureq::post(site.join("/ticket")?.as_str())
+fn trade(site: &Url, code: &str, secret: &str) -> Result<Option<Session>> {
+    let mut answer = ureq::post(site.join("/session")?.as_str())
         .config()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
         .build()
@@ -298,10 +241,10 @@ fn trade(site: &Url, code: &str, secret: &str) -> Result<Option<Traded>> {
     }
     ensure!(
         status.is_success(),
-        "{site} didn't give us a login ticket ({status}). Try again"
+        "{site} didn't sign us in ({status}). Try again"
     );
-    let traded = answer.body_mut().read_json();
-    traded
+    let session = answer.body_mut().read_json();
+    session
         .map(Some)
         .with_context(|| format!("Couldn't understand {site}"))
 }
@@ -370,14 +313,14 @@ mod tests {
     }
 
     #[test]
-    fn a_code_and_the_secret_get_a_ticket() {
+    fn a_code_and_the_secret_get_a_session() {
         let (listener, port) = listen();
         let site = parse_site(&format!("http://127.0.0.1:{port}")).unwrap();
         let service = std::thread::spawn(move || {
             [
                 (
                     "200 OK",
-                    r#"{"ticket": "abc", "account": "Bob", "server": {"id": "a", "name": "A", "host": "a.example.org", "port": 9000}}"#,
+r#"{"session": "abc", "did": "did:web:bob", "handle": null}"#,
                 ),
                 ("400 Bad Request", r#"{"error": "no"}"#),
             ]
@@ -394,29 +337,25 @@ mod tests {
                 request
             })
         });
-        let traded = trade(&site, "code", "secret").unwrap().unwrap();
-        assert_eq!((&*traded.ticket, &*traded.account), ("abc", "Bob"));
-        assert_eq!(
-            (&*traded.server.host, traded.server.port),
-            ("a.example.org", 9000)
-        );
+        let session = trade(&site, "code", "secret").unwrap().unwrap();
+        assert_eq!((&*session.session, &*session.did), ("abc", "did:web:bob"));
         // They can type another.
         assert!(trade(&site, "code", "secret").unwrap().is_none());
         let [request, _] = service.join().unwrap();
-        assert!(request.starts_with("POST /ticket "), "{request}");
+        assert!(request.starts_with("POST /session "), "{request}");
         assert!(request.ends_with(r#"{"code":"code","secret":"secret"}"#));
     }
 
     #[test]
     fn the_page_does_not_have_the_secret() {
         let site = parse_site("https://ac.example.org").unwrap();
-        let with = page(&site, "here", Some("a&b"), 5555, "secret", false).unwrap();
         // What `printf secret | shasum -a 256` returns, as base64url
-        let expected = "https://ac.example.org/sign-in?server=here&account=a%26b&port=5555&challenge=K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols";
-        assert_eq!(with.as_str(), expected);
-        let without = page(&site, "here", None, 5555, "secret", false).unwrap();
-        assert_eq!(without.as_str(), expected.replace("&account=a%26b", ""));
-        let elsewhere = page(&site, "here", Some("a&b"), 5555, "secret", true).unwrap();
+        let expected = "https://ac.example.org/sign-in?port=5555&challenge=K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols";
+        assert_eq!(
+            page(&site, 5555, "secret", false).unwrap().as_str(),
+            expected
+        );
+        let elsewhere = page(&site, 5555, "secret", true).unwrap();
         assert_eq!(elsewhere.as_str(), format!("{expected}&elsewhere=true"));
     }
 

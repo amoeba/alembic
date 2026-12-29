@@ -91,17 +91,35 @@ enum Commands {
         account: Option<String>,
     },
 
-    /// Use an account without its password
+    /// Play with an identity that you already have, such as a Bluesky account, and no passwords
     Account {
         #[command(subcommand)]
-        command: LoginCommands,
+        command: IdentityCommands,
     },
 }
 
 #[derive(Subcommand)]
-enum LoginCommands {
-    /// Sign in on a website in place of using a password, and launch the selected client
+enum IdentityCommands {
+    /// Sign in on a website. That's needed once, for all servers that it knows
     Login(commands::login::LoginArgs),
+
+    /// Create an account on a server. It's yours from then on
+    ///
+    /// If it's yours already, such as from another computer, this only adds it here.
+    Create {
+        /// The server, such as server.treestats.net. The website lists them
+        server: String,
+
+        /// What to call the account. Only you and the server's operator see this
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
+
+    /// List the accounts that you created on this computer
+    List,
+
+    /// Sign out. Your accounts stay yours
+    Logout,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -587,7 +605,10 @@ fn main() -> anyhow::Result<()> {
         Commands::Launch { server, account } => commands::launch::preset_launch(server, account),
 
         Commands::Account { command } => match command {
-            LoginCommands::Login(args) => commands::login::login(args),
+            IdentityCommands::Login(args) => commands::login::login(args),
+            IdentityCommands::Create { server, name } => commands::identity::create(&server, &name),
+            IdentityCommands::List => commands::identity::list(),
+            IdentityCommands::Logout => commands::identity::log_out(),
         },
         Commands::Inject => commands::inject::inject(),
     }
@@ -598,26 +619,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logging_in_belongs_to_accounts() {
-        let login = |args: &str| {
-            let args = format!("alembic account login {args}");
-            match Cli::try_parse_from(args.split(' ')).unwrap().command {
-                Commands::Account {
-                    command: LoginCommands::Login(args),
-                } => (args.server, args.account, args.site),
-                _ => unreachable!(),
-            }
-        };
-        let default = "https://ac.treestats.net";
-        assert_eq!(login("here"), ("here".into(), None, default.into()));
-        assert_eq!(
-            login("here --account -me --site http://localhost:5000"),
-            (
-                "here".into(),
-                Some("-me".into()),
-                "http://localhost:5000".into()
-            )
-        );
+    fn identities_need_no_more_than_this() {
+        for args in ["login", "create server.example.org -me", "list", "logout"] {
+            let args = format!("alembic account {args}");
+            assert!(Cli::try_parse_from(args.split(' ')).is_ok(), "{args}");
+        }
+        assert!(Cli::try_parse_from(["alembic", "account", "login", "here"]).is_err());
     }
 
     #[test]
