@@ -178,3 +178,5 @@ The maps are drawn from `client_cell_1.dat` and `client_portal.dat`, in the fold
 On Windows, capturing needs a GPU with Direct3D 12. Without a real GPU, as in most virtual machines, the launcher runs but says that it can't show clients: gpui and wgpu each pick a different one of Windows' two software GPUs.
 
 Client windows have to stay open behind the launcher. Minimizing one stops its picture. The game also has to run in a window, not full screen, which is how it starts the first time: set `FullScreen=False` under `[Display]` in `Documents\Asheron's Call\UserPreferences.ini`.
+
+On Linux, also turn off `SyncToRefresh`, in the game's options or with `SyncToRefresh=False` in that file, and restart the client. With it on, Xwayland slows a client that other windows cover to about a frame a second, so its tile looks frozen. The status bar warns while it's on, unless it has an error to show.
