@@ -94,8 +94,9 @@ pub struct Panes {
     /// For a new account that belongs to their identity.
     identity_server: Entity<TextField>,
     identity_account: Entity<TextField>,
-    /// Whether that's being created.
+    /// Whether an account is being created, and its name.
     creating: bool,
+    submitted: String,
     /// What's wrong with what was picked or typed.
     problem: Option<SharedString>,
 }
@@ -110,10 +111,11 @@ impl Panes {
             let (creating, failed) = (profile.creating, profile.problem.is_some());
             if std::mem::replace(&mut panes.creating, creating) && !creating {
                 panes.problem.take_if(|problem| *problem == CREATING);
-                if !failed {
-                    panes
-                        .identity_account
-                        .update(cx, |name, cx| name.set_text("", cx));
+                // They may have typed another one by now.
+                let submitted = std::mem::take(&mut panes.submitted);
+                let name = &panes.identity_account;
+                if !failed && name.read(cx).text().trim() == submitted {
+                    name.update(cx, |name, cx| name.set_text("", cx));
                 }
             }
             cx.notify();
@@ -134,6 +136,7 @@ impl Panes {
             identity_server: field("Server, like server.example.org", cx),
             identity_account: field("Account name", cx),
             creating: false,
+            submitted: String::new(),
             problem: None,
         };
         panes
@@ -741,6 +744,9 @@ impl Panes {
             self.problem = Some("Enter the server's address, and a name for the account.".into());
         } else {
             self.problem = None;
+            if !self.creating {
+                self.submitted = name.clone();
+            }
             self.config
                 .update(cx, |config, cx| config.create_account(server, name, cx));
         }
