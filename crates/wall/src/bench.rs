@@ -18,6 +18,7 @@ use gpui::{
 
 use crate::Event;
 use crate::capture::{self, Frames, probe, surface_stats};
+use crate::redraw::FrameRedraws;
 
 /// Let shaders, clocks and clients settle before measuring.
 const WARM_UP: Duration = Duration::from_secs(5);
@@ -26,11 +27,13 @@ struct Bench {
     frames: Frames,
     playing: Option<u32>,
     drawn: u64,
+    redraws: FrameRedraws,
 }
 
 impl Render for Bench {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.drawn += 1;
+        self.redraws.drawn();
         let mut pids: Vec<u32> = self.frames.lock().unwrap().keys().copied().collect();
         pids.sort();
         let view = window.viewport_size();
@@ -83,18 +86,30 @@ pub fn run() -> Result<()> {
                 cx.new(|cx| {
                     cx.spawn(async move |this: gpui::WeakEntity<Bench>, cx| {
                         while let Some(event) = events.next().await {
-                            if let Event::Failed(error) | Event::CantShow(error) = event {
+                            if let Event::Failed(error) | Event::CantShow(error) = &event {
                                 eprintln!("FAILED: {error}");
                                 std::process::exit(1);
                             }
-                            while events.try_recv().is_ok() {}
-                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            let mut only_frames = matches!(event, Event::Frame);
+                            while let Ok(event) = events.try_recv() {
+                                only_frames &= matches!(event, Event::Frame);
+                            }
+                            // Like the launcher.
+                            let updated = this.update(cx, |bench, cx| {
+                                if only_frames && bench.playing.is_none() {
+                                    FrameRedraws::frame(bench, |bench| &mut bench.redraws, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            });
+                            if updated.is_err() {
                                 return;
                             }
                         }
                     })
                     .detach();
-                    Bench { frames: frames.clone(), playing: None, drawn: 0 }
+                    let redraws = FrameRedraws::default();
+                    Bench { frames: frames.clone(), playing: None, drawn: 0, redraws }
                 })
             })
             .expect("couldn't open a window");

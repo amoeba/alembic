@@ -28,6 +28,7 @@ mod platform;
 mod profile;
 #[cfg(target_os = "linux")]
 mod prompt;
+mod redraw;
 mod settings;
 mod setup;
 mod sidebar;
@@ -64,6 +65,7 @@ use input::{Input, Viewport};
 use map::MapState;
 use pages::{ChatLog, Page};
 use profile::Profile;
+use redraw::FrameRedraws;
 use settings::OpenSettings;
 use sidebar::View;
 use text_field::{Submitted, TextField};
@@ -346,6 +348,8 @@ struct Wall {
     /// The client zooming in or out, when that started, and where it started from.
     zoom: Option<(u32, Instant, f32)>,
     stats: Stats,
+    /// On the wall, frames are drawn a few at a time.
+    redraws: FrameRedraws,
     /// How the relay is doing, and since when.
     relay: (RelayStatus, Instant),
     error: Option<SharedString>,
@@ -376,9 +380,11 @@ impl Wall {
         cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let updated = this.update(cx, |wall, cx| {
+                    let mut only_frames = matches!(event, Event::Frame);
                     wall.handle(event);
                     // Many frames can arrive between redraws.
                     while let Ok(event) = events.try_recv() {
+                        only_frames &= matches!(event, Event::Frame);
                         wall.handle(event);
                     }
                     // Not on every frame, because everyone hears about it.
@@ -389,7 +395,12 @@ impl Wall {
                             cx.notify();
                         });
                     }
-                    cx.notify();
+                    // The client being played can't wait.
+                    if only_frames && wall.playing.is_none() {
+                        FrameRedraws::frame(wall, |wall| &mut wall.redraws, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     return;
@@ -502,6 +513,7 @@ impl Wall {
             focused: None,
             zoom: None,
             stats: Stats::default(),
+            redraws: FrameRedraws::default(),
             relay: (RelayStatus::Unused, Instant::now()),
             error: None,
             cant_show: None,
@@ -1266,6 +1278,7 @@ impl Wall {
 
 impl Render for Wall {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.redraws.drawn();
         if self.log {
             eprintln!("render {} clients", self.open_clients().count());
         }
