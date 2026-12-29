@@ -18,8 +18,8 @@ use super::{MapData, SIDE, Terrain};
 
 /// How large a directory's node is.
 const NODE: u32 = 0x6b4;
-/// How large blocks can be. The game's are 256 and 1024 bytes, and asheron-rs panics or never
-/// ends if they're too small.
+/// How large blocks can be. The game's are 256 and 1024 bytes, so a size far from those is
+/// damaged.
 const BLOCKS: std::ops::RangeInclusive<u32> = 64..=0x1_0000;
 /// Larger than any file that maps are drawn from. A damaged size could be anything.
 const LARGEST: u32 = 4 << 20;
@@ -89,7 +89,7 @@ impl Dat {
     }
 
     fn contents(&mut self, at: u32, size: u32) -> Result<Vec<u8>> {
-        // asheron-rs would take a long time and a lot of memory.
+        // It must be damaged, so don't read all of that.
         ensure!(size <= LARGEST, "a file is too large");
         DatBlockReader::read(&mut self.file, at, size, self.block).map_err(failed)
     }
