@@ -1,11 +1,13 @@
 //! Launches a client for whoever signs in on a website, without a password.
 //!
 //! The website signs them in and sends the browser back to us with a code. We trade that and
-//! a secret of ours for a login ticket. So the code alone is useless.
+//! a secret of ours for a login ticket. So the code alone is useless. A browser on another
+//! computer shows the code instead, and the player types it here.
 
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::mpsc::{Receiver, channel},
     time::{Duration, Instant},
 };
 
@@ -41,7 +43,8 @@ pub struct LoginArgs {
     #[arg(long, default_value = "https://ac.treestats.net")]
     pub site: String,
 
-    /// Only print the address to open, for another browser on this computer
+    /// Only print the address to open, such as on another computer. The website shows a code to
+    /// type here then
     #[arg(long)]
     no_browser: bool,
 }
@@ -100,15 +103,26 @@ pub fn login(args: LoginArgs) -> Result<()> {
         args.account.as_deref(),
         listener.local_addr()?.port(),
         &secret,
+        args.no_browser,
     )?;
-    if args.no_browser || webbrowser::open(page.as_str()).is_err() {
-        println!("Open this in a browser on this computer:\n{page}");
+    if args.no_browser {
+        println!("Sign in at this address, on any computer:\n{page}\n");
+        println!("Then type the code that it shows here, and press Return:");
     } else {
-        println!("Sign in in your browser. If it didn't open, go to:\n{page}");
+        // If this fails, the address is there anyway.
+        let _ = webbrowser::open(page.as_str());
+        println!("Sign in in your browser. If it didn't open, go to:\n{page}\n");
+        println!("On another computer, tick the box there. Then type the code that it shows here:");
     }
 
-    let code = wait_for_code(&listener, PATIENCE)?;
-    let traded = trade(&site, &code, &secret)?;
+    let typed = read_lines();
+    let traded = loop {
+        let code = wait_for_code(&listener, &typed, PATIENCE)?;
+        if let Some(traded) = trade(&site, &code, &secret)? {
+            break traded;
+        }
+        println!("That code is wrong or too old. Type it again, or open the address again:");
+    };
     let server = traded.server;
     println!(
         "Launching the client for {} on {}",
@@ -144,7 +158,15 @@ fn parse_site(site: &str) -> Result<Url> {
 }
 
 /// Without an account, the website names it after whoever signs in.
-fn page(site: &Url, server: &str, account: Option<&str>, port: u16, secret: &str) -> Result<Url> {
+/// `elsewhere` says that the browser can't get back to us.
+fn page(
+    site: &Url,
+    server: &str,
+    account: Option<&str>,
+    port: u16,
+    secret: &str,
+    elsewhere: bool,
+) -> Result<Url> {
     let challenge = Base64UrlUnpadded::encode_string(&Sha256::digest(secret));
     let mut page = site.join("/sign-in")?;
     let mut query = page.query_pairs_mut();
@@ -155,15 +177,49 @@ fn page(site: &Url, server: &str, account: Option<&str>, port: u16, secret: &str
     query
         .append_pair("port", &port.to_string())
         .append_pair("challenge", &challenge);
+    if elsewhere {
+        query.append_pair("elsewhere", "true");
+    }
     drop(query);
     Ok(page)
 }
 
-/// Wait for the browser to come back.
-fn wait_for_code(listener: &TcpListener, patience: Duration) -> Result<String> {
+/// What the player types from now on, line by line.
+fn read_lines() -> Receiver<String> {
+    let (sender, lines) = channel();
+    // This can't be interrupted, so it goes on until the program ends.
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// Players may also paste the address that the browser couldn't open.
+fn typed_code(line: &str) -> Option<String> {
+    let line = line.trim();
+    let from_address = Url::parse(line).ok().and_then(|address| {
+        let mut query = address.query_pairs();
+        query.find_map(|(name, value)| (name == "code").then(|| value.into_owned()))
+    });
+    from_address.or_else(|| (!line.is_empty()).then(|| line.to_owned()))
+}
+
+/// Wait for the browser to come back, or for the player to type a code.
+fn wait_for_code(
+    listener: &TcpListener,
+    typed: &Receiver<String>,
+    patience: Duration,
+) -> Result<String> {
     listener.set_nonblocking(true)?;
     let end = Instant::now() + patience;
     while Instant::now() < end {
+        if let Some(code) = typed.try_iter().find_map(|line| typed_code(&line)) {
+            return Ok(code);
+        }
         let Ok((stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -225,7 +281,8 @@ fn parse(request: &str) -> Option<Answer> {
     })
 }
 
-fn trade(site: &Url, code: &str, secret: &str) -> Result<Traded> {
+/// Returns nothing if the code is wrong.
+fn trade(site: &Url, code: &str, secret: &str) -> Result<Option<Traded>> {
     let mut answer = ureq::post(site.join("/ticket")?.as_str())
         .config()
         .timeout_global(Some(Duration::from_secs(20)))
@@ -236,12 +293,17 @@ fn trade(site: &Url, code: &str, secret: &str) -> Result<Traded> {
         .send(serde_json::to_string(&Trade { code, secret })?)
         .with_context(|| format!("Couldn't reach {site}"))?;
     let status = answer.status();
+    if status == 400 {
+        return Ok(None);
+    }
     ensure!(
         status.is_success(),
         "{site} didn't give us a login ticket ({status}). Try again"
     );
     let traded = answer.body_mut().read_json();
-    traded.with_context(|| format!("Couldn't understand {site}"))
+    traded
+        .map(Some)
+        .with_context(|| format!("Couldn't understand {site}"))
 }
 
 #[cfg(test)]
@@ -271,19 +333,40 @@ mod tests {
             assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
             get(port, "/?code=a%2Bb")
         });
-        let code = wait_for_code(&listener, Duration::from_secs(20)).unwrap();
+        let code = wait_for_code(&listener, &nobody(), Duration::from_secs(20)).unwrap();
         assert_eq!(code, "a+b");
         assert!(browser.join().unwrap().contains("signed in"));
+    }
+
+    /// Nobody types anything.
+    fn nobody() -> Receiver<String> {
+        channel().1
+    }
+
+    #[test]
+    fn codes_can_be_typed() {
+        let (listener, _) = listen();
+        for (typed, expected) in [
+            (" k7qm-4xwp\n", "k7qm-4xwp"),
+            ("http://127.0.0.1:5555/?code=K7QM-4XWP", "K7QM-4XWP"),
+        ] {
+            let (keyboard, codes) = channel();
+            // Pressing Return by itself does nothing.
+            keyboard.send("\n".into()).unwrap();
+            keyboard.send(typed.into()).unwrap();
+            let code = wait_for_code(&listener, &codes, Duration::from_secs(20)).unwrap();
+            assert_eq!(code, expected);
+        }
     }
 
     #[test]
     fn it_says_if_nobody_signed_in() {
         let (listener, port) = listen();
         let browser = std::thread::spawn(move || get(port, "/?error=refused"));
-        let error = wait_for_code(&listener, Duration::from_secs(20)).unwrap_err();
+        let error = wait_for_code(&listener, &nobody(), Duration::from_secs(20)).unwrap_err();
         assert!(error.to_string().contains("refused"));
         browser.join().unwrap();
-        assert!(wait_for_code(&listener, Duration::ZERO).is_err());
+        assert!(wait_for_code(&listener, &nobody(), Duration::ZERO).is_err());
     }
 
     #[test]
@@ -311,13 +394,14 @@ mod tests {
                 request
             })
         });
-        let traded = trade(&site, "code", "secret").unwrap();
+        let traded = trade(&site, "code", "secret").unwrap().unwrap();
         assert_eq!((&*traded.ticket, &*traded.account), ("abc", "Bob"));
         assert_eq!(
             (&*traded.server.host, traded.server.port),
             ("a.example.org", 9000)
         );
-        assert!(trade(&site, "code", "secret").is_err());
+        // They can type another.
+        assert!(trade(&site, "code", "secret").unwrap().is_none());
         let [request, _] = service.join().unwrap();
         assert!(request.starts_with("POST /ticket "), "{request}");
         assert!(request.ends_with(r#"{"code":"code","secret":"secret"}"#));
@@ -326,12 +410,14 @@ mod tests {
     #[test]
     fn the_page_does_not_have_the_secret() {
         let site = parse_site("https://ac.example.org").unwrap();
-        let with = page(&site, "here", Some("a&b"), 5555, "secret").unwrap();
+        let with = page(&site, "here", Some("a&b"), 5555, "secret", false).unwrap();
         // What `printf secret | shasum -a 256` returns, as base64url
         let expected = "https://ac.example.org/sign-in?server=here&account=a%26b&port=5555&challenge=K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols";
         assert_eq!(with.as_str(), expected);
-        let without = page(&site, "here", None, 5555, "secret").unwrap();
+        let without = page(&site, "here", None, 5555, "secret", false).unwrap();
         assert_eq!(without.as_str(), expected.replace("&account=a%26b", ""));
+        let elsewhere = page(&site, "here", Some("a&b"), 5555, "secret", true).unwrap();
+        assert_eq!(elsewhere.as_str(), format!("{expected}&elsewhere=true"));
     }
 
     #[test]

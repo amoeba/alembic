@@ -17,8 +17,10 @@ selected in the settings, with its DLL. Neither Alembic nor the website sees you
   back to your account.
 - **Another website:** the default is <https://ac.treestats.net>. For others, add
   `--site ADDRESS`.
-- **Another browser:** with `--no-browser`, this only prints the address. Open it on the same
-  computer, as the website sends your browser back to Alembic there.
+- **A browser on another computer or phone:** open the address there, and tick "I started this on
+  another computer". The website then shows a short code to type into the terminal. With
+  `--no-browser`, Alembic doesn't open a browser itself, and the box is already ticked. Never give
+  that code to anyone.
 
 Other people who use the computer can see the ticket while the client runs, but it only works
 once.
