@@ -57,6 +57,14 @@ pub fn frame_time(frames: &Frames, pid: u32) -> Option<f64> {
     (bits != 0).then(|| f64::from_bits(bits))
 }
 
+/// What the interop crate counted for each client's current surface.
+#[cfg(all(feature = "bench", target_os = "linux"))]
+pub fn surface_stats(frames: &Frames) -> HashMap<u32, xgpui_gpu_interop::SurfaceStats> {
+    let frames = frames.lock().unwrap();
+    let shown = frames.iter().filter_map(|(pid, c)| Some((*pid, c.surface.as_ref()?.stats())));
+    shown.collect()
+}
+
 /// The element that paints a client's latest frame via the interop surface, or
 /// `None` for a blank tile.
 pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {

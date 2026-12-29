@@ -2,6 +2,7 @@
 //! of text, with Direct3D 9 as the game does.
 
 use std::ffi::c_void;
+use std::io::Write as _;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -98,10 +99,11 @@ pub struct Renderer {
     /// When we last worked out the frame rate, and the frames drawn by then.
     counted: (Instant, u32),
     fps: f32,
+    log_fps: bool,
 }
 
 impl Renderer {
-    pub fn new(window: HWND) -> Result<Self> {
+    pub fn new(window: HWND, log_fps: bool) -> Result<Self> {
         let size = (1, 1);
         let (device, adapter, panel) = unsafe {
             let d3d = Direct3DCreate9(D3D_SDK_VERSION).context("No Direct3D 9")?;
@@ -151,6 +153,7 @@ impl Renderer {
             frames: 0,
             counted: (now, 0),
             fps: 0.0,
+            log_fps,
         })
     }
 
@@ -164,6 +167,12 @@ impl Renderer {
         if elapsed >= 1.0 {
             self.fps = (self.frames - frames) as f32 / elapsed;
             self.counted = (Instant::now(), self.frames);
+            if self.log_fps {
+                // There may be nowhere to print to.
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "fps {} {:.1}", std::process::id(), self.fps);
+                let _ = out.flush();
+            }
         }
 
         let typed: String = input.typed.iter().collect();

@@ -53,12 +53,21 @@ enum Finished {
     Fence,
     /// Keep copying for `SETTLE_TIME`.
     Settle,
+    /// Don't, to see whether `probe::Check` notices.
+    #[cfg(feature = "bench")]
+    Unchecked,
 }
 
 impl Finished {
     /// Only where it was tested. Some drivers, like NVIDIA's own, don't put fences on
     /// buffers, which looks the same as being done.
     fn on(vendor: u32) -> Self {
+        #[cfg(feature = "bench")]
+        match std::env::var("WALL_BENCH_FINISHED").as_deref() {
+            Ok("settle") => return Self::Settle,
+            Ok("unchecked") => return Self::Unchecked,
+            _ => {}
+        }
         if vendor == AMD { Self::Fence } else { Self::Settle }
     }
 
@@ -87,8 +96,8 @@ pub(super) type Window = XWindow;
 /// dma-buf import both work.
 #[derive(Clone)]
 pub(super) struct Engine {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
     finished: Finished,
 }
 
@@ -135,7 +144,14 @@ impl Engine {
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         };
-        let (device, queue) = match handoff_device(&adapter, &descriptor) {
+        #[cfg(feature = "bench")]
+        let plain = std::env::var_os("WALL_BENCH_PLAIN_DEVICE").is_some();
+        #[cfg(not(feature = "bench"))]
+        let plain = false;
+        let handoff = if plain { None } else { handoff_device(&adapter, &descriptor) };
+        #[cfg(feature = "bench")]
+        eprintln!("GPU-side handoff: {}", handoff.is_some());
+        let (device, queue) = match handoff {
             Some(pair) => pair,
             None => gpui::block_on(adapter.request_device(&descriptor))
                 .context("request GPU device")?,
@@ -268,6 +284,8 @@ pub(super) fn capture_loop(
     let mut drawn = Instant::now();
     // When the last copy that had a finished frame was started.
     let mut copied = None;
+    #[cfg(feature = "bench")]
+    let mut check = super::probe::Check::from_env();
 
     while !stop.load(Ordering::Relaxed) {
         let mut reconfigured = false;
@@ -287,7 +305,11 @@ pub(super) fn capture_loop(
                 XEvent::ReparentNotify(_) => reconfigured = true,
                 // Mapping allocates a new pixmap even at an unchanged size.
                 XEvent::MapNotify(_) => pending_rebind = true,
-                XEvent::DamageNotify(_) => damaged = true,
+                XEvent::DamageNotify(_) => {
+                    damaged = true;
+                    #[cfg(feature = "bench")]
+                    super::probe::DAMAGED.fetch_add(1, Ordering::Relaxed);
+                }
                 _ => {}
             }
         }
@@ -305,6 +327,8 @@ pub(super) fn capture_loop(
             conn.damage_subtract(damage, 0u32, 0u32)?;
             conn.get_input_focus()?.reply().context("X server didn't answer")?;
             drawn = Instant::now();
+            #[cfg(feature = "bench")]
+            check.drawn();
         }
 
         let want = *wanted.lock().unwrap();
@@ -342,6 +366,8 @@ pub(super) fn capture_loop(
         }
         let b = bound.as_mut().unwrap();
         if b.shown && engine.finished.settled(drawn, copied) {
+            #[cfg(feature = "bench")]
+            check.settled(engine, &copy, &b.src_view, &b.crop, b.slot_size);
             if engine.finished == Finished::Settle {
                 // Starting sooner would only mean more copies before it has settled.
                 std::thread::sleep(pace.wait(Instant::now()));
@@ -361,11 +387,23 @@ pub(super) fn capture_loop(
             }
             Err(error) => bail!("acquire slot: {error}"),
         };
+        #[cfg(feature = "bench")]
+        if !readable(&b.fence, Duration::ZERO) {
+            super::probe::PENDING.fetch_add(1, Ordering::Relaxed);
+        }
         let finished = engine.finished != Finished::Fence || readable(&b.fence, FENCE_TIME);
         let started = Instant::now();
         let dst = b.target.texture(&slot).context("slot texture")?;
         let cmd = copy.encode(&engine.device, &b.src_view, &b.crop, &dst, b.slot_size);
-        b.target.present(slot, [cmd]).context("present")?;
+        #[cfg(feature = "bench")]
+        let presenting = Instant::now();
+        #[cfg(feature = "bench")]
+        let checked = check.copy(engine, &copy, &b.src_view, &b.crop, b.slot_size);
+        #[cfg(not(feature = "bench"))]
+        let checked = None;
+        b.target.present(slot, checked.into_iter().chain([cmd])).context("present")?;
+        #[cfg(feature = "bench")]
+        super::probe::copied(presenting.elapsed());
         copied = finished.then_some(started);
         tile.presented();
         if !b.shown {

@@ -14,6 +14,10 @@ license = "MIT"
 name = "Alembic"
 path = "src/main.rs"
 
+[features]
+# `Alembic --bench`, which measures capturing. See bench/README.md.
+bench = []
+
 [dependencies]
 anyhow = "1.0"
 libalembic = { path = "../libalembic" }

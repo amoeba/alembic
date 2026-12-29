@@ -6,6 +6,8 @@
 //! cameras. Click one to play it in place.
 
 mod backend;
+#[cfg(all(feature = "bench", target_os = "linux"))]
+mod bench;
 mod capture;
 mod close_prompt;
 mod config;
@@ -1566,6 +1568,11 @@ fn main() -> Result<()> {
     platform::own_permissions();
     #[cfg(target_os = "windows")]
     platform::use_console();
+
+    #[cfg(all(feature = "bench", target_os = "linux"))]
+    if std::env::args().nth(1).as_deref() == Some("--bench") {
+        return bench::run();
+    }
 
     let (sender, events) = unbounded();
     let frames = Frames::default();

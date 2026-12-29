@@ -11,6 +11,8 @@ pub struct Options {
     /// Frames a second while active, and while not.
     pub fps: u32,
     pub idle_fps: u32,
+    /// Print the frame rate every second.
+    pub log_fps: bool,
 }
 
 impl Default for Options {
@@ -22,6 +24,7 @@ impl Default for Options {
             fps: 60,
             // About what the game limits itself to.
             idle_fps: 10,
+            log_fps: false,
         }
     }
 }
@@ -37,6 +40,7 @@ impl Options {
                 "-size" => options.size = parse_size(&value()?)?,
                 "-fps" => options.fps = parse_fps(&value()?)?,
                 "-idle-fps" => options.idle_fps = parse_fps(&value()?)?,
+                "-log-fps" => options.log_fps = true,
                 // The game's others with a value, which could look like one of ours.
                 "-h" | "-p" | "-v" => drop(value()?),
                 _ => {}
@@ -88,7 +92,8 @@ mod tests {
 
     #[test]
     fn parses_its_own() {
-        let options = parse("-size 1024x768 -fps 144 -idle-fps 5").unwrap();
+        let options = parse("-size 1024x768 -fps 144 -idle-fps 5 -log-fps").unwrap();
+        assert!(options.log_fps);
         assert_eq!(options.size, (1024, 768));
         assert_eq!((options.fps, options.idle_fps), (144, 5));
         for bad in ["-size 1024", "-size 0x0", "-fps 0", "-fps", "-idle-fps x"] {
