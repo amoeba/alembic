@@ -5,7 +5,7 @@ use crate::settings::ClientConfigType;
 mod launch;
 pub mod traits;
 
-pub use launch::Launch;
+pub use launch::{Launch, Launched};
 
 #[cfg(all(target_os = "windows", target_env = "msvc"))]
 pub mod windows;

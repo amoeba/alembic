@@ -160,7 +160,7 @@ fn run_launcher(
     server_info: ServerInfo,
     account_info: Account,
 ) -> anyhow::Result<()> {
-    let pid = Launch {
+    let launched = Launch {
         cork: &find_cork()?,
         client: &client_config,
         server: &server_info,
@@ -169,6 +169,9 @@ fn run_launcher(
         dll: inject_config.as_ref(),
     }
     .start()?;
-    println!("Launched the client (process {pid}).");
+    for warning in launched.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    println!("Launched the client (process {}).", launched.pid);
     Ok(())
 }

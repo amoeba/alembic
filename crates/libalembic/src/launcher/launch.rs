@@ -29,13 +29,20 @@ pub struct Launch<'a> {
     pub dll: Option<&'a InjectConfig>,
 }
 
+/// A client that was launched.
+#[derive(Debug, PartialEq)]
+pub struct Launched {
+    /// Its process ID in Windows. Under Wine, that's not the one that the rest of the
+    /// system knows it by.
+    pub pid: u32,
+    /// What may not have worked, such as starting the DLL.
+    pub warnings: Vec<String>,
+}
+
 impl Launch<'_> {
     /// Launch the client, and wait until it runs. That doesn't mean it has logged in. It
     /// keeps running when we exit.
-    ///
-    /// Returns its process ID in Windows. Under Wine, that's not the one that the rest of
-    /// the system knows it by.
-    pub fn start(&self) -> Result<u32> {
+    pub fn start(&self) -> Result<Launched> {
         // A file, as the client inherits this under Wine and can outlive us. It would get
         // stuck or fail if it wrote to a pipe that nobody reads.
         let file = tempfile::NamedTempFile::new().context("Failed to create a temporary file")?;
@@ -64,19 +71,23 @@ impl Launch<'_> {
         let length = file.as_file().metadata()?.len();
         output.by_ref().take(length).read_to_end(&mut bytes)?;
         let output = String::from_utf8_lossy(&bytes);
-        let pid = output
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("PID ")?.parse().ok());
-        match pid {
-            Some(pid) if status.success() => Ok(pid),
-            _ => {
-                let output = output.replace(self.login.secret(), "<hidden>");
-                bail!(
-                    "Cork couldn't launch the client ({status})\n{}",
-                    output.trim()
-                )
+        let redact = |text: &str| text.replace(self.login.secret(), "<hidden>");
+        let mut warnings = Vec::new();
+        for line in output.lines().map(str::trim) {
+            if let Some(warning) = line.strip_prefix("Warning: ") {
+                warnings.push(redact(warning));
+            } else if let Some(pid) = line.strip_prefix("PID ")
+                && let Ok(pid) = pid.parse()
+                && status.success()
+            {
+                // From here on, it can be the client's own output.
+                return Ok(Launched { pid, warnings });
             }
         }
+        bail!(
+            "Cork couldn't launch the client ({status})\n{}",
+            redact(output.trim())
+        )
     }
 
     /// The command that runs cork.
@@ -128,7 +139,7 @@ mod tests {
         inject_config::DllType,
     };
 
-    fn start(script: &str, login: Login, dll: Option<&InjectConfig>) -> Result<u32> {
+    fn start(script: &str, login: Login, dll: Option<&InjectConfig>) -> Result<Launched> {
         let client = ClientConfigType::Wine(WineClientConfig {
             name: "Test".into(),
             client_path: r"C:\AC\acclient.exe".into(),
@@ -158,7 +169,19 @@ mod tests {
     #[test]
     fn returns_the_process_id() {
         let script = "echo noise >&2; echo 'Client launched'; echo PID 32";
-        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
+        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap().pid, 32);
+    }
+
+    #[test]
+    fn returns_corks_warnings() {
+        let script = "echo 'Warning: no abc'; echo PID 32; echo 'Warning: from the client'";
+        let launched = Launched {
+            pid: 32,
+            warnings: vec!["no <hidden>".into()],
+        };
+        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), launched);
+        let launched = start("echo PID 32", Login::Password("3"), None).unwrap();
+        assert_eq!(launched.pid, 32);
     }
 
     #[test]
@@ -166,7 +189,7 @@ mod tests {
         // It keeps cork's output open, like a client does under Wine.
         let started = std::time::Instant::now();
         let script = "sleep 5 & echo PID 32";
-        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
+        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap().pid, 32);
         assert!(started.elapsed().as_secs() < 4);
     }
 
@@ -174,7 +197,7 @@ mod tests {
     fn reads_the_process_id_while_the_client_writes() {
         let script = "echo PID 32; (for i in $(seq 20000); do echo noise; done) &";
         for _ in 0..20 {
-            assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
+            assert_eq!(start(script, Login::Ticket("abc"), None).unwrap().pid, 32);
         }
     }
 
