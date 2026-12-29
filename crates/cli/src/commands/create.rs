@@ -24,8 +24,11 @@ const PATIENCE: Duration = Duration::from_secs(15);
 /// What a server's packet means for us.
 #[derive(Debug, PartialEq)]
 enum Answer {
-    /// It wants to know that this address is ours.
-    Cookie(u64),
+    /// It wants to know that this address is ours, and calls us `id` from now on.
+    Connect {
+        cookie: u64,
+        id: u16,
+    },
     /// We're in.
     Welcome,
     Refused(String),
@@ -44,7 +47,7 @@ fn ask_for(host: &str, port: u16, account: &str, ticket: &str, patience: Duratio
     let login_port = addresses
         .find(SocketAddr::is_ipv4)
         .with_context(|| format!("{host} has no IPv4 address"))?;
-    // The one after it is for everything else.
+    // The one after it only takes the answer with the cookie.
     let world_port = SocketAddr::new(
         login_port.ip(),
         port.checked_add(1).context("a wrong port")?,
@@ -53,6 +56,7 @@ fn ask_for(host: &str, port: u16, account: &str, ticket: &str, patience: Duratio
     let socket = UdpSocket::bind(("0.0.0.0", 0)).context("Couldn't open a port")?;
     let login = login_request(account, ticket).map_err(|error| anyhow!("{error}"))?;
     let (mut packet, mut to) = (login, login_port);
+    let mut our_id = 0;
     let end = Instant::now() + patience;
     let mut buffer = [0; 2048];
     while Instant::now() < end {
@@ -68,16 +72,17 @@ fn ask_for(host: &str, port: u16, account: &str, ticket: &str, patience: Duratio
                 continue;
             }
             match read(&buffer[..length]) {
-                Some(Answer::Cookie(cookie)) if to == login_port => {
+                Some(Answer::Connect { cookie, id }) if to == login_port => {
                     let response = PacketHeaderFlags::CONNECT_RESPONSE;
-                    packet = build_packet(response, &cookie.to_le_bytes());
+                    packet = build_packet(response, 0, &cookie.to_le_bytes());
+                    our_id = id;
                     to = world_port;
                     break;
                 }
                 Some(Answer::Welcome) => {
-                    let goodbye = build_packet(PacketHeaderFlags::DISCONNECT, &[]);
+                    let goodbye = build_packet(PacketHeaderFlags::DISCONNECT, our_id, &[]);
                     // Otherwise, the server notices later that we're gone.
-                    let _ = socket.send_to(&goodbye, world_port);
+                    let _ = socket.send_to(&goodbye, login_port);
                     return Ok(());
                 }
                 Some(Answer::Refused(why)) => bail!("The server refused{why}"),
@@ -104,12 +109,13 @@ fn login_request(account: &str, ticket: &str) -> Result<Vec<u8>, Box<dyn Error>>
     write_string32l(&mut payload, ticket, false)?;
     let mut payload = payload.into_inner();
     payload.resize(payload.len().next_multiple_of(4), 0);
-    Ok(build_packet(PacketHeaderFlags::LOGIN_REQUEST, &payload))
+    Ok(build_packet(PacketHeaderFlags::LOGIN_REQUEST, 0, &payload))
 }
 
-fn build_packet(flags: PacketHeaderFlags, payload: &[u8]) -> Vec<u8> {
+fn build_packet(flags: PacketHeaderFlags, id: u16, payload: &[u8]) -> Vec<u8> {
     let mut header = PacketHeader::with_flags(flags);
     header.size = payload.len() as u16;
+    header.id = id;
     // What stands in for the checksum while that's calculated
     header.checksum = 0xBADD_70DD;
     let bytes = |header: &PacketHeader| {
@@ -125,7 +131,10 @@ fn build_packet(flags: PacketHeaderFlags, payload: &[u8]) -> Vec<u8> {
 fn read(datagram: &[u8]) -> Option<Answer> {
     let packet = S2CPacket::read(&mut Cursor::new(datagram)).ok()?;
     if let Some(request) = packet.connect_request {
-        return Some(Answer::Cookie(request.cookie));
+        return Some(Answer::Connect {
+            cookie: request.cookie,
+            id: request.net_id as u16,
+        });
     }
     let message = packet.fragments?.data;
     let (opcode, content) = message.split_first_chunk()?;
@@ -165,15 +174,16 @@ mod tests {
         payload.extend(0u16.to_le_bytes()); // Index
         payload.extend(9u16.to_le_bytes()); // Group: UIQueue
         payload.extend(data);
-        build_packet(FRAGMENTS, &payload)
+        build_packet(FRAGMENTS, 0, &payload)
     }
 
     fn connect_request(cookie: u64) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.extend(0f64.to_le_bytes());
         payload.extend(cookie.to_le_bytes());
-        payload.extend([0; 16]);
-        build_packet(PacketHeaderFlags::CONNECT_REQUEST, &payload)
+        payload.extend(5u32.to_le_bytes()); // ID
+        payload.extend([0; 12]);
+        build_packet(PacketHeaderFlags::CONNECT_REQUEST, 0, &payload)
     }
 
     /// Two ports next to each other, as servers have.
@@ -191,6 +201,7 @@ mod tests {
     /// Ask a server that answers with `last` in the end. It ignores the first of everything, as
     /// if it got lost.
     fn ask_server(last: Vec<u8>) -> Result<()> {
+        let welcome = read(&last) == Some(Answer::Welcome);
         let (login, world, port) = server();
         let server = std::thread::spawn(move || {
             let mut buffer = [0; 2048];
@@ -207,9 +218,15 @@ mod tests {
             let (response, from) = receive(&world);
             assert_eq!(
                 response,
-                build_packet(PacketHeaderFlags::CONNECT_RESPONSE, &77u64.to_le_bytes())
+                build_packet(PacketHeaderFlags::CONNECT_RESPONSE, 0, &77u64.to_le_bytes())
             );
             world.send_to(&last, from).unwrap();
+            if welcome {
+                let mut buffer = [0; 2048];
+                let (length, _) = login.recv_from(&mut buffer).unwrap();
+                let goodbye = build_packet(PacketHeaderFlags::DISCONNECT, 5, &[]);
+                assert_eq!(buffer[..length], goodbye);
+            }
             request
         });
         let result = ask("127.0.0.1", port, "me", "ticket");
