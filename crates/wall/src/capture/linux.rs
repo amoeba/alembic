@@ -7,9 +7,9 @@
 //! and a per-client compute pass copies it into an `xgpui-gpu-interop` slot that
 //! gpui composites as the tile. No CPU readback in the hot path.
 //!
-//! Known limitation (see docs/linux-port-research.md): Xwayland throttles
-//! occluded source windows to ~1 Hz, so live-rate tiles for hidden clients need
-//! the gamescope-headless fallback — not yet wired in here.
+//! Known limitation: Xwayland slows windows that are covered to about 1 frame a second, if
+//! they wait for the display's refresh. The game doesn't unless `SyncToRefresh` is on in its
+//! `UserPreferences.ini`, and then keeps its full rate behind others.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -31,16 +31,52 @@ use x11rb::rust_connection::RustConnection;
 use xgpui_gpu_interop::wgpu;
 use xgpui_gpu_interop::{AcquireError, SurfaceDesc, SurfaceFormat, WgpuSurfaceTarget};
 
-use super::shared::{CopyPipeline, Crop, Pace, Tile};
+use super::shared::{CantCapture, CopyPipeline, Crop, Pace, Tile};
 
-/// How long to keep copying a window after it was last drawn to. We can hear about that
-/// before the GPU is done, and the last frame has to be a finished one.
+/// How long to keep copying a window after it was last drawn to, if we can't tell when the
+/// GPU is done with it. The last frame has to be a finished one.
 const SETTLE_TIME: Duration = Duration::from_millis(30);
+/// The longest to wait for the GPU to finish a frame, before copying it anyway.
+const FENCE_TIME: Duration = Duration::from_millis(100);
+/// How often to look for anything but drawing, such as a client starting to be played.
+const IDLE: Duration = Duration::from_millis(16);
+/// How long we can fail to get at a window's buffer before giving up on it. It can happen
+/// for a moment, such as when the window is resized.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// AMD's PCI vendor ID.
+const AMD: u32 = 0x1002;
 
-/// Whether the last copy was started late enough to have all of what was last drawn. It
-/// isn't enough that it was drawn a while ago: copying can be held up for longer.
-fn settled(drawn: Instant, copied: Option<Instant>) -> bool {
-    copied.is_some_and(|copied| copied >= drawn + SETTLE_TIME)
+/// How we know that a frame we copied was finished.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Finished {
+    /// The window's buffer says when the GPU is done with it, so one copy is enough.
+    Fence,
+    /// Keep copying for `SETTLE_TIME`.
+    Settle,
+}
+
+impl Finished {
+    /// Only where it was tested. Some drivers, like NVIDIA's own, don't put fences on
+    /// buffers, which looks the same as being done.
+    fn on(vendor: u32) -> Self {
+        if vendor == AMD { Self::Fence } else { Self::Settle }
+    }
+
+    /// Whether the last copy was started late enough to have all of what was last drawn. It
+    /// isn't enough that it was drawn a while ago: copying can be held up for longer.
+    fn settled(self, drawn: Instant, copied: Option<Instant>) -> bool {
+        let time = if self == Self::Settle { SETTLE_TIME } else { Duration::ZERO };
+        copied.is_some_and(|copied| copied >= drawn + time)
+    }
+}
+
+/// Wait until something can be read from `fd`. For a dma-buf, that's once nothing that was
+/// submitted to the GPU still has to write to it. Returns whether it can.
+fn readable(fd: &impl std::os::fd::AsRawFd, timeout: Duration) -> bool {
+    let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: it's one valid `pollfd`, and its descriptor is open while it's borrowed.
+    let ready = unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) };
+    ready == 1 && poll.revents & libc::POLLIN != 0
 }
 
 /// How a client's window is identified.
@@ -53,6 +89,7 @@ pub(super) type Window = XWindow;
 pub(super) struct Engine {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    finished: Finished,
 }
 
 impl Engine {
@@ -64,25 +101,128 @@ impl Engine {
             backend_options: Default::default(),
             display: None,
         });
-        let adapter = gpui::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .context("no Vulkan adapter")?;
+        // The clients' windows and gpui's are on the GPU that the desktop uses. With several,
+        // that isn't always the fastest.
+        let desktops = match desktop_gpu() {
+            Ok(gpu) => gpui::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+                .into_iter()
+                .find(|adapter| {
+                    let info = adapter.get_info();
+                    (info.vendor, info.device) == gpu
+                }),
+            Err(error) => {
+                eprintln!("can't tell which GPU the desktop uses: {error:#}");
+                None
+            }
+        };
+        let adapter = match desktops {
+            Some(adapter) => adapter,
+            None => gpui::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .context("no Vulkan adapter")?,
+        };
+        eprintln!("capturing with {}", adapter.get_info().name);
         let needed = wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
             | wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
         if !adapter.features().contains(needed) {
             bail!("GPU lacks external-memory import features needed for zero-copy capture");
         }
-        let (device, queue) = gpui::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("wall-capture-engine"),
             required_features: needed,
             required_limits: wgpu::Limits::default(),
             ..Default::default()
-        }))
-        .context("request GPU device")?;
-        Ok(Self { device, queue })
+        };
+        let (device, queue) = match handoff_device(&adapter, &descriptor) {
+            Some(pair) => pair,
+            None => gpui::block_on(adapter.request_device(&descriptor))
+                .context("request GPU device")?,
+        };
+        let finished = Finished::on(adapter.get_info().vendor);
+        Ok(Self { device, queue, finished })
     }
+}
+
+/// The PCI vendor and device of the GPU that the X server uses. This is how gpui picks its
+/// own, so two of the same model can't be told apart there either.
+fn desktop_gpu() -> Result<(u32, u32)> {
+    let (conn, screen) = x11rb::connect(None).context("connect to X")?;
+    let root = conn.setup().roots[screen].root;
+    let device = dri3::open(&conn, root, 0)?.reply().context("DRI3Open")?.device_fd;
+    let device = std::os::unix::fs::MetadataExt::rdev(&std::fs::File::from(device).metadata()?);
+    let id = |name| -> Result<u32> {
+        let (major, minor) = (libc::major(device), libc::minor(device));
+        let path = format!("/sys/dev/char/{major}:{minor}/device/{name}");
+        let text = std::fs::read_to_string(&path).with_context(|| path.clone())?;
+        pci_id(&text).with_context(|| format!("{path} has {text:?}"))
+    };
+    Ok((id("vendor")?, id("device")?))
+}
+
+/// An ID as Linux writes them, like `0x1002`.
+fn pci_id(text: &str) -> Option<u32> {
+    u32::from_str_radix(text.trim().strip_prefix("0x")?, 16).ok()
+}
+
+/// A device that can hand frames to gpui without waiting for the GPU, and whose work gives
+/// way to gpui's if the driver allows that. None if it can't.
+///
+/// The same as `WgpuSurfaceTarget::request_device`, which can't also import dma-bufs.
+fn handoff_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    use ash::{ext, khr, vk};
+
+    let mut low = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+        .global_priority(vk::QueueGlobalPriorityKHR::LOW);
+    let open = {
+        let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+        let instance = hal.shared_instance().raw_instance();
+        let available = unsafe {
+            instance.enumerate_device_extension_properties(hal.raw_physical_device())
+        }
+        .ok()?;
+        let has = |name: &std::ffi::CStr| {
+            available.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
+        };
+        let semaphore = khr::external_semaphore_fd::NAME;
+        if !has(semaphore) {
+            return None;
+        }
+        let priority = [khr::global_priority::NAME, ext::global_priority::NAME]
+            .into_iter()
+            .find(|name| has(name));
+        let low = &mut low;
+        let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(move |args| {
+            if !args.extensions.contains(&semaphore) {
+                args.extensions.push(semaphore);
+            }
+            if let Some(priority) = priority
+                && let Some(queue) = args.queue_create_infos.first_mut()
+            {
+                if !args.extensions.contains(&priority) {
+                    args.extensions.push(priority);
+                }
+                *queue = queue.push_next(low);
+            }
+        });
+        // SAFETY: this only adds extensions that the GPU has, and a priority that one of
+        // them defines.
+        unsafe {
+            hal.open_with_callback(
+                descriptor.required_features,
+                &descriptor.required_limits,
+                &descriptor.memory_hints,
+                Some(callback),
+            )
+        }
+        .ok()?
+    };
+    // SAFETY: it was just opened on this adapter, with the same features and limits.
+    unsafe { adapter.create_device_from_hal(open, descriptor) }.ok()
 }
 
 /// The per-client capture loop: redirect, import, then copy→present each frame,
@@ -95,7 +235,11 @@ pub(super) fn capture_loop(
     wanted: &Mutex<((f64, f64), bool)>,
 ) -> Result<()> {
     let (conn, _screen) = x11rb::connect(None).context("connect to X")?;
-    conn.dri3_query_version(1, 2)?.reply().context("DRI3 >= 1.2 required")?;
+    // Servers answer with what they have, even if that's older.
+    let dri3 = conn.dri3_query_version(1, 2).ok().and_then(|cookie| cookie.reply().ok());
+    if dri3.is_none_or(|dri3| (dri3.major_version, dri3.minor_version) < (1, 2)) {
+        return Err(CantCapture("the X server doesn't share windows with DRI3 1.2").into());
+    }
     // Each extension must be version-negotiated before its requests work; without
     // this the server rejects DamageCreate with BadRequest. XFixes underpins Damage.
     conn.composite_query_version(0, 4)?.reply().context("Composite required")?;
@@ -118,14 +262,18 @@ pub(super) fn capture_loop(
     // ConfigureNotify we already consumed isn't lost (we'd otherwise freeze on
     // the stale pixmap until the next event).
     let mut pending_rebind = true;
+    // Since when binding has failed every time.
+    let mut failing: Option<Instant> = None;
     let mut pace = Pace::new(Instant::now());
     let mut drawn = Instant::now();
-    // When the last copy was started.
+    // When the last copy that had a finished frame was started.
     let mut copied = None;
 
     while !stop.load(Ordering::Relaxed) {
         let mut reconfigured = false;
-        while let Ok(Some(event)) = conn.poll_for_event() {
+        let mut damaged = false;
+        // Fails once the server is gone, which also looks like there's something to read.
+        while let Some(event) = conn.poll_for_event().context("lost the X server")? {
             match event {
                 XEvent::ConfigureNotify(e) => {
                     reconfigured = true;
@@ -139,7 +287,7 @@ pub(super) fn capture_loop(
                 XEvent::ReparentNotify(_) => reconfigured = true,
                 // Mapping allocates a new pixmap even at an unchanged size.
                 XEvent::MapNotify(_) => pending_rebind = true,
-                XEvent::DamageNotify(_) => drawn = Instant::now(),
+                XEvent::DamageNotify(_) => damaged = true,
                 _ => {}
             }
         }
@@ -150,9 +298,14 @@ pub(super) fn capture_loop(
         {
             pending_rebind = true;
         }
-        // So that we hear about the next damage.
-        let _ = conn.damage_subtract(damage, 0u32, 0u32);
-        let _ = conn.flush();
+        if damaged {
+            // So that we hear about the next damage. Wait until the server has done it, or
+            // we'd miss what's drawn between copying and then. By the time it answers, it
+            // has also given the GPU everything that was drawn before.
+            conn.damage_subtract(damage, 0u32, 0u32)?;
+            conn.get_input_focus()?.reply().context("X server didn't answer")?;
+            drawn = Instant::now();
+        }
 
         let want = *wanted.lock().unwrap();
         // The size here is from the last scan. We've often noticed a resize ourselves
@@ -169,19 +322,34 @@ pub(super) fn capture_loop(
                         replaced = old;
                     }
                     pending_rebind = false;
+                    failing = None;
                 }
                 Err(error) => {
                     // A window mid-resize or just-unmapped can fail transiently;
                     // keep pending_rebind set and try again next iteration.
-                    eprintln!("capture bind for pid {} failed: {error:#}", tile.pid);
+                    if failing.is_none() {
+                        eprintln!("capture bind for pid {} failed: {error:#}", tile.pid);
+                    }
+                    let since = *failing.get_or_insert_with(Instant::now);
+                    // Windows that can't be seen don't have a buffer, however long we wait.
+                    if error.is::<CantCapture>() && since.elapsed() > PATIENCE {
+                        return Err(error);
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
             }
         }
         let b = bound.as_mut().unwrap();
-        if b.shown && settled(drawn, copied) {
-            std::thread::sleep(pace.wait(Instant::now()));
+        if b.shown && engine.finished.settled(drawn, copied) {
+            if engine.finished == Finished::Settle {
+                // Starting sooner would only mean more copies before it has settled.
+                std::thread::sleep(pace.wait(Instant::now()));
+            } else if !damaged {
+                // We've read all that the server sent, except for anything that came with
+                // its last answer. That's for the next time around.
+                readable(conn.stream(), IDLE);
+            }
             continue;
         }
 
@@ -193,11 +361,12 @@ pub(super) fn capture_loop(
             }
             Err(error) => bail!("acquire slot: {error}"),
         };
+        let finished = engine.finished != Finished::Fence || readable(&b.fence, FENCE_TIME);
         let started = Instant::now();
         let dst = b.target.texture(&slot).context("slot texture")?;
         let cmd = copy.encode(&engine.device, &b.src_view, &b.crop, &dst, b.slot_size);
         b.target.present(slot, [cmd]).context("present")?;
-        copied = Some(started);
+        copied = finished.then_some(started);
         tile.presented();
         if !b.shown {
             // Not before now: without a frame, the tile would flash black.
@@ -222,6 +391,8 @@ pub(super) fn capture_loop(
 struct Bound {
     target: WgpuSurfaceTarget,
     _imported: wgpu::Texture,
+    /// The window's buffer, to wait for the GPU to finish drawing to it.
+    fence: std::os::fd::OwnedFd,
     src_view: wgpu::TextureView,
     /// The `Crop` uniform: which part of the source is the window's content.
     crop: wgpu::Buffer,
@@ -256,11 +427,13 @@ fn bind(
     conn.composite_name_window_pixmap(window, pixmap)?
         .check()
         .context("name window pixmap")?;
-    let buf = buffers_from_pixmap(conn, pixmap)?;
+    let shared = buffers_from_pixmap(conn, pixmap);
     // The dma-buf fds keep the backing bo alive, so release the X pixmap XID now;
     // otherwise every rebind (resize / play toggle) would leak a pixmap and bo.
     let _ = conn.free_pixmap(pixmap);
-    let imported = import_dmabuf(&engine.device, &buf).context("import dma-buf")?;
+    let mut buf = shared.context(CantCapture("the X server doesn't share this window"))?;
+    let imported = import_dmabuf(&engine.device, &buf)
+        .context(CantCapture("the GPU can't read the X server's windows"))?;
     let src_view = imported.create_view(&Default::default());
 
     // The pixmap can belong to a larger window around the client, like mutter's frame
@@ -303,6 +476,8 @@ fn bind(
     Ok(Bound {
         target,
         _imported: imported,
+        // They're all the same buffer, which importing it made sure of.
+        fence: buf.fds.swap_remove(0),
         src_view,
         crop,
         enclosing,
@@ -697,6 +872,7 @@ mod tests {
     fn the_last_frame_is_copied_once_finished() {
         let drawn = Instant::now();
         let after = |ms| Some(drawn + Duration::from_millis(ms));
+        let settled = |drawn, copied| Finished::Settle.settled(drawn, copied);
         assert!(!settled(drawn, None));
         // However long ago these were.
         assert!(!settled(drawn, Some(drawn)));
@@ -704,5 +880,40 @@ mod tests {
         assert!(settled(drawn, after(30)));
         // Drawn to again since.
         assert!(!settled(drawn + Duration::from_millis(50), after(60)));
+    }
+
+    #[test]
+    fn one_copy_is_enough_with_a_fence() {
+        let drawn = Instant::now();
+        let settled = |copied| Finished::Fence.settled(drawn, copied);
+        assert!(!settled(None));
+        assert!(!settled(Some(drawn - Duration::from_millis(1))));
+        assert!(settled(Some(drawn)));
+    }
+
+    #[test]
+    fn reads_pci_ids() {
+        assert_eq!(pci_id("0x1002\n"), Some(0x1002));
+        assert_eq!(pci_id("0x73ff\n"), Some(0x73ff));
+        assert_eq!(pci_id(""), None);
+    }
+
+    #[test]
+    fn failures_to_share_are_recognized_with_their_cause() {
+        let error = Err::<(), _>(anyhow::anyhow!("no planes"))
+            .context(CantCapture("not shared"))
+            .unwrap_err();
+        assert!(error.is::<CantCapture>());
+        assert_eq!(format!("{error:#}"), "not shared: no planes");
+        assert!(!anyhow::anyhow!("not visible").is::<CantCapture>());
+    }
+
+    #[test]
+    fn waits_for_something_to_read() {
+        use std::io::Write;
+        let (mut near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!readable(&far, Duration::from_millis(1)));
+        near.write_all(b"x").unwrap();
+        assert!(readable(&far, Duration::from_millis(1)));
     }
 }

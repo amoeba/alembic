@@ -73,6 +73,19 @@ pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {
     )
 }
 
+/// Why no client can be captured on this system. Unlike other errors, it won't go away.
+#[derive(Debug)]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(super) struct CantCapture(pub(super) &'static str);
+
+impl std::fmt::Display for CantCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CantCapture {}
+
 /// One client's capture, owned by the scan thread. The worker thread does the
 /// X/GPU work; these let the scan thread retarget and stop it.
 struct Capture {
@@ -269,7 +282,8 @@ fn open(
                 // scan thread drops this capture once the window is gone.
                 eprintln!("capture for pid {pid} ended: {error:#}");
                 // This one won't go away, and is the same for every client.
-                if error.is::<Unsupported>() && !unsupported.swap(true, Ordering::Relaxed) {
+                let permanent = error.is::<Unsupported>() || error.is::<CantCapture>();
+                if permanent && !unsupported.swap(true, Ordering::Relaxed) {
                     let error = format!("Can't show clients: {error:#}");
                     let _ = events.unbounded_send(Event::CantShow(error));
                 }
