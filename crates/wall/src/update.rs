@@ -1,68 +1,94 @@
-//! Tells you when there's a newer wall. Its releases on GitHub are tagged `wall-v` and
-//! the version, such as `wall-v0.2.0`.
+//! Looks for newer releases on GitHub, for the menu on macOS and for the notice that
+//! appears by itself.
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{Context, FontWeight, div, prelude::*, px, rgb};
-use semver::Version;
 use serde::Deserialize;
 
 use crate::ui::{BORDER, MUTED, RAISED, button, main_button};
 use crate::{Event, STATUS_BAR, Wall, http};
 
-const RELEASES: &str = "https://api.github.com/repos/amoeba/alembic/releases?per_page=100";
-const TAG: &str = "wall-v";
+const RELEASES: &str = "https://api.github.com/repos/amoeba/alembic/releases";
 /// How often to look, as wall can be left running for days.
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// A release newer than us.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Update {
-    pub version: Version,
+#[derive(Clone, Debug, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
+    pub html_url: String,
+    draft: bool,
 }
 
-impl Update {
-    /// Made from the version, so we never open an address that we were sent.
-    fn page(&self) -> String {
-        format!(
-            "https://github.com/amoeba/alembic/releases/tag/{TAG}{}",
-            self.version
-        )
+impl Release {
+    /// One to show or test with.
+    pub fn example(tag: &str) -> Self {
+        Self {
+            tag_name: tag.into(),
+            html_url: format!("https://github.com/amoeba/alembic/releases/tag/{tag}"),
+            draft: false,
+        }
     }
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
+pub fn fetch_releases() -> Result<Vec<Release>> {
+    let body = http::get(RELEASES)?;
+    serde_json::from_str(&body).context("GitHub sent something unexpected")
 }
 
-/// The newest release after `current` in GitHub's list of them.
-fn newer(releases: &str, current: &Version) -> Result<Option<Update>> {
-    let releases: Vec<Release> = serde_json::from_str(releases)?;
-    let versions = releases
-        .iter()
-        .filter(|release| !release.draft && !release.prerelease)
-        .filter_map(|release| Version::parse(release.tag_name.strip_prefix(TAG)?).ok());
-    let newest = versions.filter(|version| version > current).max();
-    Ok(newest.map(|version| Update { version }))
+/// The newest release that's newer than this version.
+pub fn newest(releases: Vec<Release>, current: &str) -> Option<Release> {
+    let current = parse_version(current);
+    releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter(|release| parse_version(&release.tag_name) > current)
+        .max_by_key(|release| parse_version(&release.tag_name))
+}
+
+/// What comes after a version's numbers. In the order that these sort in.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    /// Such as `beta.2`, in its parts.
+    Before(Vec<Part>),
+    Release,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Number(u32),
+    Text(String),
+}
+
+/// None if it isn't a version, which sorts before those that are.
+fn parse_version(version: &str) -> Option<([u32; 3], Stage)> {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let (numbers, stage) = match version.split_once('-') {
+        Some((numbers, stage)) => {
+            let parts = stage.split('.').map(|part| match part.parse() {
+                Ok(number) => Part::Number(number),
+                Err(_) => Part::Text(part.into()),
+            });
+            (numbers, Stage::Before(parts.collect()))
+        }
+        None => (version, Stage::Release),
+    };
+    let mut parsed = [0; 3];
+    for (i, number) in numbers.split('.').enumerate() {
+        *parsed.get_mut(i)? = number.parse().ok()?;
+    }
+    Some((parsed, stage))
 }
 
 /// Look now and then, for as long as anyone is listening.
 pub fn watch(events: UnboundedSender<Event>) {
     std::thread::spawn(move || {
         while !events.is_closed() {
-            let found = Version::parse(env!("CARGO_PKG_VERSION"))
-                .map_err(anyhow::Error::from)
-                .and_then(|current| newer(&http::get(RELEASES)?, &current));
-            match found {
-                Ok(Some(update)) => {
-                    let _ = events.unbounded_send(Event::Update(update));
+            match fetch_releases().map(|releases| newest(releases, env!("CARGO_PKG_VERSION"))) {
+                Ok(Some(release)) => {
+                    let _ = events.unbounded_send(Event::Update(release));
                 }
                 Ok(None) => {}
                 // Not worth bothering anyone with.
@@ -77,11 +103,11 @@ impl Wall {
     /// A note in the bottom right corner that stays until it's dismissed.
     pub fn update_toast(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let update = self.update.as_ref()?;
-        if self.dismissed.as_ref() == Some(&update.version) {
+        if self.dismissed.as_ref() == Some(&update.tag_name) {
             return None;
         }
-        let page = update.page();
-        let version = update.version.clone();
+        let page = update.html_url.clone();
+        let tag = update.tag_name.clone();
         Some(
             div()
                 .debug_selector(|| "update-toast".into())
@@ -106,7 +132,7 @@ impl Wall {
                         .child("A new version is available"),
                 )
                 .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                    "Alembic {version} is out. You have {}.",
+                    "{tag} is out. You have {}.",
                     env!("CARGO_PKG_VERSION")
                 )))
                 .child(
@@ -116,7 +142,7 @@ impl Wall {
                         .gap_2()
                         .child(button("dismiss-update", "Dismiss").on_click(cx.listener(
                             move |wall, _, _, cx| {
-                                wall.dismissed = Some(version.clone());
+                                wall.dismissed = Some(tag.clone());
                                 cx.notify();
                             },
                         )))
@@ -140,20 +166,24 @@ mod tests {
     use crate::sidebar::View;
 
     #[test]
-    fn finds_the_newest_release_of_wall() {
-        let releases = r#"[
-            {"tag_name": "v9.0.0"},
-            {"tag_name": "wall-v0.3.0", "draft": true},
-            {"tag_name": "wall-v0.4.0", "prerelease": true},
-            {"tag_name": "wall-vnext"},
-            {"tag_name": "wall-v0.2.0"},
-            {"tag_name": "wall-v0.10.0"}
-        ]"#;
-        let newest = |current| newer(releases, &Version::parse(current).unwrap()).unwrap();
-        let version = Version::new(0, 10, 0);
-        assert_eq!(newest("0.1.0"), Some(Update { version }));
-        assert_eq!(newest("0.10.0"), None);
-        assert!(newer("rate limited", &Version::new(0, 1, 0)).is_err());
+    fn finds_the_newest_release() {
+        let newest = |tags: &[&str], current| {
+            let releases = tags.iter().map(|tag| Release {
+                tag_name: tag.to_string(),
+                html_url: String::new(),
+                draft: *tag == "v9.0.0",
+            });
+            super::newest(releases.collect(), current).map(|release| release.tag_name)
+        };
+        assert_eq!(newest(&["v0.1-beta"], "0.1.0"), None);
+        assert_eq!(newest(&["v0.1.0", "nightly"], "0.1.0"), None);
+        assert_eq!(newest(&[], "0.1.0"), None);
+        let tags = ["v9.0.0", "v0.2.0-beta", "v0.10.0", "v0.9.1"];
+        assert_eq!(newest(&tags, "0.1.0").as_deref(), Some("v0.10.0"));
+        assert_eq!(newest(&["v0.1.0"], "0.1.0-beta").as_deref(), Some("v0.1.0"));
+        let betas = ["v0.2.0-beta.10", "v0.2.0-beta.2", "v0.2.0-beta"];
+        let beta = newest(&betas, "0.2.0-beta.2");
+        assert_eq!(beta.as_deref(), Some("v0.2.0-beta.10"));
     }
 
     #[gpui::test]
@@ -179,10 +209,7 @@ mod tests {
             cx.run_until_parked();
             cx.debug_bounds("update-toast").is_some()
         };
-        let update = |minor| {
-            let version = Version::new(99, minor, 0);
-            Event::Update(Update { version })
-        };
+        let update = |minor| Event::Update(Release::example(&format!("v99.{minor}.0")));
         assert!(tell(update(0)));
         let button = cx.debug_bounds("dismiss-update").unwrap();
         cx.simulate_click(button.center(), Modifiers::default());

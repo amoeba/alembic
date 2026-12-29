@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, Stateful, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
+use libalembic::settings::ServerInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::LaunchOptions;
@@ -58,8 +59,8 @@ pub enum OrderBy {
 pub enum Place {
     #[default]
     Everywhere,
-    /// A server, by name.
-    Server(String),
+    /// A server, by its address, as names needn't differ.
+    Server { hostname: String, port: String },
     /// Clients that were started elsewhere.
     Elsewhere,
 }
@@ -100,10 +101,16 @@ impl View {
                     .ok()
             })
             .unwrap_or_default();
-        Self {
+        let mut view = Self {
             path: Some(path.into()),
             ..view
+        };
+        // Nothing has been started elsewhere yet, and when something is, it shouldn't
+        // take over the list.
+        if view.place == Place::Elsewhere {
+            view.place = Place::Everywhere;
         }
+        view
     }
 
     /// Launch clients with this from now on.
@@ -224,7 +231,24 @@ fn arrange(mut entries: Vec<Entry>, view: &View, servers: &[String]) -> Vec<Grou
 fn initials(name: &str) -> String {
     let words = name.split(|c: char| !c.is_alphanumeric());
     let letters = words.filter_map(|word| word.chars().next());
-    letters.take(2).flat_map(char::to_uppercase).collect()
+    let initials: String = letters.take(2).flat_map(char::to_uppercase).collect();
+    if initials.is_empty() {
+        "?".into()
+    } else {
+        initials
+    }
+}
+
+fn place_of(server: &ServerInfo) -> Place {
+    Place::Server {
+        hostname: server.hostname.clone(),
+        port: server.port.clone(),
+    }
+}
+
+/// Whether this is the server that's chosen.
+fn at(server: &ServerInfo, place: &Place) -> bool {
+    *place == place_of(server)
 }
 
 /// Compare names ignoring case, and with "Mule 2" before "Mule 10".
@@ -311,7 +335,7 @@ impl Wall {
     fn place(&self, entries: &[Entry]) -> Place {
         let there = match &self.view.place {
             Place::Everywhere => true,
-            Place::Server(name) => self.servers.iter().any(|server| server.name == *name),
+            Place::Server { .. } => self.servers.iter().any(|server| at(server, &self.view.place)),
             Place::Elsewhere => entries.iter().any(|entry| entry.server.is_none()),
         };
         if there {
@@ -324,8 +348,17 @@ impl Wall {
     fn is_in(&self, place: &Place, entry: &Entry) -> bool {
         match place {
             Place::Everywhere => true,
-            Place::Server(name) => entry.server.is_some_and(|i| self.servers[i].name == *name),
+            Place::Server { .. } => entry.server.is_some_and(|i| at(&self.servers[i], place)),
             Place::Elsewhere => entry.server.is_none(),
+        }
+    }
+
+    /// Stop looking at clients started elsewhere once there are none, so that the next
+    /// one doesn't take over the list.
+    pub fn leave_elsewhere(&mut self) {
+        if self.view.place == Place::Elsewhere && self.entries().iter().all(|e| e.server.is_some()) {
+            self.view.place = Place::Everywhere;
+            self.view.save();
         }
     }
 
@@ -373,7 +406,8 @@ impl Wall {
             }
             Batch::Server(i) => {
                 let entries = self.entries().into_iter();
-                entries.filter(|e| e.server == Some(i)).collect()
+                let show = self.view.show;
+                entries.filter(|e| e.server == Some(i) && shown(show, e)).collect()
             }
         };
         let stopped = entries.into_iter().filter(|e| e.pid.is_none());
@@ -403,7 +437,10 @@ impl Wall {
         // A single server needs a title, rather than a group heading.
         let title = match &place {
             Place::Everywhere => None,
-            Place::Server(name) => Some(name.clone()),
+            Place::Server { .. } => {
+                let server = self.servers.iter().find(|server| at(server, &place));
+                server.map(|server| server.name.clone())
+            }
             Place::Elsewhere => Some("Started elsewhere".into()),
         };
         let titled = title.is_some() && self.view.group != GroupBy::Status;
@@ -571,7 +608,7 @@ impl Wall {
         ))
         .into_any_element()];
         for (i, server) in self.servers.iter().enumerate() {
-            let to = Place::Server(server.name.clone());
+            let to = place_of(server);
             let (button, chosen, live) =
                 icon(("server", i), initials(&server.name), server.name.clone(), to);
             let button = button.on_mouse_down(
@@ -1164,6 +1201,7 @@ mod tests {
         assert_eq!(initials("Fake server"), "FS");
         assert_eq!(initials("another-fake server"), "AF");
         assert_eq!(initials("Coldeve"), "C");
+        assert_eq!(initials("***"), "?");
     }
 
     #[gpui::test]
@@ -1190,11 +1228,30 @@ mod tests {
 
         // A server that's been removed leaves us looking everywhere.
         wall.update(cx, |wall, cx| {
-            wall.set_view(|view| view.place = Place::Server("Gone".into()), cx);
+            let gone = Place::Server {
+                hostname: "gone".into(),
+                port: "9000".into(),
+            };
+            wall.set_view(|view| view.place = gone, cx);
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("account-1").is_some());
         click(cx, "everywhere-0");
         assert!(cx.debug_bounds("heading-0").is_some());
+
+        // Accounts that a filter hides can't be picked from the rail either.
+        wall.update(cx, |wall, cx| {
+            wall.set_view(|view| view.show = Show::Running, cx);
+            assert!(wall.stopped_in(Batch::Server(1)).is_empty());
+            wall.set_view(|view| view.show = Show::All, cx);
+        });
+
+        // Once nothing is left that was started elsewhere, another doesn't take over.
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Appeared(7));
+            wall.set_view(|view| view.place = Place::Elsewhere, cx);
+            wall.handle(Event::Gone(7));
+            assert_eq!(wall.view.place, Place::Everywhere);
+        });
     }
 }

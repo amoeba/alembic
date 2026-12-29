@@ -58,7 +58,7 @@ Right-click for more:
 
 ### New versions
 
-Wall checks GitHub when it starts, and every six hours, for a release tagged `wall-v` and a version newer than its own, such as `wall-v0.2.0`. It skips drafts and pre-releases. If there is one, a notice stays in the bottom right corner until you dismiss it. It's hidden while you play a client, and dismissing it lasts until you quit. `--fake` shows a made-up one.
+Wall looks for a newer release on GitHub when it starts, and every six hours, the same way as **Check for Updates…** below. If there is one, a notice stays in the bottom right corner until you dismiss it. It's hidden while you play a client, and dismissing it lasts until you quit. `--fake` shows a made-up one.
 
 ### Signing in without passwords
 

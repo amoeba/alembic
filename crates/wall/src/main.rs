@@ -150,8 +150,8 @@ pub enum Event {
     /// Focus has moved. This is which client's own window has the keyboard now, if any.
     #[cfg(any(test, not(target_os = "macos")))]
     Focused(Option<u32>),
-    /// There's a newer version of wall.
-    Update(update::Update),
+    /// There's a newer release.
+    Update(update::Release),
     /// Some client has a new frame.
     Frame,
 }
@@ -304,10 +304,10 @@ struct Wall {
     /// Accounts whose clients are still to be launched, which happens one at a time.
     launching: HashSet<AccountKey>,
     view: View,
-    /// A newer version of wall, if we've heard of one.
-    update: Option<update::Update>,
-    /// The version whose notice has been dismissed.
-    dismissed: Option<semver::Version>,
+    /// A newer release, if we've heard of one.
+    update: Option<update::Release>,
+    /// The release whose notice has been dismissed, by its tag.
+    dismissed: Option<String>,
     /// Whether the panel to change the view is open.
     view_open: bool,
     /// The context menu, while it's open.
@@ -612,6 +612,7 @@ impl Wall {
                     self.play(None);
                     self.end_zoom();
                 }
+                self.leave_elsewhere();
             }
             Event::Disconnected { retrying } => {
                 self.play(None);
@@ -1590,8 +1591,7 @@ fn main() -> Result<()> {
                 let _ = sender.unbounded_send(Event::Relay(RelayStatus::Connected));
             }
             // To see what the notice of a new version looks like.
-            let version = semver::Version::new(99, 0, 0);
-            let _ = sender.unbounded_send(Event::Update(update::Update { version }));
+            let _ = sender.unbounded_send(Event::Update(update::Release::example("v99.0.0")));
             let backend = fake::start(count, frames.clone(), sender);
             let mut config = fake::config(!setup);
             if !setup {
