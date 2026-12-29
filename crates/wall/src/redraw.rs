@@ -75,13 +75,16 @@ mod tests {
         let redraws = Rc::new(Cell::new(0));
         cx.update(|cx| {
             let redraws = redraws.clone();
-            cx.observe(&view, move |_, _| redraws.set(redraws.get() + 1)).detach();
+            cx.observe(&view, move |_, _| redraws.set(redraws.get() + 1))
+                .detach();
         });
         (view, redraws)
     }
 
     fn frame(view: &Entity<View>, cx: &mut TestAppContext) {
-        view.update(cx, |view, cx| FrameRedraws::frame(view, |view| &mut view.0, cx));
+        view.update(cx, |view, cx| {
+            FrameRedraws::frame(view, |view| &mut view.0, cx)
+        });
         cx.run_until_parked();
     }
 
