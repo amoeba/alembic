@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
@@ -371,6 +371,7 @@ impl Wall {
                     .child(self.relay_choice(cx))
                     .child(self.launch_button(cx))
             })
+            .child(self.profile(cx))
     }
 
     fn tabs(&self, entries: &[Entry], cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -567,7 +568,7 @@ impl Wall {
             .when_some(target, |row, target| {
                 row.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |wall, event, _, cx| wall.open_menu(target, event, cx)),
+                    cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(target, event.position, cx)),
                 )
             })
     }
@@ -692,7 +693,7 @@ fn group_heading(
         }))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |wall, event, _, cx| wall.open_menu(Target::Group(id), event, cx)),
+            cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(Target::Group(id), event.position, cx)),
         )
 }
 
@@ -729,7 +730,7 @@ mod tests {
             launch: Box::new({
                 let launched = launched.clone();
                 move |accounts, options| {
-                    let names = accounts.into_iter().map(|(s, a)| (s.name, a.username));
+                    let names = accounts.into_iter().map(|it| (it.server.name, it.account.username));
                     launched.borrow_mut().extend(names);
                     assert!(options.without_relay);
                     assert_eq!(options.graphics, Graphics::Wine);

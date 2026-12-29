@@ -2,6 +2,7 @@
 //! desktop app and command line use.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{App, AppContext as _, Context, Entity, Global};
@@ -11,6 +12,7 @@ use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInf
 
 use crate::graphics::Graphics;
 use crate::map::MapData;
+use crate::profile::{Identities, Profile};
 
 /// Things that setting up needs from outside, so that they can be faked. The first
 /// three are slow.
@@ -35,6 +37,8 @@ pub struct Config {
     pub running: usize,
     /// What draws the game on Linux. The wall saves this with its own choices.
     pub graphics: Graphics,
+    /// Who the player is, and their accounts that need no password.
+    pub profile: Profile,
     /// Why the last change wasn't saved.
     pub error: Option<String>,
 }
@@ -44,22 +48,27 @@ impl Global for Shared {}
 
 impl Config {
     /// Read the settings from disk.
-    pub fn load(sources: Sources) -> Result<Self> {
+    pub fn load(sources: Sources, identities: Arc<dyn Identities>) -> Result<Self> {
         let mut settings = AlembicSettings::new();
         settings.load()?;
         Ok(Self {
             saved: true,
-            ..Self::unsaved(settings, sources)
+            ..Self::unsaved(settings, sources, identities)
         })
     }
 
-    pub fn unsaved(settings: AlembicSettings, sources: Sources) -> Self {
+    pub fn unsaved(
+        settings: AlembicSettings,
+        sources: Sources,
+        identities: Arc<dyn Identities>,
+    ) -> Self {
         Self {
             settings,
             sources,
             saved: false,
             running: 0,
             graphics: Graphics::default(),
+            profile: Profile::new(identities),
             error: None,
         }
     }

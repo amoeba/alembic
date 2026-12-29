@@ -90,6 +90,11 @@ pub struct Panes {
     account_server: usize,
     username: Entity<TextField>,
     password: Entity<TextField>,
+    /// For a new account that belongs to their identity.
+    identity_server: Entity<TextField>,
+    identity_account: Entity<TextField>,
+    /// Whether that's being created.
+    creating: bool,
     /// What's wrong with what was picked or typed.
     problem: Option<SharedString>,
 }
@@ -99,7 +104,17 @@ impl Panes {
         let field =
             |placeholder, cx: &mut Context<Self>| cx.new(|cx| TextField::new(placeholder, cx));
         let config = Config::shared(cx);
-        cx.observe(&config, |_, _, cx| cx.notify()).detach();
+        cx.observe(&config, |panes: &mut Self, config, cx| {
+            let profile = &config.read(cx).profile;
+            let (creating, failed) = (profile.creating, profile.problem.is_some());
+            if std::mem::replace(&mut panes.creating, creating) && !creating && !failed {
+                panes
+                    .identity_account
+                    .update(cx, |name, cx| name.set_text("", cx));
+            }
+            cx.notify();
+        })
+        .detach();
         let mut panes = Self {
             config,
             pane,
@@ -112,6 +127,9 @@ impl Panes {
             account_server: 0,
             username: field("Account name", cx),
             password: cx.new(|cx| TextField::new("Password", cx).secret()),
+            identity_server: field("Server, like server.example.org", cx),
+            identity_account: field("Account name", cx),
+            creating: false,
             problem: None,
         };
         panes
@@ -120,6 +138,12 @@ impl Panes {
         for field in [&panes.server_name, &panes.server_host, &panes.server_port] {
             cx.subscribe_in(field, window, |panes, _, _: &Submitted, window, cx| {
                 panes.add_server(window, cx);
+            })
+            .detach();
+        }
+        for field in [&panes.identity_server, &panes.identity_account] {
+            cx.subscribe_in(field, window, |panes, _, _: &Submitted, _, cx| {
+                panes.create_account(cx);
             })
             .detach();
         }
@@ -694,13 +718,86 @@ impl Panes {
         pane
     }
 
+    /// Create an account that belongs to their identity.
+    fn create_account(&mut self, cx: &mut Context<Self>) {
+        let text = |field: &Entity<TextField>| field.read(cx).text().trim().to_string();
+        let (server, name) = (text(&self.identity_server), text(&self.identity_account));
+        if server.is_empty() || name.is_empty() {
+            self.problem = Some("Enter the server's address, and a name for the account.".into());
+        } else {
+            self.problem = None;
+            self.config
+                .update(cx, |config, cx| config.create_account(server, name, cx));
+        }
+        cx.notify();
+    }
+
+    /// Accounts that belong to their identity, which need no password.
+    fn identity_accounts(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let profile = &self.config.read(cx).profile;
+        let mut pane = vec![heading("Without passwords")];
+        let Some(signed_in) = &profile.identity.signed_in else {
+            pane.push(muted(
+                "Some servers let you play with an identity you already have, such as a Bluesky account.",
+            ));
+            let button = if profile.is_signing_in() {
+                button("cancel-identity", "Cancel Signing In")
+                    .on_click(cx.listener(|panes, _, _, cx| {
+                        panes.config.update(cx, |config, cx| config.cancel_sign_in(cx));
+                    }))
+            } else {
+                button("sign-in", "Sign In…").on_click(cx.listener(|panes, _, _, cx| {
+                    panes.config.update(cx, |config, cx| config.sign_in(cx));
+                }))
+            };
+            pane.push(button.self_start().into_any_element());
+            return pane;
+        };
+
+        pane.push(note(MUTED, format!("Signed in as {}.", signed_in.name())));
+        let rows = profile.identity.accounts().enumerate().map(|(i, account)| {
+            row(("identity-row", i), false)
+                .child(details(account.account.clone(), account.place().name))
+        });
+        let rows = div().flex().flex_col().gap_1().children(rows);
+        pane.push(rows.into_any_element());
+        let create = if profile.creating {
+            button("create-account", "Creating…")
+        } else {
+            button("create-account", "Create")
+                .on_click(cx.listener(|panes, _, _, cx| panes.create_account(cx)))
+        };
+        let field = |name: &'static str, field: &Entity<TextField>| {
+            div()
+                .debug_selector(move || name.into())
+                .flex_1()
+                .child(field.clone())
+        };
+        pane.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(field("identity-server", &self.identity_server))
+                .child(field("identity-account", &self.identity_account))
+                .child(create)
+                .into_any_element(),
+        );
+        pane.push(muted(
+            "The server remembers that the account is yours. To add one from another computer, create it again here.",
+        ));
+        pane
+    }
+
     fn accounts_pane(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut pane = self.identity_accounts(cx);
+        pane.push(heading("With passwords"));
         let settings = &self.config.read(cx).settings;
         let servers = settings.servers.clone();
         if servers.is_empty() {
-            return vec![muted("Add a server first.")];
+            pane.push(muted("Add a server first."));
+            return pane;
         }
-        let mut pane = Vec::new();
 
         let mut accounts: Vec<_> = settings.accounts.iter().enumerate().collect();
         accounts.sort_by_key(|(_, account)| account.server_index);
@@ -790,7 +887,9 @@ impl Render for Panes {
             Pane::Servers => self.servers_pane(cx),
             Pane::Accounts => self.accounts_pane(cx),
         };
-        let error = self.config.read(cx).error.clone().map(SharedString::from);
+        let config = self.config.read(cx);
+        let error = config.error.clone().map(SharedString::from);
+        let error = error.or_else(|| config.profile.problem.clone().map(SharedString::from));
         div()
             .size_full()
             .flex()

@@ -7,6 +7,7 @@
 //! clients so the wall shows blank tiles.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
@@ -16,7 +17,7 @@ use libalembic::link::{Report, Shown};
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
-use crate::Event;
+use crate::{Event, profile};
 use crate::backend::{Inject, ShowPart, TypeLine};
 use crate::config::{Config, Sources};
 
@@ -130,7 +131,7 @@ pub fn config(configured: bool) -> Config {
         ask_to_record: || CAN_RECORD.store(true, Ordering::Relaxed),
         map: places::open,
     };
-    Config::unsaved(settings, sources)
+    Config::unsaved(settings, sources, Arc::new(profile::Fake::default()))
 }
 
 pub(crate) fn found(prefix: &str, final_build: bool) -> Found {

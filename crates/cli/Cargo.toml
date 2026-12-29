@@ -15,15 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-asheron-rs = "0.5.0"
-base64ct = { version = "1.8", features = ["alloc"] }
 clap = { version = "4.6", features = ["derive"] }
 comfy-table = "8.0"
+identity = { path = "../identity" }
 libalembic = { path = "../libalembic" }
 rand = { workspace = true }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10.9"
-ureq = { version = "3", features = ["json"] }
-url = { version = "2", features = ["serde"] }
-webbrowser = "1.2.5"

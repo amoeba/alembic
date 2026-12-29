@@ -985,18 +985,13 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "asheron-rs",
- "base64ct",
  "clap",
  "comfy-table",
+ "identity",
  "libalembic",
  "rand 0.10.5",
  "serde",
  "serde_json",
- "sha2",
- "ureq",
- "url",
- "webbrowser",
 ]
 
 [[package]]
@@ -2862,6 +2857,23 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "identity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "asheron-rs",
+ "base64ct",
+ "libalembic",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "url",
+ "webbrowser",
+]
 
 [[package]]
 name = "idna"

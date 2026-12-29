@@ -8,11 +8,11 @@ use std::sync::mpsc;
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::{AccountKey, Character, ClientState, Screen};
 use libalembic::link::{Report, Status, Vital};
-use libalembic::settings::{Account, ServerInfo};
+use libalembic::settings::ServerInfo;
 
 use super::{places, settings};
 use crate::Event;
-use crate::backend::Backend;
+use crate::backend::{Backend, Start};
 use crate::capture::{Captured, Frames};
 use crate::message::{Message, WM_RBUTTONDOWN, WM_RBUTTONUP};
 
@@ -21,7 +21,7 @@ const WORLD_SIZE: (f64, f64) = (1024.0, 768.0);
 
 enum Command {
     Watch(Option<u32>),
-    Launch(Vec<(ServerInfo, Account)>),
+    Launch(Vec<Start>),
     Message(Message),
 }
 
@@ -145,7 +145,7 @@ fn run(
                 }
             }
             Command::Launch(accounts) => {
-                for (server, account) in accounts {
+                for Start { server, account, .. } in accounts {
                     next_pid += 40;
                     let server = servers
                         .iter()

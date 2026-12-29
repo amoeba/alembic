@@ -32,12 +32,23 @@ impl Framed for SettingsWindow {
 
 /// Open the window, or bring it to the front.
 pub fn open(cx: &mut App) {
+    open_at(None, cx);
+}
+
+/// Open it with this pane, or whichever it had.
+pub fn open_at(pane: Option<Pane>, cx: &mut App) {
     let existing = cx
         .windows()
         .into_iter()
         .find_map(|window| window.downcast::<SettingsWindow>());
     if let Some(window) = existing {
-        let _ = window.update(cx, |_, window, _| window.activate_window());
+        let _ = window.update(cx, |settings, window, cx| {
+            if let Some(pane) = pane {
+                settings.panes.update(cx, |panes, cx| panes.show(pane, cx));
+                cx.notify();
+            }
+            window.activate_window();
+        });
         return;
     }
 
@@ -63,7 +74,7 @@ pub fn open(cx: &mut App) {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                let panes = cx.new(|cx| Panes::new(Pane::all()[0], false, window, cx));
+                let panes = cx.new(|cx| Panes::new(pane.unwrap_or(Pane::all()[0]), false, window, cx));
                 SettingsWindow {
                     panes,
                     focus,

@@ -6,7 +6,9 @@ use libalembic::{
     settings::{Account, ServerInfo, SettingsManager},
 };
 
-use crate::commands::identity::Identity;
+use identity::Identity;
+
+use crate::commands::identity::hint;
 
 #[allow(clippy::too_many_arguments)]
 pub fn exec_launch(
@@ -182,7 +184,7 @@ fn ticket_launch(
     server: &str,
     account: &str,
 ) -> anyhow::Result<()> {
-    let signed_in = identity.signed_in_for(server, account)?;
+    let signed_in = identity.signed_in_for(server, account).map_err(hint)?;
     let cork = find_cork()?;
     let dll = SettingsManager::get(|s| {
         let index = s.selected_client?;
@@ -203,7 +205,7 @@ fn ticket_launch(
     };
     // Tickets only work for a short time, so find out what's missing before.
     launch.check()?;
-    let given = signed_in.ticket(server, account, false)?;
+    let given = identity::ticket_to_play(server, account).map_err(hint)?;
     let info = ServerInfo {
         name: given.server.name,
         hostname: given.server.host,

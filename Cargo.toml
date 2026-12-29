@@ -5,6 +5,7 @@ members = [
   "crates/cork",
   "crates/desktop",
   "crates/dll",
+  "crates/identity",
   "crates/libalembic",
   "crates/testclient",
   "crates/tui",
@@ -16,6 +17,7 @@ exclude = ["crates/wall"]
 default-members = [
   "crates/cli",
   "crates/desktop",
+  "crates/identity",
   "crates/tui",
 ]
 

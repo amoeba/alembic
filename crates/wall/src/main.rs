@@ -23,6 +23,7 @@ mod menu;
 mod message;
 mod pages;
 mod platform;
+mod profile;
 #[cfg(target_os = "linux")]
 mod prompt;
 mod settings;
@@ -38,13 +39,14 @@ mod wine;
 mod wizard;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, Render, SharedString,
+    App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, Render, SharedString,
     Window, WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use libalembic::characters::{AccountKey, ClientState, Screen};
@@ -52,13 +54,14 @@ use libalembic::link::{Part, Report, Shown, Status};
 use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use libalembic::{community, scanner};
 
-use backend::{Backend, Configure, Inject, Launch, LaunchOptions, Reconnect, ShowPart, TypeLine, Watch};
+use backend::{Backend, Configure, Inject, Launch, LaunchOptions, Reconnect, ShowPart, Start, TypeLine, Watch};
 use capture::Frames;
 use config::{Config, Sources};
 use context_menu::Target;
 use input::{Input, Viewport};
 use map::MapState;
 use pages::{ChatLog, Page};
+use profile::Profile;
 use settings::OpenSettings;
 use sidebar::View;
 use text_field::{Submitted, TextField};
@@ -287,6 +290,8 @@ struct Wall {
     // Copied from the config whenever it changes.
     servers: Vec<ServerInfo>,
     accounts: Vec<Account>,
+    /// For each account that logs in with a ticket, what the website calls its server.
+    tickets: Vec<Option<String>>,
     /// Indices of accounts ticked for launch.
     ticked: HashSet<usize>,
     /// Accounts whose clients are still to be launched, which happens one at a time.
@@ -340,6 +345,8 @@ struct Wall {
     error: Option<SharedString>,
     /// Why no client can be shown, if so. Unlike `error`, this lasts.
     cant_show: Option<SharedString>,
+    /// What went wrong with the player's identity, copied from the config.
+    profile_problem: Option<SharedString>,
     focus: FocusHandle,
     /// Log events and statistics to stderr, if WALL_LOG is set.
     log: bool,
@@ -455,6 +462,7 @@ impl Wall {
             setup: None,
             servers: Vec::new(),
             accounts: Vec::new(),
+            tickets: Vec::new(),
             ticked: HashSet::new(),
             launching: HashSet::new(),
             view: list,
@@ -489,6 +497,7 @@ impl Wall {
             relay: (RelayStatus::Unused, Instant::now()),
             error: None,
             cant_show: None,
+            profile_problem: None,
             focus,
             log: std::env::var_os("WALL_LOG").is_some(),
         };
@@ -507,14 +516,16 @@ impl Wall {
     /// Catch up with the config.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let config = self.config.read(cx);
-        let settings = &config.settings;
-        if self.servers != settings.servers || self.accounts != settings.accounts {
-            self.servers = settings.servers.clone();
-            self.accounts = settings.accounts.clone();
+        let listed = config.listed();
+        self.tickets = listed.tickets;
+        if self.servers != listed.servers || self.accounts != listed.accounts {
+            self.servers = listed.servers;
+            self.accounts = listed.accounts;
             // These are indices, so they could be for other accounts now.
             self.ticked.clear();
             self.menu = None;
         }
+        self.profile_problem = config.profile.problem.clone().map(SharedString::from);
         self.view.choose_graphics(config.graphics);
         (self.configure)(config.client());
         cx.notify();
@@ -941,7 +952,11 @@ impl Wall {
             }
             if let Some(server) = self.servers.get(account.server_index) {
                 self.launching.insert(AccountKey::new(server, &account));
-                accounts.push((server.clone(), account));
+                accounts.push(Start {
+                    server: server.clone(),
+                    account,
+                    ticket: self.tickets[i].clone(),
+                });
             } else {
                 let error = format!("{}: its server doesn't exist", account.username);
                 eprintln!("{error}");
@@ -1157,7 +1172,8 @@ impl Wall {
 
     /// The latest error, or one that lasts.
     fn shown_error(&self) -> Option<SharedString> {
-        let error = self.error.clone().or_else(|| self.cant_show.clone());
+        let error = self.error.clone().or_else(|| self.profile_problem.clone());
+        let error = error.or_else(|| self.cant_show.clone());
         #[cfg(target_os = "linux")]
         let error = error.or_else(|| self.input.problem().map(SharedString::from));
         error
@@ -1362,8 +1378,8 @@ impl Render for Wall {
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |wall, event, _, cx| {
-                                    wall.open_menu(Target::Client(pid), event, cx);
+                                cx.listener(move |wall, event: &MouseDownEvent, _, cx| {
+                                    wall.open_menu(Target::Client(pid), event.position, cx);
                                 }),
                             )
                             .child(
@@ -1547,17 +1563,22 @@ fn main() -> Result<()> {
                 let _ = sender.unbounded_send(Event::Relay(RelayStatus::Connected));
             }
             let backend = fake::start(count, frames.clone(), sender);
-            (fake::config(!setup), list, backend)
+            let mut config = fake::config(!setup);
+            if !setup {
+                config.profile = Profile::new(Arc::new(profile::Fake::signed_in()));
+            }
+            (config, list, backend)
         }
         None => {
             let list = View::load(&get_state_dir()?.join("wall.json"));
             let backend = Backend::real(platform::title_bar_height(), frames.clone(), sender)?;
-            (Config::load(sources())?, list, backend)
+            (Config::load(sources(), Arc::new(profile::Real))?, list, backend)
         }
     };
 
     gpui_platform::application().run(move |cx: &mut App| {
-        config.share(cx);
+        let config = config.share(cx);
+        config.update(cx, |config, cx| config.watch_identity(cx));
         platform::init_menu(cx);
         bind_shortcuts(cx);
         platform::show_menu(cx);
@@ -1817,7 +1838,7 @@ mod tests {
         let names = launched.clone();
         wall.update(cx, |wall, _| {
             wall.launch = Box::new(move |accounts, _| {
-                let accounts = accounts.into_iter().map(|(_, account)| account.username);
+                let accounts = accounts.into_iter().map(|it| it.account.username);
                 names.borrow_mut().extend(accounts);
             });
             wall.accounts[0].server_index = 99;

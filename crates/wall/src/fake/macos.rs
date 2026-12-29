@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
 use libalembic::characters::{AccountKey, Character, ClientState, Screen};
 use libalembic::link::{Report, Status, Vital};
-use libalembic::settings::{Account, ServerInfo};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -33,7 +32,7 @@ use objc2_foundation::{NSDictionary, NSString};
 
 use super::{BROKEN, places, settings};
 use crate::Event;
-use crate::backend::Backend;
+use crate::backend::{Backend, Start};
 use crate::capture::{self, Captured, Frame, Frames};
 use crate::message::*;
 
@@ -58,7 +57,7 @@ const ENTER_TIME: Duration = Duration::from_millis(1200);
 enum Command {
     Message(Message),
     Watch(Option<u32>),
-    Launch(Vec<(ServerInfo, Account)>),
+    Launch(Vec<Start>),
 }
 
 /// Start with `count` clients already running.
@@ -227,10 +226,9 @@ impl World {
                 Command::Message(message) => self.deliver(message),
                 Command::Watch(pid) => self.watched = pid,
                 Command::Launch(accounts) => {
-                    for (i, (server, account)) in accounts.into_iter().enumerate() {
+                    for (i, start) in accounts.into_iter().enumerate() {
                         let due = Instant::now() + LAUNCH_TIME * (i as u32 + 1);
-                        self.starting
-                            .push((due, AccountKey::new(&server, &account)));
+                        self.starting.push((due, start.key()));
                     }
                 }
             }

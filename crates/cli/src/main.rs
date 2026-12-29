@@ -101,7 +101,7 @@ enum Commands {
 #[derive(Subcommand)]
 enum IdentityCommands {
     /// Sign in on a website. That's needed once, for all servers that it knows
-    Login(commands::login::LoginArgs),
+    Login(commands::identity::LoginArgs),
 
     /// Create an account on a server. It's yours from then on
     ///
@@ -605,7 +605,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Launch { server, account } => commands::launch::preset_launch(server, account),
 
         Commands::Account { command } => match command {
-            IdentityCommands::Login(args) => commands::login::login(args),
+            IdentityCommands::Login(args) => commands::identity::login(args),
             IdentityCommands::Create { server, name } => commands::identity::create(&server, &name),
             IdentityCommands::List => commands::identity::list(),
             IdentityCommands::Logout => commands::identity::log_out(),
