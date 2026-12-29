@@ -294,6 +294,8 @@ struct Wall {
     tickets: Vec<Option<String>>,
     /// What identifies each account, unless its server doesn't exist.
     keys: Vec<Option<AccountKey>>,
+    /// Keys that mean the same account, or did before they signed out, say.
+    merged: Vec<(AccountKey, AccountKey)>,
     /// Indices of accounts ticked for launch.
     ticked: HashSet<usize>,
     /// Accounts whose clients are still to be launched, which happens one at a time.
@@ -466,6 +468,7 @@ impl Wall {
             accounts: Vec::new(),
             tickets: Vec::new(),
             keys: Vec::new(),
+            merged: Vec::new(),
             ticked: HashSet::new(),
             launching: HashSet::new(),
             view: list,
@@ -522,6 +525,11 @@ impl Wall {
         let listed = config.listed();
         self.tickets = listed.tickets;
         self.keys = listed.keys;
+        for merged in listed.merged {
+            if !self.merged.contains(&merged) {
+                self.merged.push(merged);
+            }
+        }
         if self.servers != listed.servers || self.accounts != listed.accounts {
             self.servers = listed.servers;
             self.accounts = listed.accounts;
@@ -643,7 +651,7 @@ impl Wall {
                 self.launching.remove(&key);
                 // It can have been picked again while it was starting.
                 let mut ticked = std::mem::take(&mut self.ticked);
-                ticked.retain(|&i| i < self.accounts.len() && self.key(i).as_ref() != Some(&key));
+                ticked.retain(|&i| i < self.accounts.len() && !self.is_account(&key, i));
                 self.ticked = ticked;
                 let client = self.client(pid);
                 (client.account, client.launched) = (Some(key), Some(Instant::now()));

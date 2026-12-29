@@ -183,9 +183,11 @@ pub struct Listed {
     pub accounts: Vec<Account>,
     /// For each account that logs in with a ticket, what the website calls its server.
     pub tickets: Vec<Option<String>>,
-    /// What identifies each account, unless its server doesn't exist. This stays the same while a
-    /// client runs, even if they sign out or a server moves.
+    /// What identifies each account, unless its server doesn't exist.
     pub keys: Vec<Option<AccountKey>>,
+    /// Accounts with a password that belong to the identity too, and what would identify them
+    /// without the password.
+    pub merged: Vec<(AccountKey, AccountKey)>,
 }
 
 impl Config {
@@ -203,6 +205,7 @@ impl Config {
         let mut tickets = vec![None; accounts.len()];
         let key = |it: &Account| Some(AccountKey::new(servers.get(it.server_index)?, it));
         let mut keys: Vec<_> = accounts.iter().map(key).collect();
+        let mut merged = Vec::new();
         for account in self.profile.identity.accounts() {
             let place = account.place();
             let server = ServerInfo {
@@ -221,8 +224,15 @@ impl Config {
                 .iter()
                 .position(|it| it.server_index == server_index && it.username == account.account);
             let ticket = Some(account.server.clone());
+            // Its server's address can change at any time.
+            let key = AccountKey {
+                hostname: account.server.clone(),
+                port: "ticket".into(),
+                username: account.account.clone(),
+            };
             if let Some(i) = known {
                 tickets[i] = ticket;
+                merged.extend(keys[i].clone().map(|with_password| (with_password, key)));
                 continue;
             }
             accounts.push(Account {
@@ -231,18 +241,14 @@ impl Config {
                 password: String::new(),
             });
             tickets.push(ticket);
-            // Its server's address can change at any time.
-            keys.push(Some(AccountKey {
-                hostname: account.server.clone(),
-                port: "ticket".into(),
-                username: account.account.clone(),
-            }));
+            keys.push(Some(key));
         }
         Listed {
             servers,
             accounts,
             tickets,
             keys,
+            merged,
         }
     }
 
@@ -654,6 +660,29 @@ mod tests {
         cx.run_until_parked();
         wall.read_with(cx, |wall, _| {
             assert!(wall.tickets[0].is_none() && wall.may_have_client(0));
+        });
+    }
+
+    #[gpui::test]
+    fn clients_stay_with_their_account_without_its_password(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        fake.create_account("fake", "Fake 1").unwrap();
+        let (wall, _, cx) = open(fake, cx);
+        wall.update(cx, |wall, cx| {
+            let key = wall.key(0).unwrap();
+            wall.handle(crate::Event::Launched(7, key));
+            wall.config.update(cx, |config, cx| {
+                config.settings.accounts.remove(0);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, _| {
+            let named = |it: &Account| it.username == "Fake 1";
+            let i = wall.accounts.iter().position(named).unwrap();
+            assert!(wall.tickets[i].is_some() && wall.may_have_client(i));
+            // Others can have a client of their own.
+            assert!(!wall.may_have_client(0));
         });
     }
 

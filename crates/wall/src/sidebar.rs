@@ -238,12 +238,13 @@ impl Wall {
         let mut entries = Vec::new();
         let mut listed = HashSet::new();
         for (i, account) in self.accounts.iter().enumerate() {
-            let Some(key) = self.key(i) else {
+            if self.key(i).is_none() {
                 continue;
-            };
+            }
             let before = entries.len();
             for (pid, client) in open() {
-                if client.account.as_ref() == Some(&key) && listed.insert(*pid) {
+                let ours = client.account.as_ref().is_some_and(|key| self.is_account(key, i));
+                if ours && listed.insert(*pid) {
                     entries.push(running(*pid, client, Some(i)));
                 }
             }
@@ -284,17 +285,24 @@ impl Wall {
         self.keys.get(i)?.clone()
     }
 
+    /// Whether this key is an account's, now or when its client was launched.
+    pub fn is_account(&self, key: &AccountKey, i: usize) -> bool {
+        self.keys.get(i).and_then(Option::as_ref).is_some_and(|now| {
+            let either = |(a, b): &(AccountKey, AccountKey)| {
+                (a, b) == (key, now) || (a, b) == (now, key)
+            };
+            now == key || self.merged.iter().any(either)
+        })
+    }
+
     /// Whether this account could have a client, as a second one would take its login. Until
     /// its window opens, or if we lose the relay, a client's account is listed as stopped.
     pub fn may_have_client(&self, i: usize) -> bool {
-        let Some(key) = self.key(i) else {
-            return false;
-        };
-        self.launching.contains(&key)
+        self.launching.iter().any(|key| self.is_account(key, i))
             || self.clients.values().any(|client| {
                 let starting = client.launched.is_some_and(|at| at.elapsed() < CLIENT_START);
                 let alive = client.opened || starting || !client.links.is_empty();
-                alive && client.account.as_ref() == Some(&key)
+                alive && client.account.as_ref().is_some_and(|key| self.is_account(key, i))
             })
     }
 
