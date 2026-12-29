@@ -1,18 +1,19 @@
 //! Who the player is, if they've signed in, as the command line knows it too: the profile at the
 //! bottom of the sidebar, and what it and Settings can do.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use futures::channel::mpsc::unbounded;
 use gpui::{Context, Image, ImageFormat, ObjectFit, RenderImage, SharedString, div, img, prelude::*, px, rgb};
 use identity::Identity;
 use identity::sign_in::{DEFAULT_SITE, SignIn};
 use libalembic::characters::AccountKey;
-use libalembic::settings::{Account, ServerInfo};
+use libalembic::settings::{Account, ServerInfo, get_state_dir};
 use serde::Deserialize;
 
 use crate::Wall;
@@ -32,6 +33,10 @@ pub trait Identities: Send + Sync {
     fn create_account(&self, server: &str, name: &str) -> Result<()>;
     /// Their picture, if they have one.
     fn picture(&self, did: &str) -> Result<Option<Vec<u8>>>;
+    /// The picture that was kept for them, which doesn't need the internet.
+    fn kept_picture(&self, did: &str) -> Option<Vec<u8>>;
+    /// Keep their picture for next time, or that they have none.
+    fn keep_picture(&self, did: &str, picture: Option<&[u8]>) -> Result<()>;
 }
 
 pub struct Real;
@@ -83,11 +88,55 @@ impl Identities for Real {
         let picture = picture.body_mut().with_config().limit(4 * 1024 * 1024);
         Ok(Some(picture.read_to_vec()?))
     }
+
+    fn kept_picture(&self, did: &str) -> Option<Vec<u8>> {
+        read_picture(&picture_path().ok()?, did)
+    }
+
+    fn keep_picture(&self, did: &str, picture: Option<&[u8]>) -> Result<()> {
+        write_picture(&picture_path()?, did, picture)
+    }
+}
+
+/// Where the picture of whoever signed in last is kept: their DID on a line, then the picture.
+fn picture_path() -> Result<PathBuf> {
+    Ok(get_state_dir()?.join("avatar"))
+}
+
+fn read_picture(path: &Path, did: &str) -> Option<Vec<u8>> {
+    let kept = std::fs::read(path).ok()?;
+    let picture = kept.strip_prefix(did.as_bytes())?.strip_prefix(b"\n")?;
+    Some(picture.into())
+}
+
+fn write_picture(path: &Path, did: &str, picture: Option<&[u8]>) -> Result<()> {
+    let Some(picture) = picture else {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    };
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    // Another launcher may be reading it.
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::write(&new, [did.as_bytes(), b"\n", picture].concat())
+        .and_then(|()| std::fs::rename(&new, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    Ok(written?)
 }
 
 /// Someone who's only in memory, for `--fake` and tests.
 #[derive(Default)]
-pub struct Fake(Mutex<Identity>);
+pub struct Fake {
+    identity: Mutex<Identity>,
+    /// Their picture on the internet, unless that can't be reached.
+    online: Mutex<Option<Option<Vec<u8>>>>,
+    kept: Mutex<Option<Vec<u8>>>,
+}
 
 impl Fake {
     const DID: &str = "did:web:bob.fake";
@@ -112,7 +161,7 @@ impl Fake {
 
 impl Identities for Fake {
     fn load(&self) -> Result<Identity> {
-        Ok(self.0.lock().unwrap().clone())
+        Ok(self.identity.lock().unwrap().clone())
     }
 
     fn sign_in(&self, _: &AtomicBool) -> Result<()> {
@@ -122,24 +171,33 @@ impl Identities for Fake {
             "did": Self::DID,
             "handle": "bob.fake",
         });
-        self.0.lock().unwrap().signed_in = Some(serde_json::from_value(signed_in)?);
+        self.identity.lock().unwrap().signed_in = Some(serde_json::from_value(signed_in)?);
         Ok(())
     }
 
     fn sign_out(&self) -> Result<()> {
-        self.0.lock().unwrap().signed_in = None;
+        self.identity.lock().unwrap().signed_in = None;
         Ok(())
     }
 
     fn create_account(&self, server: &str, name: &str) -> Result<()> {
         anyhow::ensure!(name != "taken", "The name is taken");
         let place = Self::place(server);
-        self.0.lock().unwrap().add(Self::DID, server, name, &place);
+        self.identity.lock().unwrap().add(Self::DID, server, name, &place);
         Ok(())
     }
 
     fn picture(&self, _: &str) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+        self.online.lock().unwrap().clone().context("Offline")
+    }
+
+    fn kept_picture(&self, _: &str) -> Option<Vec<u8>> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    fn keep_picture(&self, _: &str, picture: Option<&[u8]>) -> Result<()> {
+        *self.kept.lock().unwrap() = picture.map(Into::into);
+        Ok(())
     }
 }
 
@@ -295,23 +353,36 @@ impl Config {
         if self.profile.picture.as_ref().is_some_and(|it| it.0 == did) {
             return;
         }
-        self.profile.picture = Some((did.clone(), None));
         let source = self.profile.source.clone();
-        let whose = did.clone();
         let renderer = cx.svg_renderer();
+        let decode = move |bytes: &[u8]| {
+            let picture = Image::from_bytes(format(bytes)?, bytes.into());
+            picture.to_image_data(renderer.clone()).ok()
+        };
+        // It's small, and the window shouldn't open without it. They may have another by now.
+        let kept = source.kept_picture(&did);
+        let picture = kept.as_deref().and_then(&decode);
+        let is_shown = picture.is_some();
+        self.profile.picture = Some((did.clone(), picture));
+        let whose = did.clone();
         let found = cx.background_spawn(async move {
-            let bytes = source.picture(&whose).ok()??;
-            let picture = Image::from_bytes(format(&bytes)?, bytes);
-            picture.to_image_data(renderer).ok()
+            // They can do without.
+            let now = source.picture(&whose).ok()?;
+            if is_shown && now == kept {
+                return None;
+            }
+            let picture = now.as_deref().and_then(decode);
+            // If it can't be kept, it's looked up again next time.
+            let _ = source.keep_picture(&whose, now.as_deref().filter(|_| picture.is_some()));
+            Some(picture)
         });
         cx.spawn(async move |this, cx| {
-            // They can do without.
             let Some(picture) = found.await else { return };
             let _ = this.update(cx, |config, cx| {
                 if let Some((shown, place)) = &mut config.profile.picture
                     && *shown == did
                 {
-                    *place = Some(picture);
+                    *place = picture;
                     cx.notify();
                 }
             });
@@ -631,7 +702,8 @@ mod tests {
         moved.add(Fake::DID, "ticket.fake", "bob", &place);
         wall.update(cx, |wall, cx| {
             wall.config.update(cx, |config, cx| {
-                config.profile.source = Arc::new(Fake(Mutex::new(moved)));
+                config.profile.source =
+                    Arc::new(Fake { identity: Mutex::new(moved), ..Fake::default() });
                 config.look_up_identity(cx);
             });
         });
@@ -759,6 +831,99 @@ mod tests {
         cx.run_until_parked();
         assert!(leave(cx));
         assert_eq!(profile(cx).0, ["takennot", "two", "three"]);
+    }
+
+    /// A PNG that's this many pixels wide.
+    fn png(width: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        let picture = image::RgbaImage::new(width, 1);
+        let to = &mut std::io::Cursor::new(&mut png);
+        picture.write_to(to, image::ImageFormat::Png).unwrap();
+        png
+    }
+
+    /// How wide the picture is that's shown to someone who was signed in already.
+    fn shown(identities: Fake, cx: &mut TestAppContext) -> (Option<i32>, Option<Vec<u8>>) {
+        let (wall, _, cx) = open(identities, cx);
+        wall.read_with(cx, |wall, cx| {
+            let profile = &wall.config.read(cx).profile;
+            let picture = profile.picture.as_ref().and_then(|it| it.1.as_ref());
+            let width = picture.map(|it| it.size(0).width.0);
+            (width, profile.source.kept_picture(Fake::DID))
+        })
+    }
+
+    #[gpui::test]
+    fn pictures_are_kept_for_next_time(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        *fake.online.lock().unwrap() = Some(Some(png(2)));
+        assert_eq!(shown(fake, cx), (Some(2), Some(png(2))));
+    }
+
+    #[gpui::test]
+    fn kept_pictures_are_shown_offline(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        *fake.kept.lock().unwrap() = Some(png(1));
+        assert_eq!(shown(fake, cx), (Some(1), Some(png(1))));
+    }
+
+    #[gpui::test]
+    fn the_launcher_opens_with_the_kept_picture(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        *fake.kept.lock().unwrap() = Some(png(1));
+        cx.update(|cx| {
+            let mut config = fake::config(true);
+            config.profile = Profile::new(Arc::new(fake));
+            let config = config.share(cx);
+            config.update(cx, |config, cx| config.watch_identity(cx));
+            let picture = &config.read(cx).profile.picture;
+            assert!(picture.as_ref().is_some_and(|it| it.1.is_some()));
+        });
+    }
+
+    #[gpui::test]
+    fn new_pictures_replace_kept_ones(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        *fake.kept.lock().unwrap() = Some(png(1));
+        *fake.online.lock().unwrap() = Some(Some(png(2)));
+        assert_eq!(shown(fake, cx), (Some(2), Some(png(2))));
+    }
+
+    #[gpui::test]
+    fn pictures_that_were_removed_are_not_kept(cx: &mut TestAppContext) {
+        let fake = Fake::signed_in();
+        *fake.kept.lock().unwrap() = Some(png(1));
+        *fake.online.lock().unwrap() = Some(None);
+        assert_eq!(shown(fake, cx), (None, None));
+    }
+
+    #[gpui::test]
+    fn signing_in_shows_the_picture(cx: &mut TestAppContext) {
+        let fake = Fake::default();
+        *fake.online.lock().unwrap() = Some(Some(png(2)));
+        let (wall, _, cx) = open(fake, cx);
+        click(cx, "profile");
+        wall.read_with(cx, |wall, cx| {
+            let picture = &wall.config.read(cx).profile.picture;
+            assert!(picture.as_ref().is_some_and(|it| it.1.is_some()));
+        });
+    }
+
+    #[test]
+    fn kept_pictures_are_only_for_their_owner() {
+        let folder = std::env::temp_dir().join(format!("alembic-avatar-{}", std::process::id()));
+        let path = folder.join("avatar");
+        assert_eq!(read_picture(&path, "did:web:ann"), None);
+        // Pictures can have line breaks too.
+        write_picture(&path, "did:web:ann", Some(b"\x89PNG\r\n\x1a\n")).unwrap();
+        assert_eq!(read_picture(&path, "did:web:ann").unwrap(), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(read_picture(&path, "did:web:an"), None);
+        assert_eq!(read_picture(&path, "did:web:bob"), None);
+        write_picture(&path, "did:web:ann", None).unwrap();
+        assert_eq!(read_picture(&path, "did:web:ann"), None);
+        // There's nothing to forget.
+        write_picture(&path, "did:web:ann", None).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

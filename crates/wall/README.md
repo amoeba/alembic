@@ -67,7 +67,7 @@ These accounts are in the sidebar with the others. Each launch gets its own logi
 
 This is the same login as the command line's `alembic account`, so signing in, signing out or creating an account in one shows up in the other within a few seconds. See [Playing Without Passwords](../../docs/book/signing-in.md). To type a code from a browser on another computer, use `alembic account login`.
 
-Your picture is the one on Bluesky, which the launcher asks for by your DID, your identity's public ID. Without one, it's the first letter of your name.
+Your picture is the one on Bluesky, which the launcher asks for by your DID, your identity's public ID. It's kept in Alembic's state folder, so it's there at once the next time and offline too, and a new one replaces it when the launcher starts. Without one, it's the first letter of your name.
 
 ### Launching without the relay
 

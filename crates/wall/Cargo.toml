@@ -92,3 +92,4 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 gpui = { package = "xgpui", version = "9.0.1", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
