@@ -6,6 +6,8 @@ use libalembic::{
     settings::{Account, ServerInfo, SettingsManager},
 };
 
+use crate::commands::identity::Identity;
+
 #[allow(clippy::too_many_arguments)]
 pub fn exec_launch(
     mode: String,
@@ -102,10 +104,18 @@ pub fn preset_launch(
             anyhow::anyhow!("No client selected. Use 'alembic config client select <index>'")
         })?;
 
+    let both = server_name.is_some() && account_name.is_some();
+    if let (Some(server), Some(account)) = (&server_name, &account_name) {
+        let identity = Identity::load()?;
+        if identity.knows(server, account) {
+            return ticket_launch(&client_config, &identity, server, account);
+        }
+    }
+
     // Get server (by name override or selected index)
     let server_info = if let Some(name) = server_name {
         SettingsManager::get(|s| s.servers.iter().find(|srv| srv.name == name).cloned())
-            .with_context(|| format!("Server '{}' not found in settings", name))?
+            .with_context(|| not_found("Server", &name, both))?
     } else {
         SettingsManager::get(|s| s.get_selected_server().cloned()).ok_or_else(|| {
             anyhow::anyhow!("No server selected. Use 'alembic config server select <index>'")
@@ -120,7 +130,7 @@ pub fn preset_launch(
                 .find(|acc| acc.username == username)
                 .cloned()
         })
-        .with_context(|| format!("Account '{}' not found in settings", username))?
+        .with_context(|| not_found("Account", &username, both))?
     } else {
         SettingsManager::get(|s| s.get_selected_account().cloned()).ok_or_else(|| {
             anyhow::anyhow!("No account selected. Use 'alembic config account select <index>'")
@@ -154,24 +164,80 @@ pub fn preset_launch(
     run_launcher(client_config, inject_config, server_info, account_info)
 }
 
+fn not_found(what: &str, name: &str, both: bool) -> String {
+    let advice = if both {
+        "create the account first: alembic account create <server> <name>"
+    } else {
+        "give both --server and --account"
+    };
+    format!(
+        "{what} '{name}' not found in settings. If you play with your identity and no password, {advice}"
+    )
+}
+
+/// Launch with a login ticket, for an account that belongs to the player's identity.
+fn ticket_launch(
+    client: &libalembic::settings::ClientConfigType,
+    identity: &Identity,
+    server: &str,
+    account: &str,
+) -> anyhow::Result<()> {
+    let signed_in = identity.signed_in_for(server, account)?;
+    let cork = find_cork()?;
+    let dll = SettingsManager::get(|s| {
+        let index = s.selected_client?;
+        s.get_client_selected_dll(index).cloned()
+    });
+    let mut launch = Launch {
+        cork: &cork,
+        client,
+        // Until the website says where that is
+        server: &ServerInfo {
+            name: server.into(),
+            hostname: "localhost".into(),
+            port: "9000".into(),
+        },
+        account,
+        login: Login::Ticket("ticket"),
+        dll: dll.as_ref(),
+    };
+    // Tickets only work for a short time, so find out what's missing before.
+    launch.check()?;
+    let given = signed_in.ticket(server, account, false)?;
+    let info = ServerInfo {
+        name: given.server.name,
+        hostname: given.server.host,
+        port: given.server.port.to_string(),
+    };
+    println!("Client: {}", client.name());
+    println!("Server: {} ({}:{})", info.name, info.hostname, info.port);
+    println!("Account: {account}, as {}", signed_in.name());
+    launch.server = &info;
+    launch.login = Login::Ticket(&given.ticket);
+    start(launch)
+}
+
+fn start(launch: Launch) -> anyhow::Result<()> {
+    let launched = launch.start()?;
+    for warning in launched.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    println!("Launched the client.");
+    Ok(())
+}
+
 fn run_launcher(
     client_config: libalembic::settings::ClientConfigType,
     inject_config: Option<libalembic::inject_config::InjectConfig>,
     server_info: ServerInfo,
     account_info: Account,
 ) -> anyhow::Result<()> {
-    let launched = Launch {
+    start(Launch {
         cork: &find_cork()?,
         client: &client_config,
         server: &server_info,
         account: &account_info.username,
         login: Login::Password(&account_info.password),
         dll: inject_config.as_ref(),
-    }
-    .start()?;
-    for warning in launched.warnings {
-        eprintln!("Warning: {warning}");
-    }
-    println!("Launched the client.");
-    Ok(())
+    })
 }

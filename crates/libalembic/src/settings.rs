@@ -613,7 +613,7 @@ pub(crate) fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
 ///
 /// The contents go to a temporary file that then replaces the original, so a
 /// failed or interrupted write leaves the original intact.
-pub(crate) fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+pub fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     let path = resolve_symlinks(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

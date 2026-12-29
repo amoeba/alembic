@@ -1,26 +1,36 @@
-# Signing In Without a Password
+# Playing Without Passwords
 
-Some servers let you log in with an identity that you already have, such as a Bluesky account.
-A website signs you in, and gives Alembic a login ticket that works once:
+Some servers let you play with an identity that you already have, such as a Bluesky account:
 
 ```bash
-alembic account login server.treestats.net
+alembic account login                                  # once, in your browser
+alembic account create server.treestats.net me
+alembic launch --server server.treestats.net --account me
 ```
 
-This opens your browser, waits until you've signed in there, and launches the client that's
-selected in the settings, with its DLL. Neither Alembic nor the website sees your password.
+- **Sign in** once, for all servers. A website does that with you, and neither it nor Alembic sees
+  your password. Alembic then gets a new login ticket from the website for each launch, without
+  the browser. You stay signed in until you use `alembic account logout`, or don't play for 90 days.
+- **Create** as many accounts as you like on each server. The server remembers that they're yours,
+  and only its operator can change that. If the name is taken, you hear so at once.
+- **List** them with `alembic account list`. It only knows those from this computer. To add one
+  from another computer, create it again: that changes nothing on the server.
 
-- **Server:** its name on that website, which lists them. The website also says where the
-  server is, so you don't need it in Alembic's settings.
-- **Account:** it has your handle as its name, and the server may make it the first time. For
-  another one, add `--account NAME`. If your handle changes, use that with the old handle to get
-  back to your account.
-- **Another website:** the default is <https://ac.treestats.net>. For others, add
-  `--site ADDRESS`.
+The website says where a server is, so you don't need it in Alembic's settings. `launch` uses the
+client that's selected there, with its DLL.
+
+## Signing in
+
 - **A browser on another computer or phone:** open the address there, and tick "I started this on
   another computer". The website then shows a short code to type into the terminal. With
   `--no-browser`, Alembic doesn't open a browser itself, and the box is already ticked. Never give
   that code to anyone.
+- **Another website:** the default is <https://ac.treestats.net>. For others, use
+  `alembic account login --site ADDRESS`.
+
+Alembic keeps your login in `identity.json` in its state folder, which is `~/.local/state/Alembic` on
+macOS and Linux, and `%LOCALAPPDATA%\Alembic` on Windows. Whoever has that file can play as you, so don't
+share it.
 
 Other people who use the computer can see the ticket while the client runs, but it only works
 once.
