@@ -3,7 +3,7 @@
 //! macOS greys out an item while nothing on screen handles its action, so items for
 //! clients are only enabled when they'd do something.
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{
     AnyWindowHandle, App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType,
     Window, actions,
@@ -15,10 +15,10 @@ use objc2_app_kit::{
     NSAboutPanelOptionVersion, NSApplication,
 };
 use objc2_foundation::{NSDictionary, NSString};
-use serde::Deserialize;
 
 use crate::settings::{self, CloseWindow, OpenSettings};
 use crate::text_field::{Copy, Cut, Paste, SelectAll};
+use crate::update::{Release, fetch_releases, newest};
 use crate::{
     CloseClient, LaunchPicked, NextClient, OpenSetup, PreviousClient, ShowWall, ToggleUi,
     ToggleWorld,
@@ -27,7 +27,6 @@ use crate::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DOCUMENTATION: &str = "https://amoeba.github.io/alembic/";
 const REPOSITORY: &str = "https://github.com/amoeba/alembic";
-const RELEASES: &str = "https://api.github.com/repos/amoeba/alembic/releases";
 
 actions!(
     alembic,
@@ -168,13 +167,6 @@ fn about() {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct Release {
-    tag_name: String,
-    html_url: String,
-    draft: bool,
-}
-
 fn check_for_updates(cx: &mut App) {
     let window = cx.active_window().or(cx.windows().first().copied());
     let Some(window) = window else {
@@ -186,11 +178,6 @@ fn check_for_updates(cx: &mut App) {
         cx.update(|cx| show_update(update, window, cx));
     })
     .detach();
-}
-
-fn fetch_releases() -> Result<Vec<Release>> {
-    let body = crate::http::get(RELEASES)?;
-    serde_json::from_str(&body).context("GitHub sent something unexpected")
 }
 
 fn show_update(update: Result<Option<Release>>, window: AnyWindowHandle, cx: &mut App) {
@@ -228,75 +215,5 @@ fn show_update(update: Result<Option<Release>>, window: AnyWindowHandle, cx: &mu
             }
         })
         .detach();
-    }
-}
-
-/// The newest release that's newer than this version.
-fn newest(releases: Vec<Release>, current: &str) -> Option<Release> {
-    let current = parse_version(current);
-    releases
-        .into_iter()
-        .filter(|release| !release.draft)
-        .filter(|release| parse_version(&release.tag_name) > current)
-        .max_by_key(|release| parse_version(&release.tag_name))
-}
-
-/// What comes after a version's numbers. In the order that these sort in.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Stage {
-    /// Such as `beta.2`, in its parts.
-    Before(Vec<Part>),
-    Release,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Part {
-    Number(u32),
-    Text(String),
-}
-
-/// None if it isn't a version, which sorts before those that are.
-fn parse_version(version: &str) -> Option<([u32; 3], Stage)> {
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let (numbers, stage) = match version.split_once('-') {
-        Some((numbers, stage)) => {
-            let parts = stage.split('.').map(|part| match part.parse() {
-                Ok(number) => Part::Number(number),
-                Err(_) => Part::Text(part.into()),
-            });
-            (numbers, Stage::Before(parts.collect()))
-        }
-        None => (version, Stage::Release),
-    };
-    let mut parsed = [0; 3];
-    for (i, number) in numbers.split('.').enumerate() {
-        *parsed.get_mut(i)? = number.parse().ok()?;
-    }
-    Some((parsed, stage))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_the_newest_release() {
-        let newest = |tags: &[&str], current| {
-            let releases = tags.iter().map(|tag| Release {
-                tag_name: tag.to_string(),
-                html_url: String::new(),
-                draft: *tag == "v9.0.0",
-            });
-            super::newest(releases.collect(), current).map(|release| release.tag_name)
-        };
-        assert_eq!(newest(&["v0.1-beta"], "0.1.0"), None);
-        assert_eq!(newest(&["v0.1.0", "nightly"], "0.1.0"), None);
-        assert_eq!(newest(&[], "0.1.0"), None);
-        let tags = ["v9.0.0", "v0.2.0-beta", "v0.10.0", "v0.9.1"];
-        assert_eq!(newest(&tags, "0.1.0").as_deref(), Some("v0.10.0"));
-        assert_eq!(newest(&["v0.1.0"], "0.1.0-beta").as_deref(), Some("v0.1.0"));
-        let betas = ["v0.2.0-beta.10", "v0.2.0-beta.2", "v0.2.0-beta"];
-        let beta = newest(&betas, "0.2.0-beta.2");
-        assert_eq!(beta.as_deref(), Some("v0.2.0-beta.10"));
     }
 }

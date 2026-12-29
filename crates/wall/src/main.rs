@@ -35,6 +35,7 @@ mod tell;
 mod text_field;
 mod titlebar;
 mod ui;
+mod update;
 mod wine;
 mod wizard;
 
@@ -70,7 +71,7 @@ use wine::RelayStatus;
 use wizard::Wizard;
 
 const STATUS_BAR: f32 = 28.0;
-const SIDEBAR: f32 = 280.0;
+const SIDEBAR: f32 = 320.0;
 const GAP: f32 = 12.0;
 const LABEL: f32 = 24.0;
 const ZOOM: Duration = Duration::from_millis(200);
@@ -78,7 +79,7 @@ const ZOOM: Duration = Duration::from_millis(200);
 const TICK: Duration = Duration::from_millis(250);
 /// The widest a tile gets, however much room there is. Clients only get big when played.
 /// Three fit side by side in a window of the default size.
-const TILE_WIDTH: f32 = 312.0;
+const TILE_WIDTH: f32 = 304.0;
 /// How long the relay can take to start before we offer to start another. Wine takes a
 /// while to set up a prefix.
 const RELAY_START: Duration = Duration::from_secs(45);
@@ -149,6 +150,8 @@ pub enum Event {
     /// Focus has moved. This is which client's own window has the keyboard now, if any.
     #[cfg(any(test, not(target_os = "macos")))]
     Focused(Option<u32>),
+    /// There's a newer release.
+    Update(update::Release),
     /// Some client has a new frame.
     Frame,
 }
@@ -301,6 +304,10 @@ struct Wall {
     /// Accounts whose clients are still to be launched, which happens one at a time.
     launching: HashSet<AccountKey>,
     view: View,
+    /// A newer release, if we've heard of one.
+    update: Option<update::Release>,
+    /// The release whose notice has been dismissed, by its tag.
+    dismissed: Option<String>,
     /// Whether the panel to change the view is open.
     view_open: bool,
     /// The context menu, while it's open.
@@ -472,6 +479,8 @@ impl Wall {
             ticked: HashSet::new(),
             launching: HashSet::new(),
             view: list,
+            update: None,
+            dismissed: None,
             view_open: false,
             menu: None,
             closing: None,
@@ -574,7 +583,9 @@ impl Wall {
         if self.log && !matches!(event, Event::Frame) {
             eprintln!("{event:?}");
         }
+        let known = self.clients.len();
         match event {
+            Event::Update(update) => self.update = Some(update),
             Event::Appeared(pid) => {
                 let first = self.open_clients().next().is_none();
                 let client = self.client(pid);
@@ -757,6 +768,10 @@ impl Wall {
         }
         // Its PID can be another client's by the next event.
         self.check_closing();
+        // Not when we lose the relay, as they're still there then.
+        if self.clients.len() < known {
+            self.leave_elsewhere();
+        }
     }
 
     /// What we know about a client, from now on if it's news to us.
@@ -1461,6 +1476,8 @@ impl Render for Wall {
             .children(front)
             .map(|root| self.with_input(root, cx))
             .child(self.status_bar(frame, cx))
+            // Never over a client, which would get the clicks too.
+            .children((zoomed <= 0.0).then(|| self.update_toast(cx)).flatten())
             .children(self.context_menu(cx))
             .children(self.close_prompt(cx))
             .when(self.menu.is_some(), |root| {
@@ -1577,6 +1594,8 @@ fn main() -> Result<()> {
             if !setup {
                 let _ = sender.unbounded_send(Event::Relay(RelayStatus::Connected));
             }
+            // To see what the notice of a new version looks like.
+            let _ = sender.unbounded_send(Event::Update(update::Release::example("v99.0.0")));
             let backend = fake::start(count, frames.clone(), sender);
             let mut config = fake::config(!setup);
             if !setup {
@@ -1586,6 +1605,7 @@ fn main() -> Result<()> {
         }
         None => {
             let list = View::load(&get_state_dir()?.join("wall.json"));
+            update::watch(sender.clone());
             let backend = Backend::real(platform::title_bar_height(), frames.clone(), sender)?;
             (Config::load(sources(), Arc::new(profile::Real))?, list, backend)
         }

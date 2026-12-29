@@ -42,7 +42,7 @@ In each prefix it picks the final (2016) client over older copies, and it uses t
 
 ### The client list
 
-The sidebar lists every account on every server, plus any client that was started elsewhere. Click a running client to play it, or click stopped accounts to pick them and then launch them all, even across servers. No client starts by itself, and you choose the character in the client.
+The sidebar lists every account on every server, plus any client that was started elsewhere. Click a running client to play it, or click stopped accounts to pick them and then launch them all, even across servers. The rail down the left edge narrows the list to one server, and a green dot marks those with clients running. No client starts by itself, and you choose the character in the client.
 
 - **All, Running, Stopped** filter the list.
 - **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
@@ -53,12 +53,16 @@ This only changes the sidebar: the wall always shows every running client, and t
 Right-click for more:
 
 - **An account that isn't running:** launch only that one, with or without the relay this once, or pick it.
-- **A group's heading:** launch or pick every account in it that isn't running. **Launch All** leaves what you've picked in other groups.
+- **A group's heading, or a server on the rail:** launch or pick every account in it that isn't running. **Launch All** leaves what you've picked in other groups.
 - **A running client**, in the list or on the wall: play it, show its chat, recall its character, inject or eject the relay, or close it. Chat and recalls need the relay, and recalls need a character in the world.
+
+### New versions
+
+Wall looks for a newer release on GitHub when it starts, and every six hours, the same way as **Check for Updates…** below. If there is one, a notice stays in the bottom right corner until you dismiss it. It's hidden while you play a client, and dismissing it lasts until you quit. `--fake` shows a made-up one.
 
 ### Signing in without passwords
 
-At the bottom of the sidebar is who you're signed in as, for servers that let you play with an identity you already have, such as a Bluesky account. Click **Sign In** to do that in your browser. After that, clicking it offers:
+The round picture at the bottom of the server rail is who you're signed in as, for servers that let you play with an identity you already have, such as a Bluesky account. Click it to sign in in your browser. While you do, clicking it offers to cancel. After that, clicking it offers:
 
 - **Create Account…**, on any server that the [sign-in website](https://ac.treestats.net) knows. This opens **Accounts** in **Settings**, which lists yours. An account from another computer is added the same way.
 - **Sign Out**. Your accounts stay yours, but aren't listed until you sign in again.
