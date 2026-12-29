@@ -1,6 +1,9 @@
 //! The list of clients beside the wall: every account, running or not, and any client
 //! that was started elsewhere.
 //!
+//! A rail of servers runs down its left edge, as in Discord and Slack, which narrows the
+//! list to one of them.
+//!
 //! The controls copy Linear's issue lists. Tabs for the filter you switch most are always
 //! visible, and one button opens a panel with how to group and order the rest.
 
@@ -8,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, Stateful, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
@@ -16,9 +19,11 @@ use crate::backend::LaunchOptions;
 use crate::context_menu::Target;
 use crate::graphics::Graphics;
 use crate::platform::SETTINGS_KEYS;
-use crate::ui::{ACCENT, CHOSEN, HOVER, MUTED, pill};
+use crate::ui::{ACCENT, CHOSEN, GOOD, HOVER, MUTED, RAISED, TEXT, pill, tooltip};
 use crate::{CLIENT_START, Client, SIDEBAR, STATUS_BAR, Wall};
 
+/// The width of the server rail, which is part of the sidebar's.
+const RAIL: f32 = 52.0;
 /// The height of the tabs, which the panel opens under.
 const TABS: f32 = 40.0;
 
@@ -48,11 +53,32 @@ pub enum OrderBy {
     Health,
 }
 
+/// Whose clients are listed, as chosen on the rail.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Place {
+    #[default]
+    Everywhere,
+    /// A server, by name.
+    Server(String),
+    /// Clients that were started elsewhere.
+    Elsewhere,
+}
+
+/// Accounts to launch or pick all at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Batch {
+    /// A group in the list, by its ID.
+    Group(usize),
+    /// A server on the rail, by its index.
+    Server(usize),
+}
+
 /// What the sidebar lists, and how. Saved between runs.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct View {
     show: Show,
+    place: Place,
     group: GroupBy,
     order: OrderBy,
     /// Titles of groups that are folded away.
@@ -194,6 +220,13 @@ fn arrange(mut entries: Vec<Entry>, view: &View, servers: &[String]) -> Vec<Grou
     groups.into_values().collect()
 }
 
+/// What stands for a server on the rail: the first letters of its first two words.
+fn initials(name: &str) -> String {
+    let words = name.split(|c: char| !c.is_alphanumeric());
+    let letters = words.filter_map(|word| word.chars().next());
+    letters.take(2).flat_map(char::to_uppercase).collect()
+}
+
 /// Compare names ignoring case, and with "Mule 2" before "Mule 10".
 fn natural(a: &str, b: &str) -> Ordering {
     fn parts(name: &str) -> Vec<(u128, String)> {
@@ -274,8 +307,32 @@ impl Wall {
         cx.notify();
     }
 
+    /// The chosen place, unless its server or clients are gone.
+    fn place(&self, entries: &[Entry]) -> Place {
+        let there = match &self.view.place {
+            Place::Everywhere => true,
+            Place::Server(name) => self.servers.iter().any(|server| server.name == *name),
+            Place::Elsewhere => entries.iter().any(|entry| entry.server.is_none()),
+        };
+        if there {
+            self.view.place.clone()
+        } else {
+            Place::Everywhere
+        }
+    }
+
+    fn is_in(&self, place: &Place, entry: &Entry) -> bool {
+        match place {
+            Place::Everywhere => true,
+            Place::Server(name) => entry.server.is_some_and(|i| self.servers[i].name == *name),
+            Place::Elsewhere => entry.server.is_none(),
+        }
+    }
+
     /// What's listed, in groups. Folded groups have all of their entries too.
-    fn groups(&self, entries: Vec<Entry>) -> Vec<Group> {
+    fn groups(&self, mut entries: Vec<Entry>) -> Vec<Group> {
+        let place = self.place(&entries);
+        entries.retain(|entry| self.is_in(&place, entry));
         let servers: Vec<String> = self.servers.iter().map(|s| s.name.clone()).collect();
         arrange(entries, &self.view, &servers)
     }
@@ -306,12 +363,20 @@ impl Wall {
             })
     }
 
-    /// The accounts in a group to launch or pick all at once, in the config's order. This
+    /// The accounts in a batch to launch or pick all at once, in the config's order. This
     /// leaves out any that could have a client.
-    pub fn stopped_in(&self, group: usize) -> Vec<usize> {
-        let mut groups = self.groups(self.entries()).into_iter();
-        let entries = groups.find(|g| g.id == group).map(|g| g.entries);
-        let stopped = entries.into_iter().flatten().filter(|e| e.pid.is_none());
+    pub fn stopped_in(&self, batch: Batch) -> Vec<usize> {
+        let entries: Vec<Entry> = match batch {
+            Batch::Group(id) => {
+                let mut groups = self.groups(self.entries()).into_iter();
+                groups.find(|g| g.id == id).map(|g| g.entries).unwrap_or_default()
+            }
+            Batch::Server(i) => {
+                let entries = self.entries().into_iter();
+                entries.filter(|e| e.server == Some(i)).collect()
+            }
+        };
+        let stopped = entries.into_iter().filter(|e| e.pid.is_none());
         let mut accounts: Vec<usize> = stopped
             .filter_map(|e| e.account)
             .filter(|&i| !self.may_have_client(i))
@@ -321,15 +386,33 @@ impl Wall {
     }
 
     pub fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let entries = self.entries();
+        let mut entries = self.entries();
+        let place = self.place(&entries);
+        let rail = self.rail(&entries, &place, cx);
+        entries.retain(|entry| self.is_in(&place, entry));
         let tabs = self.tabs(&entries, cx);
+        // Picks made in other places are still launched, so say so.
+        let hidden = self
+            .ticked
+            .iter()
+            .filter(|&&i| !entries.iter().any(|e| e.account == Some(i)))
+            .count();
         let groups = self.groups(entries);
         let empty = groups.is_empty();
 
+        // A single server needs a title, rather than a group heading.
+        let title = match &place {
+            Place::Everywhere => None,
+            Place::Server(name) => Some(name.clone()),
+            Place::Elsewhere => Some("Started elsewhere".into()),
+        };
+        let titled = title.is_some() && self.view.group != GroupBy::Status;
         let mut list = Vec::new();
         for (i, group) in groups.into_iter().enumerate() {
             let mut open = true;
-            if let Some(title) = group.title {
+            if let Some(title) = group.title
+                && !titled
+            {
                 open = !self.view.collapsed.contains(&title);
                 list.push(
                     group_heading(i, group.id, title, group.entries.len(), open, cx).into_any_element(),
@@ -342,23 +425,29 @@ impl Wall {
             }
         }
 
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .bottom(px(STATUS_BAR))
-            .w(px(SIDEBAR))
+        let column = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x16181c))
-            .text_sm()
+            .children(title.map(|title| {
+                div()
+                    .debug_selector(|| "place-title".into())
+                    .flex_none()
+                    .px_3()
+                    .pt_3()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title)
+            }))
             .child(tabs)
             .child(
                 div()
                     .id("sidebar")
                     .flex_1()
                     .min_h_0()
-                    .px_3()
+                    .px_2()
                     .pb_3()
                     .overflow_y_scroll()
                     .flex()
@@ -368,6 +457,9 @@ impl Wall {
                         let text = match self.view.show {
                             Show::Running => "No clients are running.".into(),
                             Show::Stopped => "Every account is running.".into(),
+                            Show::All if place != Place::Everywhere => {
+                                "No accounts on this server.".into()
+                            }
                             Show::All => {
                                 format!("No accounts yet. Add one in Settings ({SETTINGS_KEYS}).")
                             }
@@ -379,8 +471,143 @@ impl Wall {
             .when(self.view.show != Show::Running, |sidebar| {
                 sidebar
                     .child(self.relay_choice(cx))
-                    .child(self.launch_button(cx))
-            })
+                    .child(self.launch_button(hidden, cx))
+            });
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .bottom(px(STATUS_BAR))
+            .w(px(SIDEBAR))
+            .flex()
+            .bg(rgb(0x16181c))
+            .text_sm()
+            .child(rail)
+            .child(column)
+    }
+
+    /// Every server, to narrow the list to one of them.
+    fn rail(&self, entries: &[Entry], place: &Place, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let running = |to: &Place| {
+            let entries = entries.iter().filter(|e| e.pid.is_some());
+            entries.filter(|e| self.is_in(to, e)).count()
+        };
+        let icon = |id: (&'static str, usize), label: String, name: String, to: Place| {
+            let chosen = *place == to;
+            let live = running(&to) > 0;
+            let tip = match running(&to) {
+                0 => name,
+                count => format!("{name}  ·  {count} running"),
+            };
+            let button = div()
+                .id(id)
+                .debug_selector(|| format!("{}-{}", id.0, id.1))
+                .flex_none()
+                .size(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .map(|icon| {
+                    if chosen {
+                        icon.rounded(px(10.0)).bg(rgb(ACCENT)).text_color(rgb(TEXT))
+                    } else {
+                        icon.rounded_full()
+                            .bg(rgb(RAISED))
+                            .text_color(rgb(MUTED))
+                            .hover(|icon| icon.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                    }
+                })
+                .child(label)
+                .tooltip(tooltip(tip))
+                .on_click(cx.listener(move |wall, _, _, cx| {
+                    let to = to.clone();
+                    wall.set_view(|view| view.place = to, cx);
+                }));
+            (button, chosen, live)
+        };
+        let slot = |(button, chosen, live): (Stateful<Div>, bool, bool)| {
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .flex()
+                .justify_center()
+                .when(chosen, |slot| {
+                    slot.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(8.0))
+                            .w(px(3.0))
+                            .h(px(20.0))
+                            .rounded_r_md()
+                            .bg(rgb(TEXT)),
+                    )
+                })
+                .child(button)
+                // Something is running there.
+                .when(live, |slot| {
+                    slot.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right(px(7.0))
+                            .size(px(9.0))
+                            .rounded_full()
+                            .bg(rgb(GOOD)),
+                    )
+                })
+        };
+
+        let mut slots = vec![slot(icon(
+            ("everywhere", 0),
+            "All".into(),
+            "All servers".into(),
+            Place::Everywhere,
+        ))
+        .into_any_element()];
+        for (i, server) in self.servers.iter().enumerate() {
+            let to = Place::Server(server.name.clone());
+            let (button, chosen, live) =
+                icon(("server", i), initials(&server.name), server.name.clone(), to);
+            let button = button.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |wall, event: &MouseDownEvent, _, cx| {
+                    wall.open_menu(Target::Batch(Batch::Server(i)), event.position, cx)
+                }),
+            );
+            slots.push(slot((button, chosen, live)).into_any_element());
+        }
+        if entries.iter().any(|entry| entry.server.is_none()) {
+            let other = icon(("elsewhere", 0), "?".into(), "Started elsewhere".into(), Place::Elsewhere);
+            slots.push(slot(other).into_any_element());
+        }
+
+        let servers = div()
+            .id("rail")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .children(slots);
+        div()
+            .flex_none()
+            .w(px(RAIL))
+            .h_full()
+            .py_2()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .bg(rgb(0x101114))
+            .child(servers.w_full())
+            // Who you are stays at the bottom, however many servers there are.
             .child(self.profile(cx))
     }
 
@@ -464,7 +691,7 @@ impl Wall {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .absolute()
                     .top(px(TABS))
-                    .left(px(12.0))
+                    .left(px(RAIL + 12.0))
                     .w(px(320.0))
                     .p_3()
                     .flex()
@@ -629,7 +856,7 @@ impl Wall {
             }))
     }
 
-    fn launch_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn launch_button(&self, hidden: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let count = self.ticked.len();
         div()
             .id("launch")
@@ -649,7 +876,10 @@ impl Wall {
                     button
                         .bg(rgb(0x3b6fd4))
                         .cursor_pointer()
-                        .child(format!("Launch {count}"))
+                        .child(match hidden {
+                            0 => format!("Launch {count}"),
+                            _ => format!("Launch {count} ({hidden} not shown)"),
+                        })
                         .on_click(cx.listener(|wall, _, _, cx| {
                             wall.launch();
                             cx.notify();
@@ -703,7 +933,7 @@ fn group_heading(
         }))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(Target::Group(id), event.position, cx)),
+            cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(Target::Batch(Batch::Group(id)), event.position, cx)),
         )
 }
 
@@ -927,5 +1157,44 @@ mod tests {
         std::fs::write(&path, "nonsense").unwrap();
         assert_eq!(View::load(&path).group, GroupBy::default());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn initials_of_server_names() {
+        assert_eq!(initials("Fake server"), "FS");
+        assert_eq!(initials("another-fake server"), "AF");
+        assert_eq!(initials("Coldeve"), "C");
+    }
+
+    #[gpui::test]
+    fn the_rail_narrows_the_list_to_a_server(cx: &mut TestAppContext) {
+        cx.update(|cx| fake::config(true).share(cx));
+        let (wall, cx) = cx.add_window_view(|window, cx| {
+            let events = unbounded().1;
+            Wall::new(View::default(), Backend::inert(), Frames::default(), events, None, window, cx)
+        });
+        cx.run_until_parked();
+
+        click(cx, "account-1");
+        click(cx, "server-1");
+        assert!(cx.debug_bounds("account-1").is_none());
+        assert!(cx.debug_bounds("account-13").is_some());
+        assert!(cx.debug_bounds("place-title").is_some());
+        assert!(cx.debug_bounds("heading-0").is_none());
+        // What was picked elsewhere still is.
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.ticked.contains(&1));
+            let there = wall.stopped_in(Batch::Server(1));
+            assert!(there.contains(&13) && !there.contains(&1));
+        });
+
+        // A server that's been removed leaves us looking everywhere.
+        wall.update(cx, |wall, cx| {
+            wall.set_view(|view| view.place = Place::Server("Gone".into()), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-1").is_some());
+        click(cx, "everywhere-0");
+        assert!(cx.debug_bounds("heading-0").is_some());
     }
 }

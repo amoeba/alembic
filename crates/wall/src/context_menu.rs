@@ -6,6 +6,7 @@ use gpui::{
 };
 use libalembic::link::Part;
 
+use crate::sidebar::Batch;
 use crate::Wall;
 use crate::backend::LaunchOptions;
 use crate::pages::{Page, RECALLS};
@@ -20,8 +21,8 @@ pub enum Target {
     Client(u32),
     /// An account that isn't running, by its index.
     Account(usize),
-    /// A group in the sidebar, by its ID.
-    Group(usize),
+    /// A group or server in the sidebar.
+    Batch(Batch),
     /// Who's signed in.
     Profile,
 }
@@ -46,11 +47,12 @@ enum Action {
     Close(u32),
     Launch(usize, LaunchOptions),
     Pick(usize),
-    LaunchGroup(usize),
-    /// Pick all of a group, or none of it.
-    PickGroup(usize, bool),
+    LaunchBatch(Batch),
+    /// Pick all of a batch, or none of it.
+    PickBatch(Batch, bool),
     CreateAccount,
     SignOut,
+    CancelSignIn,
 }
 
 type Item = (SharedString, Action);
@@ -139,7 +141,11 @@ impl Wall {
                 ]
             }
             Target::Profile => {
-                if !self.config.read(cx).profile.is_signed_in() {
+                let profile = &self.config.read(cx).profile;
+                if profile.is_signing_in() {
+                    return vec![vec![("Cancel Sign-In".into(), Action::CancelSignIn)]];
+                }
+                if !profile.is_signed_in() {
                     return Vec::new();
                 }
                 vec![
@@ -147,7 +153,7 @@ impl Wall {
                     vec![("Sign Out".into(), Action::SignOut)],
                 ]
             }
-            Target::Group(id) => {
+            Target::Batch(id) => {
                 let stopped = self.stopped_in(id);
                 if stopped.is_empty() {
                     return Vec::new();
@@ -155,8 +161,8 @@ impl Wall {
                 let all = stopped.iter().all(|i| self.ticked.contains(i));
                 let pick = if all { "Unpick All" } else { "Pick All" };
                 vec![
-                    vec![("Launch All".into(), Action::LaunchGroup(id))],
-                    vec![(pick.into(), Action::PickGroup(id, !all))],
+                    vec![("Launch All".into(), Action::LaunchBatch(id))],
+                    vec![(pick.into(), Action::PickBatch(id, !all))],
                 ]
             }
         }
@@ -192,15 +198,16 @@ impl Wall {
                 self.launch_accounts(vec![i], options);
             }
             Action::Pick(i) => self.toggle_picked(i),
-            Action::LaunchGroup(id) => {
+            Action::LaunchBatch(id) => {
                 let stopped = self.stopped_in(id);
                 self.ticked.retain(|i| !stopped.contains(i));
                 self.launch_accounts(stopped, self.view.launch);
             }
             Action::CreateAccount => cx.defer(|cx| settings::open_at(Some(Pane::Accounts), cx)),
+            Action::CancelSignIn => self.config.update(cx, |config, cx| config.cancel_sign_in(cx)),
             Action::SignOut => self.config.update(cx, |config, cx| config.sign_out(cx)),
-            Action::PickGroup(id, true) => self.ticked.extend(self.stopped_in(id)),
-            Action::PickGroup(id, false) => {
+            Action::PickBatch(id, true) => self.ticked.extend(self.stopped_in(id)),
+            Action::PickBatch(id, false) => {
                 let stopped = self.stopped_in(id);
                 self.ticked.retain(|i| !stopped.contains(i));
             }
