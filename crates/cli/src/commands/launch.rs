@@ -108,7 +108,9 @@ pub fn preset_launch(
 
     let named = SettingsManager::get(|settings| {
         with_password(settings, server_name.as_deref(), account_name.as_deref())
-    });
+            .map_err(|error| error.to_string())
+    })
+    .map_err(anyhow::Error::msg);
     if let (Some(server), Some(account)) = (&server_name, &account_name) {
         // Without its owner signed in, a password still works.
         match Identity::load() {
@@ -167,7 +169,13 @@ fn with_password(
                 .filter(|(_, it)| it.name == name)
                 .map(|(i, _)| i)
                 .collect();
-            let with_account = same.iter().find(|i| on(**i).is_some());
+            let selected = settings.get_selected_account();
+            let selected = selected
+                .map(|it| it.server_index)
+                .filter(|_| account.is_none());
+            let with_account = same
+                .iter()
+                .find(|i| on(**i).is_some() || Some(**i) == selected);
             let i = with_account.or(same.first()).copied();
             i.with_context(|| not_found("Server", name, both))?
         }
@@ -321,6 +329,10 @@ mod tests {
         assert_eq!(password(&settings, Some("here"), None), here);
         assert_eq!(password(&settings, None, None), here);
         assert_eq!(password(&settings, Some("other"), None), None);
+        // Two servers can have the same name.
+        settings.servers[0].name = "here".into();
+        assert_eq!(password(&settings, Some("here"), None), here);
+        settings.servers[0].name = "other".into();
         settings.accounts.pop();
         assert_eq!(password(&settings, Some("here"), me), None);
         assert_eq!(password(&settings, None, me), None);

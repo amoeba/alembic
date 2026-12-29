@@ -34,33 +34,30 @@ impl Widget for &mut AccountPicker {
         }) {
             let mut settings = s.lock().unwrap();
 
-            let account_names: Vec<String> = settings
-                .accounts
-                .iter()
-                .filter(|account| {
-                    self.selected_server.is_some()
-                        && account.server_index == self.selected_server.unwrap()
-                })
-                .map(|account| account.username.clone())
+            let accounts: Vec<(usize, String)> = self
+                .selected_server
+                .into_iter()
+                .flat_map(|server| settings.accounts_on(server))
+                .map(|(index, account)| (index, account.username.clone()))
                 .collect();
 
-            let selected_text = if !account_names.is_empty() {
-                settings
-                    .selected_account
-                    .and_then(|index| account_names.get(index).cloned())
-                    .unwrap_or_else(|| "Pick an account".to_string())
-            } else {
+            let selected_text = if self.selected_server.is_none() {
                 "Pick a server".to_string()
+            } else {
+                let selected = accounts
+                    .iter()
+                    .find(|(index, _)| Some(*index) == settings.selected_account);
+                selected.map_or("Pick an account".to_string(), |(_, name)| name.clone())
             };
 
             egui::ComboBox::from_id_salt("Account")
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
-                    for (index, name) in account_names.iter().enumerate() {
+                    for (index, name) in &accounts {
                         if ui
                             .selectable_value(
                                 &mut settings.selected_account,
-                                Some(index),
+                                Some(*index),
                                 name.clone(),
                             )
                             .changed()

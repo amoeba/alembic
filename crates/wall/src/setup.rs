@@ -1039,3 +1039,37 @@ fn note(color: u32, text: String) -> AnyElement {
         .child(text)
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::fake;
+
+    #[gpui::test]
+    fn a_name_typed_while_creating_an_account_stays(cx: &mut TestAppContext) {
+        cx.update(|cx| fake::config(true).share(cx));
+        let (panes, cx) =
+            cx.add_window_view(|window, cx| Panes::new(Pane::Accounts, false, window, cx));
+        panes.update(cx, |panes, cx| {
+            panes.config.update(cx, |config, cx| config.sign_in(cx));
+        });
+        cx.run_until_parked();
+        panes.update(cx, |panes, cx| {
+            let set = |field: &Entity<TextField>, text, cx: &mut Context<Panes>| {
+                field.update(cx, |field, cx| field.set_text(text, cx));
+            };
+            set(&panes.identity_server, "ticket.fake", cx);
+            set(&panes.identity_account, "one", cx);
+            panes.create_account(cx);
+            set(&panes.identity_account, "two", cx);
+        });
+        cx.run_until_parked();
+        panes.read_with(cx, |panes, cx| {
+            let names = panes.config.read(cx).profile.identity.accounts();
+            assert_eq!(names.map(|it| &*it.account).collect::<Vec<_>>(), ["one"]);
+            assert_eq!(panes.identity_account.read(cx).text(), "two");
+        });
+    }
+}

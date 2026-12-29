@@ -330,6 +330,19 @@ impl AlembicSettings {
         self.selected_account.and_then(|idx| self.accounts.get(idx))
     }
 
+    /// The accounts on a server, with their indices among all of them.
+    pub fn accounts_on(&self, server: usize) -> impl Iterator<Item = (usize, &Account)> {
+        let accounts = self.accounts.iter().enumerate();
+        accounts.filter(move |(_, account)| account.server_index == server)
+    }
+
+    /// The selected account, if it's on the selected server. Its password is none of another
+    /// server's business.
+    pub fn get_selected_account_there(&self) -> Option<&Account> {
+        let account = self.get_selected_account()?;
+        (Some(account.server_index) == self.selected_server).then_some(account)
+    }
+
     /// Get the selected DLL for the selected client
     pub fn get_selected_dll(&self) -> Option<&InjectConfig> {
         self.get_selected_client()
@@ -1083,5 +1096,24 @@ mod tests {
             selected_dll: None,
         });
         assert!(!by_hand.is_same(&windows));
+    }
+
+    #[test]
+    fn accounts_only_count_on_their_own_server() {
+        let mut settings = AlembicSettings::new();
+        for (server_index, username) in [(0, "a"), (1, "b"), (0, "c"), (1, "d")] {
+            settings.accounts.push(Account {
+                server_index,
+                username: username.into(),
+                password: String::new(),
+            });
+        }
+        let there = settings.accounts_on(1).map(|(i, it)| (i, &*it.username));
+        assert_eq!(there.collect::<Vec<_>>(), [(1, "b"), (3, "d")]);
+
+        (settings.selected_server, settings.selected_account) = (Some(1), Some(3));
+        assert_eq!(settings.get_selected_account_there().unwrap().username, "d");
+        settings.selected_account = Some(0);
+        assert!(settings.get_selected_account_there().is_none());
     }
 }
