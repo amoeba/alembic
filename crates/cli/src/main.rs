@@ -599,8 +599,25 @@ mod tests {
 
     #[test]
     fn logging_in_belongs_to_accounts() {
-        let login = "alembic account login https://ac.example.org --server here --account -me";
-        assert!(Cli::try_parse_from(login.split(' ')).is_ok());
+        let login = |args: &str| {
+            let args = format!("alembic account login {args}");
+            match Cli::try_parse_from(args.split(' ')).unwrap().command {
+                Commands::Account {
+                    command: LoginCommands::Login(args),
+                } => (args.server, args.account, args.site),
+                _ => unreachable!(),
+            }
+        };
+        let default = "https://ac.treestats.net";
+        assert_eq!(login("here"), ("here".into(), None, default.into()));
+        assert_eq!(
+            login("here --account -me --site http://localhost:5000"),
+            (
+                "here".into(),
+                Some("-me".into()),
+                "http://localhost:5000".into()
+            )
+        );
     }
 
     #[test]
