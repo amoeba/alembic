@@ -33,6 +33,33 @@ pub fn wine_command(client: &WineClientConfig) -> Command {
     command
 }
 
+/// Fail if the client or the DLL isn't in the client's Wine prefix. Wine would make a new
+/// prefix if it's not there at all. Skips what it can't look up.
+pub(super) fn check_files(
+    client: &WineClientConfig,
+    dll: Option<&InjectConfig>,
+) -> Result<(), std::io::Error> {
+    let Some(prefix) = client.launch_command.env.get("WINEPREFIX") else {
+        return Ok(());
+    };
+    let files = [
+        ("Client executable", Some(client.client_path())),
+        ("DLL", dll.map(|dll| dll.dll_path.as_path())),
+    ];
+    for (name, path) in files {
+        if let Some(path) = path
+            && let Ok(path) = windows_to_unix_path(prefix.as_ref(), path)
+            && !path.exists()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{name} not found in wine prefix: {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct WineLauncherImpl {
     config: WineClientConfig,
     inject_config: Option<InjectConfig>,
@@ -77,32 +104,7 @@ impl ClientLauncher for WineLauncherImpl {
         let client_exe = self.config.client_path().display().to_string();
         let launch_cmd = &self.config.launch_command;
 
-        // Verify paths exist on the host filesystem before launching
-        if let Some(prefix_str) = launch_cmd.env.get("WINEPREFIX") {
-            let prefix = std::path::Path::new(prefix_str);
-
-            if let Ok(unix_client) = windows_to_unix_path(prefix, self.config.client_path())
-                && !unix_client.exists()
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "Client executable not found in wine prefix: {}",
-                        unix_client.display()
-                    ),
-                ));
-            }
-
-            if let Some(inject_config) = &self.inject_config
-                && let Ok(unix_dll) = windows_to_unix_path(prefix, &inject_config.dll_path)
-                && !unix_dll.exists()
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("DLL not found in wine prefix: {}", unix_dll.display()),
-                ));
-            }
-        }
+        check_files(&self.config, self.inject_config.as_ref())?;
 
         // Build command: program + pre-args + cork + cork-args
         let mut cmd = Command::new(&launch_cmd.program);

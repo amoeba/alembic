@@ -104,6 +104,7 @@ impl Launch<'_> {
             ClientConfigType::Windows(_) => Command::new(self.cork),
             #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
             ClientConfigType::Wine(client) => {
+                super::wine::check_files(client, self.dll)?;
                 let mut command = super::wine::wine_command(client);
                 command.arg(self.cork);
                 command
@@ -140,14 +141,27 @@ mod tests {
     };
 
     fn start(script: &str, login: Login, dll: Option<&InjectConfig>) -> Result<Launched> {
+        start_in(None, script, login, dll)
+    }
+
+    fn start_in(
+        prefix: Option<&Path>,
+        script: &str,
+        login: Login,
+        dll: Option<&InjectConfig>,
+    ) -> Result<Launched> {
+        let mut command = LaunchCommand::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .env("WINEDEBUG", "+process");
+        if let Some(prefix) = prefix {
+            command = command.env("WINEPREFIX", prefix.to_str().unwrap());
+        }
         let client = ClientConfigType::Wine(WineClientConfig {
             name: "Test".into(),
             client_path: r"C:\AC\acclient.exe".into(),
-            launch_command: LaunchCommand::new("sh")
-                .arg("-c")
-                .arg(script)
-                .arg("sh")
-                .env("WINEDEBUG", "+process"),
+            launch_command: command,
             dlls: vec![],
             selected_dll: None,
         });
@@ -222,6 +236,29 @@ mod tests {
     fn keeps_wine_from_printing_the_command_line() {
         let script = r#"[ "$WINEDEBUG" = -all ] && echo PID 1"#;
         start(script, Login::Ticket("abc"), None).unwrap();
+    }
+
+    #[test]
+    fn does_not_run_wine_without_the_files() {
+        let prefix = tempfile::tempdir().unwrap();
+        let dll = InjectConfig {
+            dll_path: r"C:\Inject.dll".into(),
+            dll_type: DllType::Decal,
+            startup_function: None,
+        };
+        let start = || {
+            let login = Login::Ticket("abc");
+            start_in(Some(prefix.path()), "echo PID 1", login, Some(&dll))
+        };
+        let drive = prefix.path().join("drive_c");
+        for file in ["AC/acclient.exe", "Inject.dll"] {
+            let file = drive.join(file);
+            let error = start().unwrap_err().to_string();
+            assert!(error.contains(file.to_str().unwrap()), "{error}");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        start().unwrap();
     }
 
     #[test]
