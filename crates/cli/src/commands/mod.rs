@@ -7,3 +7,4 @@ pub mod launch;
 pub mod running;
 pub mod scan;
 pub mod server;
+pub mod sign_in;
