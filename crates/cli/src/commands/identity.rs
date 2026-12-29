@@ -4,10 +4,12 @@
 //! they create an account or play on it. Whose an account is, is up to its server. We only
 //! remember them for the player.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use libalembic::command_line::{Login, arguments_for};
 use libalembic::settings::{get_state_dir, write_private};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
@@ -84,12 +86,22 @@ impl Identity {
         serde_json::from_str(&text.with_context(what)?).with_context(what)
     }
 
-    pub fn save(&self) -> Result<()> {
-        self.save_to(&path()?)
+    /// Change what's saved. Others may be changing it too, so don't load it long before.
+    pub fn change<T>(change: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        Self::change_in(&path()?, change)
     }
 
-    fn save_to(&self, path: &Path) -> Result<()> {
-        write_private(path, &serde_json::to_string_pretty(self)?)
+    fn change_in<T>(path: &Path, change: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        // Saving replaces the file itself, so that can't be what's locked.
+        let lock = File::create(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut identity = Self::load_from(path)?;
+        let result = change(&mut identity);
+        write_private(path, &serde_json::to_string_pretty(&identity)?)?;
+        Ok(result)
     }
 
     pub fn signed_in(&self) -> Result<&SignedIn> {
@@ -97,12 +109,9 @@ impl Identity {
         signed_in.context("You aren't signed in. Use 'alembic account login'")
     }
 
-    fn add(&mut self, server: &str, account: &str) {
-        let Some(signed_in) = &self.signed_in else {
-            return;
-        };
+    fn add(&mut self, did: &str, server: &str, account: &str) {
         let account = Account {
-            did: signed_in.did.clone(),
+            did: did.into(),
             server: server.into(),
             account: account.into(),
         };
@@ -166,13 +175,17 @@ impl SignedIn {
 
     /// End the session, so that nobody can use it anymore.
     pub fn end(&self) -> Result<()> {
-        ureq::delete(self.site.join("/session")?.as_str())
+        let answer = ureq::delete(self.site.join("/session")?.as_str())
             .config()
             .timeout_global(Some(TIMEOUT))
             .max_redirects(0)
+            .http_status_as_error(false)
             .build()
             .header("Authorization", format!("Bearer {}", self.session))
             .call()?;
+        let status = answer.status();
+        // It may have ended already.
+        ensure!(status.is_success() || status == 401, "{status}");
         Ok(())
     }
 }
@@ -184,7 +197,9 @@ fn read<T: DeserializeOwned>(answer: &mut ureq::http::Response<ureq::Body>) -> R
 }
 
 pub fn create(server: &str, account: &str) -> Result<()> {
-    let mut identity = Identity::load()?;
+    // Or else nobody could play on it.
+    arguments_for("host", "9000", account, Login::Ticket("ticket"))?;
+    let identity = Identity::load()?;
     let signed_in = identity.signed_in()?;
     let given = signed_in.ticket(server, account, true)?;
     create::ask(
@@ -198,8 +213,7 @@ pub fn create(server: &str, account: &str) -> Result<()> {
         given.server.name
     );
     println!("  alembic launch --server {server} --account {account}");
-    identity.add(server, account);
-    identity.save()
+    Identity::change(|identity| identity.add(&signed_in.did, server, account))
 }
 
 pub fn list() -> Result<()> {
@@ -220,13 +234,11 @@ pub fn list() -> Result<()> {
 }
 
 pub fn log_out() -> Result<()> {
-    let mut identity = Identity::load()?;
-    let Some(signed_in) = identity.signed_in.take() else {
+    // Forget it first, as that has to work without the website too.
+    let Some(signed_in) = Identity::change(|identity| identity.signed_in.take())? else {
         println!("You aren't signed in.");
         return Ok(());
     };
-    // Forget it first, as that has to work without the website too.
-    identity.save()?;
     if let Err(error) = signed_in.end() {
         eprintln!(
             "Warning: couldn't tell {} ({error}). If someone copied your login, it keeps working there until 90 days after they last use it",
@@ -260,7 +272,7 @@ mod tests {
             ..Default::default()
         };
         for (server, account) in [("one", "a"), ("two", "x"), ("one", "b"), ("one", "a")] {
-            identity.add(server, account);
+            identity.add("did:web:bob", server, account);
         }
         let expected = [("one", vec!["a", "b"]), ("two", vec!["x"])];
         assert_eq!(identity.list(), expected);
@@ -269,8 +281,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("alembic-identity-{}", std::process::id()));
         let path = dir.join("identity.json");
         assert_eq!(Identity::load_from(&path).unwrap(), Identity::default());
-        identity.save_to(&path).unwrap();
-        assert_eq!(Identity::load_from(&path).unwrap(), identity);
+        Identity::change_in(&path, |it| it.signed_in = identity.signed_in.clone()).unwrap();
+        // As several programs at once
+        std::thread::scope(|scope| {
+            for account in &identity.accounts {
+                let add =
+                    |it: &mut Identity| it.add(&account.did, &account.server, &account.account);
+                let path = &path;
+                scope.spawn(move || Identity::change_in(path, add).unwrap());
+            }
+        });
+        let saved = Identity::load_from(&path).unwrap();
+        assert_eq!(saved.signed_in, identity.signed_in);
+        assert_eq!(saved.accounts.len(), 3);
+        assert!(
+            identity
+                .accounts
+                .iter()
+                .all(|it| saved.accounts.contains(it))
+        );
         std::fs::remove_dir_all(dir).unwrap();
 
         // They're still there when bob is back.
@@ -282,6 +311,39 @@ mod tests {
         assert!(identity.list().is_empty());
         identity.signed_in = Some(bob("https://ac.example.org"));
         assert_eq!(identity.list(), expected);
+    }
+
+    #[test]
+    fn accounts_need_names_that_the_game_can_take() {
+        for name in ["", "a\"b", "żółw"] {
+            let error = create("server", name).unwrap_err().to_string();
+            assert!(error.contains("account name"), "{error}");
+        }
+    }
+
+    #[test]
+    fn sessions_can_have_ended_already() {
+        for (status, ended) in [
+            ("204 No Content", true),
+            ("401 Unauthorized", true),
+            ("500 Oh No", false),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let site = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let length = stream.read(&mut [0; 4096]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                length
+            });
+            let end = bob(&format!("http://127.0.0.1:{port}")).end();
+            assert_eq!(end.is_ok(), ended, "{status}");
+            site.join().unwrap();
+        }
     }
 
     #[test]

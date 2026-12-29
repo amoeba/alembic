@@ -54,7 +54,7 @@ struct Trade<'a> {
 pub fn login(args: LoginArgs) -> Result<()> {
     let site = parse_site(&args.site)?;
     // Find out if that's broken before the player signs in.
-    let mut identity = Identity::load()?;
+    Identity::load()?;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Couldn't listen")?;
     let secret = Base64UrlUnpadded::encode_string(&rand::random::<[u8; 32]>());
@@ -92,8 +92,7 @@ pub fn login(args: LoginArgs) -> Result<()> {
     println!("  alembic account list");
     println!("To create one:");
     println!("  alembic account create <server> <name>");
-    let old = identity.signed_in.replace(new);
-    identity.save()?;
+    let old = Identity::change(|identity| identity.signed_in.replace(new))?;
     if let Some(old) = old {
         // It ends by itself if this doesn't work.
         let _ = old.end();
