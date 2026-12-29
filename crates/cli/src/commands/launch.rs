@@ -176,7 +176,7 @@ fn ticket_launch(
     server: &str,
     account: &str,
 ) -> anyhow::Result<()> {
-    let signed_in = identity.signed_in()?;
+    let signed_in = identity.signed_in_for(server, account)?;
     let cork = find_cork()?;
     let dll = SettingsManager::get(|s| {
         let index = s.selected_client?;

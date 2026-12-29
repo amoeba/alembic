@@ -122,8 +122,24 @@ impl Identity {
 
     /// Whether someone who signed in here created this account. It may not be who's signed in now.
     pub fn knows(&self, server: &str, account: &str) -> bool {
-        let mut accounts = self.accounts.iter();
-        accounts.any(|it| it.server == server && it.account == account)
+        self.owners(server, account).next().is_some()
+    }
+
+    fn owners(&self, server: &str, account: &str) -> impl Iterator<Item = &str> {
+        let accounts = self.accounts.iter();
+        let same = accounts.filter(move |it| it.server == server && it.account == account);
+        same.map(|it| &*it.did)
+    }
+
+    /// Whoever is signed in, if this account is theirs.
+    pub fn signed_in_for(&self, server: &str, account: &str) -> Result<&SignedIn> {
+        let signed_in = self.signed_in()?;
+        ensure!(
+            self.owners(server, account).any(|did| did == signed_in.did),
+            "You're signed in as {}, but another identity created {account}. Use 'alembic account login' to sign in with that one",
+            signed_in.name()
+        );
+        Ok(signed_in)
     }
 
     /// The accounts of whoever is signed in, by server.
@@ -212,8 +228,25 @@ pub fn create(server: &str, account: &str) -> Result<()> {
         "{account} on {} is yours. To play on it:",
         given.server.name
     );
-    println!("  alembic launch --server {server} --account {account}");
+    println!(
+        "  alembic launch --server {} --account {}",
+        quoted(server),
+        quoted(account)
+    );
     Identity::change(|identity| identity.add(&signed_in.did, server, account))
+}
+
+/// For a shell, so that people can paste it.
+fn quoted(text: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_.:".contains(c);
+    if text.chars().all(plain) {
+        text.into()
+    } else if cfg!(windows) {
+        // Names can't have quotes in them.
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 pub fn list() -> Result<()> {
@@ -309,8 +342,20 @@ mod tests {
         ann.did = "did:web:ann".into();
         identity.signed_in = Some(ann);
         assert!(identity.list().is_empty());
+        let error = identity.signed_in_for("one", "a").unwrap_err().to_string();
+        assert!(error.contains("another identity"), "{error}");
         identity.signed_in = Some(bob("https://ac.example.org"));
         assert_eq!(identity.list(), expected);
+        assert!(identity.signed_in_for("one", "a").is_ok());
+    }
+
+    #[test]
+    fn commands_can_be_pasted() {
+        assert_eq!(quoted("server.example.org"), "server.example.org");
+        #[cfg(windows)]
+        assert_eq!(quoted("My $Name"), "\"My $Name\"");
+        #[cfg(not(windows))]
+        assert_eq!(quoted("Bob's $Name"), r"'Bob'\''s $Name'");
     }
 
     #[test]
