@@ -26,6 +26,19 @@ pub struct LaunchOptions {
     pub graphics: Graphics,
 }
 
+/// What identifies an account. `ticket` is as in `Start`. If there is one, the server's address
+/// doesn't count, since that can change at any time.
+pub fn key(server: &ServerInfo, account: &Account, ticket: Option<&str>) -> AccountKey {
+    match ticket {
+        None => AccountKey::new(server, account),
+        Some(site_server) => AccountKey {
+            hostname: site_server.into(),
+            port: "ticket".into(),
+            username: account.username.clone(),
+        },
+    }
+}
+
 /// An account to launch a client for.
 #[derive(Clone, Debug)]
 pub struct Start {
@@ -38,7 +51,7 @@ pub struct Start {
 
 impl Start {
     pub fn key(&self) -> AccountKey {
-        AccountKey::new(&self.server, &self.account)
+        key(&self.server, &self.account, self.ticket.as_deref())
     }
 }
 

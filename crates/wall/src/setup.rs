@@ -214,6 +214,17 @@ impl Panes {
                 !typed(&[&self.server_name, &self.server_host], cx) || self.add_server(window, cx)
             }
             Pane::Accounts => {
+                let profile = &self.config.read(cx).profile;
+                if profile.creating {
+                    self.problem = Some("Still creating your account. Give it a moment.".into());
+                    cx.notify();
+                    return false;
+                }
+                if profile.is_signed_in() && typed(&[&self.identity_account], cx) {
+                    // The name goes away once that worked.
+                    self.create_account(cx);
+                    return false;
+                }
                 !typed(&[&self.username, &self.password], cx) || self.add_account(window, cx)
             }
         }

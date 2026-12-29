@@ -12,7 +12,7 @@ use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::LaunchOptions;
+use crate::backend::{LaunchOptions, key};
 use crate::context_menu::Target;
 use crate::graphics::Graphics;
 use crate::platform::SETTINGS_KEYS;
@@ -238,10 +238,9 @@ impl Wall {
         let mut entries = Vec::new();
         let mut listed = HashSet::new();
         for (i, account) in self.accounts.iter().enumerate() {
-            let Some(server) = self.servers.get(account.server_index) else {
+            let Some(key) = self.key(i) else {
                 continue;
             };
-            let key = AccountKey::new(server, account);
             let before = entries.len();
             for (pid, client) in open() {
                 if client.account.as_ref() == Some(&key) && listed.insert(*pid) {
@@ -280,14 +279,19 @@ impl Wall {
         arrange(entries, &self.view, &servers)
     }
 
+    /// What identifies an account, unless its server doesn't exist.
+    pub fn key(&self, i: usize) -> Option<AccountKey> {
+        let account = self.accounts.get(i)?;
+        let server = self.servers.get(account.server_index)?;
+        Some(key(server, account, self.tickets[i].as_deref()))
+    }
+
     /// Whether this account could have a client, as a second one would take its login. Until
     /// its window opens, or if we lose the relay, a client's account is listed as stopped.
     pub fn may_have_client(&self, i: usize) -> bool {
-        let account = &self.accounts[i];
-        let Some(server) = self.servers.get(account.server_index) else {
+        let Some(key) = self.key(i) else {
             return false;
         };
-        let key = AccountKey::new(server, account);
         self.launching.contains(&key)
             || self.clients.values().any(|client| {
                 let starting = client.launched.is_some_and(|at| at.elapsed() < CLIENT_START);

@@ -345,7 +345,7 @@ struct Wall {
     error: Option<SharedString>,
     /// Why no client can be shown, if so. Unlike `error`, this lasts.
     cant_show: Option<SharedString>,
-    /// What went wrong with the player's identity, copied from the config.
+    /// What last went wrong with the player's identity. It has been shown as `error`.
     profile_problem: Option<SharedString>,
     focus: FocusHandle,
     /// Log events and statistics to stderr, if WALL_LOG is set.
@@ -525,7 +525,14 @@ impl Wall {
             self.ticked.clear();
             self.menu = None;
         }
-        self.profile_problem = config.profile.problem.clone().map(SharedString::from);
+        let problem = config.profile.problem.clone().map(SharedString::from);
+        if problem != self.profile_problem {
+            // Only once, so that it goes away like any other.
+            if problem.is_some() || self.error == self.profile_problem {
+                self.error = problem.clone();
+            }
+            self.profile_problem = problem;
+        }
         self.view.choose_graphics(config.graphics);
         (self.configure)(config.client());
         cx.notify();
@@ -631,13 +638,9 @@ impl Wall {
             Event::Launched(pid, key) => {
                 self.launching.remove(&key);
                 // It can have been picked again while it was starting.
-                let (servers, accounts) = (&self.servers, &self.accounts);
-                self.ticked.retain(|i| {
-                    accounts.get(*i).is_some_and(|account| {
-                        let server = servers.get(account.server_index);
-                        server.is_none_or(|server| AccountKey::new(server, account) != key)
-                    })
-                });
+                let mut ticked = std::mem::take(&mut self.ticked);
+                ticked.retain(|&i| i < self.accounts.len() && self.key(i).as_ref() != Some(&key));
+                self.ticked = ticked;
                 let client = self.client(pid);
                 (client.account, client.launched) = (Some(key), Some(Instant::now()));
             }
@@ -951,12 +954,13 @@ impl Wall {
                 continue;
             }
             if let Some(server) = self.servers.get(account.server_index) {
-                self.launching.insert(AccountKey::new(server, &account));
-                accounts.push(Start {
+                let start = Start {
                     server: server.clone(),
                     account,
                     ticket: self.tickets[i].clone(),
-                });
+                };
+                self.launching.insert(start.key());
+                accounts.push(start);
             } else {
                 let error = format!("{}: its server doesn't exist", account.username);
                 eprintln!("{error}");
@@ -1172,8 +1176,7 @@ impl Wall {
 
     /// The latest error, or one that lasts.
     fn shown_error(&self) -> Option<SharedString> {
-        let error = self.error.clone().or_else(|| self.profile_problem.clone());
-        let error = error.or_else(|| self.cant_show.clone());
+        let error = self.error.clone().or_else(|| self.cant_show.clone());
         #[cfg(target_os = "linux")]
         let error = error.or_else(|| self.input.problem().map(SharedString::from));
         error

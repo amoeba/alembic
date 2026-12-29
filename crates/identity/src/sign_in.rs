@@ -92,6 +92,10 @@ impl SignIn {
             did: session.did,
             handle: session.handle,
         };
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = new.end();
+            bail!("Cancelled");
+        }
         let old = Identity::change(|identity| identity.signed_in.replace(new.clone()))?;
         if let Some(old) = old {
             // It ends by itself if this doesn't work.

@@ -189,6 +189,13 @@ impl Config {
     pub fn listed(&self) -> Listed {
         let mut servers = self.settings.servers.clone();
         let mut accounts = self.settings.accounts.clone();
+        // Those whose server doesn't exist mustn't get one that's added here, or their passwords
+        // would go there.
+        for account in &mut accounts {
+            if account.server_index >= servers.len() {
+                account.server_index = usize::MAX;
+            }
+        }
         let mut tickets = vec![None; accounts.len()];
         for account in self.profile.identity.accounts() {
             let place = account.place();
@@ -572,6 +579,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn passwords_never_go_to_the_servers_of_an_identity(cx: &mut TestAppContext) {
+        let (wall, launched, cx) = open(Fake::signed_in(), cx);
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                // As if someone edited the file.
+                config.settings.accounts[0].server_index = config.settings.servers.len();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        wall.update(cx, |wall, _| {
+            wall.ticked = [0].into();
+            wall.launch();
+            assert!(wall.error.as_ref().unwrap().contains("doesn't exist"));
+        });
+        assert!(launched.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn clients_stay_with_their_account_when_the_server_moves(cx: &mut TestAppContext) {
+        let (wall, _, cx) = open(Fake::signed_in(), cx);
+        let bob = fake::settings().1.len();
+        let source = wall.update(cx, |wall, cx| {
+            wall.launch_accounts(vec![bob], Default::default());
+            wall.config.read(cx).profile.source.clone()
+        });
+        let key = wall.read_with(cx, |wall, _| wall.key(bob).unwrap());
+        let mut moved = source.load().unwrap();
+        let mut place = Fake::place("ticket.fake");
+        place.host = "elsewhere".into();
+        moved.add(Fake::DID, "ticket.fake", "bob", &place);
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.profile.source = Arc::new(Fake(Mutex::new(moved)));
+                config.look_up_identity(cx);
+            });
+        });
+        cx.run_until_parked();
+        wall.update(cx, |wall, _| {
+            let server = wall.accounts[bob].server_index;
+            assert_eq!(wall.servers[server].hostname, "elsewhere");
+            assert!(wall.may_have_client(bob));
+            wall.handle(crate::Event::Launched(7, key));
+            assert!(wall.launching.is_empty() && wall.may_have_client(bob));
+        });
+    }
+
+    #[gpui::test]
+    fn problems_are_shown_until_the_next_thing(cx: &mut TestAppContext) {
+        let (wall, _, cx) = open(Fake::signed_in(), cx);
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.create_account("fake".into(), "taken".into(), cx);
+            });
+        });
+        cx.run_until_parked();
+        wall.update(cx, |wall, cx| {
+            assert_eq!(wall.shown_error().unwrap(), "The name is taken");
+            wall.launch_accounts(vec![0], Default::default());
+            wall.refresh(cx);
+            assert_eq!(wall.shown_error(), None);
+        });
+    }
+
+    #[gpui::test]
     fn what_the_command_line_does_is_noticed(cx: &mut TestAppContext) {
         let (wall, _, cx) = open(Fake::default(), cx);
         let source = wall.read_with(cx, |wall, cx| wall.config.read(cx).profile.source.clone());
@@ -617,6 +689,16 @@ mod tests {
         cx.simulate_input("two");
         click(cx, "create-account");
         assert_eq!(profile(cx).0, ["takennot", "two"]);
+        // Leaving creates what's typed first.
+        click(cx, "identity-account");
+        cx.simulate_input("three");
+        let leave = |cx: &mut VisualTestContext| {
+            panes.update_in(cx, |panes, window, cx| panes.leave(window, cx))
+        };
+        assert!(!leave(cx));
+        cx.run_until_parked();
+        assert!(leave(cx));
+        assert_eq!(profile(cx).0, ["takennot", "two", "three"]);
     }
 
     #[test]
