@@ -3,7 +3,7 @@ use libalembic::{
     command_line::Login,
     cork::find_cork,
     launcher::Launch,
-    settings::{Account, ServerInfo, SettingsManager},
+    settings::{Account, AlembicSettings, ServerInfo, SettingsManager},
 };
 
 use identity::Identity;
@@ -108,9 +108,14 @@ pub fn preset_launch(
 
     let both = server_name.is_some() && account_name.is_some();
     if let (Some(server), Some(account)) = (&server_name, &account_name) {
-        let identity = Identity::load()?;
-        if identity.knows(server, account) {
-            return ticket_launch(&client_config, &identity, server, account);
+        // Without its owner signed in, a password still works.
+        let has_password = SettingsManager::get(|s| has_password(s, server, account));
+        match Identity::load() {
+            Ok(identity) if with_ticket(&identity, server, account, has_password) => {
+                return ticket_launch(&client_config, &identity, server, account);
+            }
+            Err(error) if !has_password => return Err(error),
+            _ => {}
         }
     }
 
@@ -164,6 +169,19 @@ pub fn preset_launch(
     }
 
     run_launcher(client_config, inject_config, server_info, account_info)
+}
+
+fn has_password(settings: &AlembicSettings, server: &str, account: &str) -> bool {
+    let servers = settings.servers.iter();
+    servers.enumerate().any(|(i, it)| {
+        let mut accounts = settings.accounts.iter();
+        it.name == server && accounts.any(|it| it.server_index == i && it.username == account)
+    })
+}
+
+fn with_ticket(identity: &Identity, server: &str, account: &str, has_password: bool) -> bool {
+    let ours = identity.signed_in_for(server, account).is_ok();
+    ours || identity.knows(server, account) && !has_password
 }
 
 fn not_found(what: &str, name: &str, both: bool) -> String {
@@ -242,4 +260,41 @@ fn run_launcher(
         login: Login::Password(&account_info.password),
         dll: inject_config.as_ref(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_work_while_the_owner_is_signed_out() {
+        let mut settings = AlembicSettings::new();
+        settings.servers = ["other", "here"]
+            .map(|name| ServerInfo {
+                name: name.into(),
+                hostname: "x".into(),
+                port: "9000".into(),
+            })
+            .into();
+        settings.accounts = vec![Account {
+            server_index: 1,
+            username: "me".into(),
+            password: "x".into(),
+        }];
+        assert!(has_password(&settings, "here", "me"));
+        assert!(!has_password(&settings, "other", "me") && !has_password(&settings, "here", "you"));
+
+        let account = r#"{"did": "did:web:bob", "server": "here", "account": "me"}"#;
+        let bob = r#"{"site": "https://x", "session": "", "did": "did:web:bob"}"#;
+        for (signed_in, has_password, expected) in [
+            (bob, true, true),
+            ("null", true, false),
+            // It says that they have to sign in.
+            ("null", false, true),
+        ] {
+            let identity = format!(r#"{{"signed_in": {signed_in}, "accounts": [{account}]}}"#);
+            let identity = serde_json::from_str(&identity).unwrap();
+            assert_eq!(with_ticket(&identity, "here", "me", has_password), expected);
+        }
+    }
 }
