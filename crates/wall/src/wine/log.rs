@@ -18,7 +18,8 @@ const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
 /// How many logs to keep, besides those of clients that are still running.
 const MAX_LOGS: usize = 20;
 const HIDDEN: &str = "<hidden>";
-const PASSWORD_FLAG: &str = "--password";
+/// Cork's flags before a secret.
+const SECRET_FLAGS: [&str; 2] = ["--password", "--ticket"];
 
 /// Where the logs go.
 pub fn folder() -> Result<PathBuf> {
@@ -245,8 +246,8 @@ impl Secret {
         words.push(hide(command.get_program()));
         let mut arguments = command.get_args();
         while let Some(argument) = arguments.next() {
-            if argument == PASSWORD_FLAG {
-                words.push(format!("{PASSWORD_FLAG} {HIDDEN}"));
+            if let Some(flag) = SECRET_FLAGS.iter().find(|flag| argument == **flag) {
+                words.push(format!("{flag} {HIDDEN}"));
                 arguments.next();
             } else {
                 words.push(hide(argument));
@@ -256,14 +257,16 @@ impl Secret {
     }
 }
 
-/// The end of the flag before a password, in cork's command line or the client's.
+/// The end of the flag before a password or ticket, in cork's command line or the client's.
 fn password_start(line: &[u8]) -> Option<usize> {
     let after = |start: usize, flag: &[u8]| Some(start + find(&line[start..], flag)? + flag.len());
-    let cork = after(0, PASSWORD_FLAG.as_bytes());
-    let client = after(0, b" -a ").and_then(|account| after(account, b" -v "));
-    // Without its last space, like the other.
-    let client = client.map(|end| end - 1);
-    cork.into_iter().chain(client).min()
+    let cork = SECRET_FLAGS.map(|flag| after(0, flag.as_bytes()));
+    let account = after(0, b" -a ");
+    let client = [&b" -v "[..], b" -glsticketdirect "].map(|flag| {
+        // Without its last space, like the others.
+        after(account?, flag).map(|end| end - 1)
+    });
+    cork.into_iter().chain(client).flatten().min()
 }
 
 fn find(line: &[u8], part: &[u8]) -> Option<usize> {
@@ -383,6 +386,10 @@ pub mod tests {
         let line = r#"L"acclient.exe -h x -p 9000 -a me -v made-"..."#;
         let redacted = r#"L"acclient.exe -h x -p 9000 -a me -v <hidden>"#;
         assert_eq!(redact("made-up", line), redacted);
+        let line = "acclient.exe -h x -p 9000 -a me -glsticketdirect AbCd";
+        let redacted = "acclient.exe -h x -p 9000 -a me -glsticketdirect <hidden>";
+        assert_eq!(redact("AbCdEf", line), redacted);
+        assert_eq!(redact("AbCdEf", "cork --ticket AbCd"), "cork --ticket <hidden>");
         assert_eq!(redact("made-up", "tool -v thing"), "tool -v thing");
     }
 

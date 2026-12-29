@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use serde::{Deserialize, Serialize};
 
@@ -238,13 +238,13 @@ impl Wall {
         let mut entries = Vec::new();
         let mut listed = HashSet::new();
         for (i, account) in self.accounts.iter().enumerate() {
-            let Some(server) = self.servers.get(account.server_index) else {
+            if self.key(i).is_none() {
                 continue;
-            };
-            let key = AccountKey::new(server, account);
+            }
             let before = entries.len();
             for (pid, client) in open() {
-                if client.account.as_ref() == Some(&key) && listed.insert(*pid) {
+                let ours = client.account.as_ref().is_some_and(|key| self.is_account(key, i));
+                if ours && listed.insert(*pid) {
                     entries.push(running(*pid, client, Some(i)));
                 }
             }
@@ -280,19 +280,29 @@ impl Wall {
         arrange(entries, &self.view, &servers)
     }
 
+    /// What identifies an account, unless its server doesn't exist.
+    pub fn key(&self, i: usize) -> Option<AccountKey> {
+        self.keys.get(i)?.clone()
+    }
+
+    /// Whether this key is an account's, now or when its client was launched.
+    pub fn is_account(&self, key: &AccountKey, i: usize) -> bool {
+        self.keys.get(i).and_then(Option::as_ref).is_some_and(|now| {
+            let either = |(a, b): &(AccountKey, AccountKey)| {
+                (a, b) == (key, now) || (a, b) == (now, key)
+            };
+            now == key || self.merged.iter().any(either)
+        })
+    }
+
     /// Whether this account could have a client, as a second one would take its login. Until
     /// its window opens, or if we lose the relay, a client's account is listed as stopped.
     pub fn may_have_client(&self, i: usize) -> bool {
-        let account = &self.accounts[i];
-        let Some(server) = self.servers.get(account.server_index) else {
-            return false;
-        };
-        let key = AccountKey::new(server, account);
-        self.launching.contains(&key)
+        self.launching.iter().any(|key| self.is_account(key, i))
             || self.clients.values().any(|client| {
                 let starting = client.launched.is_some_and(|at| at.elapsed() < CLIENT_START);
                 let alive = client.opened || starting || !client.links.is_empty();
-                alive && client.account.as_ref() == Some(&key)
+                alive && client.account.as_ref().is_some_and(|key| self.is_account(key, i))
             })
     }
 
@@ -371,6 +381,7 @@ impl Wall {
                     .child(self.relay_choice(cx))
                     .child(self.launch_button(cx))
             })
+            .child(self.profile(cx))
     }
 
     fn tabs(&self, entries: &[Entry], cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -567,7 +578,7 @@ impl Wall {
             .when_some(target, |row, target| {
                 row.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |wall, event, _, cx| wall.open_menu(target, event, cx)),
+                    cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(target, event.position, cx)),
                 )
             })
     }
@@ -692,7 +703,7 @@ fn group_heading(
         }))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |wall, event, _, cx| wall.open_menu(Target::Group(id), event, cx)),
+            cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(Target::Group(id), event.position, cx)),
         )
 }
 
@@ -729,7 +740,7 @@ mod tests {
             launch: Box::new({
                 let launched = launched.clone();
                 move |accounts, options| {
-                    let names = accounts.into_iter().map(|(s, a)| (s.name, a.username));
+                    let names = accounts.into_iter().map(|it| (it.server.name, it.account.username));
                     launched.borrow_mut().extend(names);
                     assert!(options.without_relay);
                     assert_eq!(options.graphics, Graphics::Wine);

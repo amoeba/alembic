@@ -26,9 +26,21 @@ pub struct LaunchOptions {
     pub graphics: Graphics,
 }
 
+/// An account to launch a client for.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub server: ServerInfo,
+    pub account: Account,
+    /// What the website where the player signed in calls the server, if this account needs a
+    /// login ticket from there instead of a password.
+    pub ticket: Option<String>,
+    /// What identifies it.
+    pub key: AccountKey,
+}
+
 pub type Send = Box<dyn Fn(Message)>;
 pub type Watch = Box<dyn Fn(Option<u32>)>;
-pub type Launch = Box<dyn Fn(Vec<(ServerInfo, Account)>, LaunchOptions)>;
+pub type Launch = Box<dyn Fn(Vec<Start>, LaunchOptions)>;
 pub type Configure = Box<dyn Fn(Option<&ClientConfigType>)>;
 pub type Reconnect = Box<dyn Fn()>;
 pub type Inject = Box<dyn Fn(u32, bool)>;
@@ -142,9 +154,9 @@ impl Backend {
                 move |accounts, options| {
                     let mut current = current.borrow_mut();
                     let Some(client) = current.client.clone() else {
-                        for (server, account) in &accounts {
+                        for start in &accounts {
                             let error = "choose a game client in Settings first".into();
-                            let key = AccountKey::new(server, account);
+                            let key = start.key.clone();
                             let _ = events.unbounded_send(Event::LaunchFailed(key, error));
                         }
                         return;

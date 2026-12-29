@@ -3,10 +3,12 @@ use libalembic::{
     command_line::Login,
     cork::find_cork,
     launcher::Launch,
-    settings::{Account, ServerInfo, SettingsManager},
+    settings::{Account, AlembicSettings, ServerInfo, SettingsManager},
 };
 
-use crate::commands::identity::Identity;
+use identity::Identity;
+
+use crate::commands::identity::hint;
 
 #[allow(clippy::too_many_arguments)]
 pub fn exec_launch(
@@ -105,17 +107,29 @@ pub fn preset_launch(
         })?;
 
     let both = server_name.is_some() && account_name.is_some();
+    let mut named = None;
     if let (Some(server), Some(account)) = (&server_name, &account_name) {
-        let identity = Identity::load()?;
-        if identity.knows(server, account) {
-            return ticket_launch(&client_config, &identity, server, account);
+        // Without its owner signed in, a password still works.
+        named = SettingsManager::get(|s| with_password(s, server, account));
+        match Identity::load() {
+            Ok(identity) if with_ticket(&identity, server, account, named.is_some()) => {
+                return ticket_launch(&client_config, &identity, server, account);
+            }
+            Err(error) if named.is_none() => return Err(error),
+            _ => {}
         }
     }
 
     // Get server (by name override or selected index)
     let server_info = if let Some(name) = server_name {
-        SettingsManager::get(|s| s.servers.iter().find(|srv| srv.name == name).cloned())
-            .with_context(|| not_found("Server", &name, both))?
+        let server = match &named {
+            Some((server, _)) => Some(server.clone()),
+            None => SettingsManager::get(|s| {
+                let mut servers = s.servers.iter();
+                servers.find(|srv| srv.name == name).cloned()
+            }),
+        };
+        server.with_context(|| not_found("Server", &name, both))?
     } else {
         SettingsManager::get(|s| s.get_selected_server().cloned()).ok_or_else(|| {
             anyhow::anyhow!("No server selected. Use 'alembic config server select <index>'")
@@ -124,13 +138,15 @@ pub fn preset_launch(
 
     // Get account (by username override or selected index)
     let account_info = if let Some(username) = account_name {
-        SettingsManager::get(|s| {
-            s.accounts
-                .iter()
-                .find(|acc| acc.username == username)
-                .cloned()
-        })
-        .with_context(|| not_found("Account", &username, both))?
+        let account = match named {
+            Some((_, account)) => Some(account),
+            None if both => None,
+            None => SettingsManager::get(|s| {
+                let mut accounts = s.accounts.iter();
+                accounts.find(|acc| acc.username == username).cloned()
+            }),
+        };
+        account.with_context(|| not_found("Account", &username, both))?
     } else {
         SettingsManager::get(|s| s.get_selected_account().cloned()).ok_or_else(|| {
             anyhow::anyhow!("No account selected. Use 'alembic config account select <index>'")
@@ -164,6 +180,27 @@ pub fn preset_launch(
     run_launcher(client_config, inject_config, server_info, account_info)
 }
 
+/// This account on this server, and not one of the same name on another, whose password is none of
+/// this server's business.
+fn with_password(
+    settings: &AlembicSettings,
+    server: &str,
+    account: &str,
+) -> Option<(ServerInfo, Account)> {
+    let servers = settings.servers.iter().enumerate();
+    let mut servers = servers.filter(|(_, it)| it.name == server);
+    servers.find_map(|(i, server)| {
+        let mut accounts = settings.accounts.iter();
+        let account = accounts.find(|it| it.server_index == i && it.username == account)?;
+        Some((server.clone(), account.clone()))
+    })
+}
+
+fn with_ticket(identity: &Identity, server: &str, account: &str, has_password: bool) -> bool {
+    let ours = identity.signed_in_for(server, account).is_ok();
+    ours || identity.knows(server, account) && !has_password
+}
+
 fn not_found(what: &str, name: &str, both: bool) -> String {
     let advice = if both {
         "create the account first: alembic account create <server> <name>"
@@ -182,7 +219,7 @@ fn ticket_launch(
     server: &str,
     account: &str,
 ) -> anyhow::Result<()> {
-    let signed_in = identity.signed_in_for(server, account)?;
+    let signed_in = identity.signed_in_for(server, account).map_err(hint)?;
     let cork = find_cork()?;
     let dll = SettingsManager::get(|s| {
         let index = s.selected_client?;
@@ -203,7 +240,7 @@ fn ticket_launch(
     };
     // Tickets only work for a short time, so find out what's missing before.
     launch.check()?;
-    let given = signed_in.ticket(server, account, false)?;
+    let given = identity::ticket_to_play(server, account).map_err(hint)?;
     let info = ServerInfo {
         name: given.server.name,
         hostname: given.server.host,
@@ -240,4 +277,52 @@ fn run_launcher(
         login: Login::Password(&account_info.password),
         dll: inject_config.as_ref(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_work_while_the_owner_is_signed_out() {
+        let mut settings = AlembicSettings::new();
+        settings.servers = ["other", "here"]
+            .map(|name| ServerInfo {
+                name: name.into(),
+                hostname: "x".into(),
+                port: "9000".into(),
+            })
+            .into();
+        settings.accounts = ["for other", "for here"]
+            .into_iter()
+            .enumerate()
+            .map(|(server_index, password)| Account {
+                server_index,
+                username: "me".into(),
+                password: password.into(),
+            })
+            .collect();
+        let password = |settings: &AlembicSettings, server| {
+            let (named, account) = with_password(settings, server, "me")?;
+            assert_eq!(named.name, server);
+            Some(account.password)
+        };
+        assert_eq!(password(&settings, "here").unwrap(), "for here");
+        assert_eq!(password(&settings, "other").unwrap(), "for other");
+        settings.accounts.pop();
+        assert_eq!(password(&settings, "here"), None);
+
+        let account = r#"{"did": "did:web:bob", "server": "here", "account": "me"}"#;
+        let bob = r#"{"site": "https://x", "session": "", "did": "did:web:bob"}"#;
+        for (signed_in, has_password, expected) in [
+            (bob, true, true),
+            ("null", true, false),
+            // It says that they have to sign in.
+            ("null", false, true),
+        ] {
+            let identity = format!(r#"{{"signed_in": {signed_in}, "accounts": [{account}]}}"#);
+            let identity = serde_json::from_str(&identity).unwrap();
+            assert_eq!(with_ticket(&identity, "here", "me", has_password), expected);
+        }
+    }
 }

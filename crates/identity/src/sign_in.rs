@@ -7,35 +7,27 @@
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use base64ct::{Base64UrlUnpadded, Encoding};
-use clap::Args;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::commands::identity::{Identity, SignedIn, TIMEOUT};
+use crate::{Identity, SignedIn, TIMEOUT};
 
 /// How long someone can take to sign in.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// How long a browser can take to send its request. Some open connections that they don't use.
 const REQUEST_TIME: Duration = Duration::from_secs(2);
 
-#[derive(Args)]
-pub struct LoginArgs {
-    /// The website to sign in at
-    #[arg(long, default_value = "https://ac.treestats.net")]
-    pub site: String,
-
-    /// Only print the address to open, such as on another computer. The website shows a code to
-    /// type here then
-    #[arg(long)]
-    no_browser: bool,
-}
+pub const DEFAULT_SITE: &str = "https://ac.treestats.net";
 
 /// What the website gives us.
 #[derive(Debug, Deserialize)]
@@ -51,53 +43,66 @@ struct Trade<'a> {
     secret: &'a str,
 }
 
-pub fn login(args: LoginArgs) -> Result<()> {
-    let site = parse_site(&args.site)?;
-    // Find out if that's broken before the player signs in.
-    Identity::load()?;
+/// Someone who's about to sign in with their browser.
+pub struct SignIn {
+    site: Url,
+    listener: TcpListener,
+    secret: String,
+}
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Couldn't listen")?;
-    let secret = Base64UrlUnpadded::encode_string(&rand::random::<[u8; 32]>());
-    let page = page(
-        &site,
-        listener.local_addr()?.port(),
-        &secret,
-        args.no_browser,
-    )?;
-    if args.no_browser {
-        println!("Sign in at this address, on any computer:\n{page}\n");
-        println!("Then type the code that it shows here, and press Return:");
-    } else {
-        // If this fails, the address is there anyway.
-        let _ = webbrowser::open(page.as_str());
-        println!("Sign in in your browser. If it didn't open, go to:\n{page}\n");
-        println!("On another computer, tick the box there. Then type the code that it shows here:");
+impl SignIn {
+    pub fn begin(site: &str) -> Result<Self> {
+        // Find out if that's broken before the player signs in.
+        Identity::load()?;
+        Ok(Self {
+            site: parse_site(site)?,
+            listener: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Couldn't listen")?,
+            secret: Base64UrlUnpadded::encode_string(&rand::random::<[u8; 32]>()),
+        })
     }
 
-    let typed = read_lines();
-    let session = loop {
-        let code = wait_for_code(&listener, &typed, PATIENCE)?;
-        if let Some(session) = trade(&site, &code, &secret)? {
-            break session;
+    /// The address to open. If it's `elsewhere`, on another computer, the website shows a code.
+    pub fn page(&self, elsewhere: bool) -> Result<Url> {
+        let port = self.listener.local_addr()?.port();
+        page(&self.site, port, &self.secret, elsewhere)
+    }
+
+    pub fn open_browser(&self) -> Result<()> {
+        webbrowser::open(self.page(false)?.as_str()).context("Couldn't open your browser")
+    }
+
+    /// Wait until they're signed in, and remember that. `typed` has the codes that they type,
+    /// and `wrong` hears if one is. Stops if it's `cancelled`.
+    pub fn finish(
+        self,
+        typed: &Receiver<String>,
+        wrong: impl Fn(),
+        cancelled: &AtomicBool,
+    ) -> Result<SignedIn> {
+        let session = loop {
+            let code = wait_for_code(&self.listener, typed, cancelled, PATIENCE)?;
+            if let Some(session) = trade(&self.site, &code, &self.secret)? {
+                break session;
+            }
+            wrong();
+        };
+        let new = SignedIn {
+            site: self.site,
+            session: session.session,
+            did: session.did,
+            handle: session.handle,
+        };
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = new.end();
+            bail!("Cancelled");
         }
-        println!("That code is wrong or too old. Type it again, or open the address again:");
-    };
-    let new = SignedIn {
-        site,
-        session: session.session,
-        did: session.did,
-        handle: session.handle,
-    };
-    println!("Signed in as {}. Your accounts:", new.name());
-    println!("  alembic account list");
-    println!("To create one:");
-    println!("  alembic account create <server> <name>");
-    let old = Identity::change(|identity| identity.signed_in.replace(new))?;
-    if let Some(old) = old {
-        // It ends by itself if this doesn't work.
-        let _ = old.end();
+        let old = Identity::change(|identity| identity.signed_in.replace(new.clone()))?;
+        if let Some(old) = old {
+            // It ends by itself if this doesn't work.
+            let _ = old.end();
+        }
+        Ok(new)
     }
-    Ok(())
 }
 
 /// Sessions and tickets would be readable on the way without HTTPS.
@@ -126,20 +131,6 @@ fn page(site: &Url, port: u16, secret: &str, elsewhere: bool) -> Result<Url> {
     Ok(page)
 }
 
-/// What the player types from now on, line by line.
-fn read_lines() -> Receiver<String> {
-    let (sender, lines) = channel();
-    // This can't be interrupted, so it goes on until the program ends.
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    lines
-}
-
 /// Players may also paste the address that the browser couldn't open.
 fn typed_code(line: &str) -> Option<String> {
     let line = line.trim();
@@ -154,11 +145,13 @@ fn typed_code(line: &str) -> Option<String> {
 fn wait_for_code(
     listener: &TcpListener,
     typed: &Receiver<String>,
+    cancelled: &AtomicBool,
     patience: Duration,
 ) -> Result<String> {
     listener.set_nonblocking(true)?;
     let end = Instant::now() + patience;
     while Instant::now() < end {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         if let Some(code) = typed.try_iter().find_map(|line| typed_code(&line)) {
             return Ok(code);
         }
@@ -201,8 +194,8 @@ fn answer(mut stream: TcpStream) -> Result<Option<Answer>> {
     }
     let answer = parse(&String::from_utf8_lossy(&request));
     let (status, text) = match &answer {
-        Some(Answer::Code(_)) => ("200 OK", "You're signed in. Go back to the terminal."),
-        Some(Answer::Error(_)) => ("200 OK", "You weren't signed in. Start again in alembic."),
+        Some(Answer::Code(_)) => ("200 OK", "You're signed in. Go back to Alembic."),
+        Some(Answer::Error(_)) => ("200 OK", "You weren't signed in. Start again in Alembic."),
         None => ("404 Not Found", "There's nothing here."),
     };
     // The browser may be gone already.
@@ -250,7 +243,11 @@ fn trade(site: &Url, code: &str, secret: &str) -> Result<Option<Session>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::channel;
+
     use super::*;
+
+    static GO_ON: AtomicBool = AtomicBool::new(false);
 
     fn listen() -> (TcpListener, u16) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -275,7 +272,7 @@ mod tests {
             assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
             get(port, "/?code=a%2Bb")
         });
-        let code = wait_for_code(&listener, &nobody(), Duration::from_secs(20)).unwrap();
+        let code = wait_for_code(&listener, &nobody(), &GO_ON, Duration::from_secs(20)).unwrap();
         assert_eq!(code, "a+b");
         assert!(browser.join().unwrap().contains("signed in"));
     }
@@ -296,7 +293,7 @@ mod tests {
             // Pressing Return by itself does nothing.
             keyboard.send("\n".into()).unwrap();
             keyboard.send(typed.into()).unwrap();
-            let code = wait_for_code(&listener, &codes, Duration::from_secs(20)).unwrap();
+            let code = wait_for_code(&listener, &codes, &GO_ON, Duration::from_secs(20)).unwrap();
             assert_eq!(code, expected);
         }
     }
@@ -305,10 +302,14 @@ mod tests {
     fn it_says_if_nobody_signed_in() {
         let (listener, port) = listen();
         let browser = std::thread::spawn(move || get(port, "/?error=refused"));
-        let error = wait_for_code(&listener, &nobody(), Duration::from_secs(20)).unwrap_err();
+        let error =
+            wait_for_code(&listener, &nobody(), &GO_ON, Duration::from_secs(20)).unwrap_err();
         assert!(error.to_string().contains("refused"));
         browser.join().unwrap();
-        assert!(wait_for_code(&listener, &nobody(), Duration::ZERO).is_err());
+        assert!(wait_for_code(&listener, &nobody(), &GO_ON, Duration::ZERO).is_err());
+        let cancelled = AtomicBool::new(true);
+        let end = wait_for_code(&listener, &nobody(), &cancelled, Duration::from_secs(20));
+        assert_eq!(end.unwrap_err().to_string(), "Cancelled");
     }
 
     #[test]

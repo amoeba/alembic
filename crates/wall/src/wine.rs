@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
-use libalembic::characters::AccountKey;
 use libalembic::cork::find_cork;
 use libalembic::launcher::cork_command;
 use libalembic::link::ADDRESS_VARIABLE;
-use libalembic::settings::{Account, ClientConfigType, ServerInfo};
+use libalembic::settings::ClientConfigType;
 
 use crate::Event;
+use crate::backend::Start;
 use crate::graphics::Graphics;
 use crate::link::Live;
 use crate::message::Message;
@@ -288,26 +288,24 @@ pub fn launch(
     address: Option<SocketAddr>,
     graphics: Graphics,
     live: Live,
-    accounts: Vec<(ServerInfo, Account)>,
+    accounts: Vec<Start>,
     events: UnboundedSender<Event>,
 ) {
     std::thread::spawn(move || {
-        for (i, (server, account)) in accounts.iter().enumerate() {
+        for (i, start) in accounts.iter().enumerate() {
             if i > 0 {
                 std::thread::sleep(LAUNCH_INTERVAL);
             }
             if !live.get() {
                 return;
             }
-            let event = match launch_one(&client, address, graphics, server, account) {
+            let event = match launch_one(&client, address, graphics, start) {
                 Ok(pid) => {
                     #[cfg(target_os = "linux")]
                     crate::stacking::lower_when_open(pid);
-                    Event::Launched(pid, AccountKey::new(server, account))
+                    Event::Launched(pid, start.key.clone())
                 }
-                Err(error) => {
-                    Event::LaunchFailed(AccountKey::new(server, account), format!("{error:#}"))
-                }
+                Err(error) => Event::LaunchFailed(start.key.clone(), format!("{error:#}")),
             };
             live.send(&events, event);
         }
@@ -318,9 +316,9 @@ fn launch_one(
     client: &ClientConfigType,
     address: Option<SocketAddr>,
     #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] graphics: Graphics,
-    server: &ServerInfo,
-    account: &Account,
+    start: &Start,
 ) -> Result<u32> {
+    let Start { server, account, ticket, .. } = start;
     let mut command = cork_command(client)?;
     #[cfg(target_os = "linux")]
     if let ClientConfigType::Wine(client) = client
@@ -339,9 +337,7 @@ fn launch_one(
     command
         .arg("--client")
         .arg(client.client_path())
-        .args(["--hostname", &server.hostname, "--port", &server.port])
-        .args(["--account", &account.username])
-        .args(["--password", &account.password]);
+        .args(["--account", &account.username]);
     // Clients work without our DLL. They just don't report anything.
     let ours = find_cork()?.with_file_name("alembic.dll").exists();
     if let Some(address) = address.filter(|_| ours) {
@@ -358,7 +354,24 @@ fn launch_one(
             command.arg("--function").arg(function);
         }
     }
-    let log = LaunchLog::create(&log::folder()?, &account.password);
+    // As late as possible, since tickets only work for a short time.
+    let given = ticket.as_ref().map(|site_server| {
+        identity::ticket_to_play(site_server, &account.username)
+    });
+    let (server, flag, secret) = match given.transpose()? {
+        Some(given) => {
+            let server = (given.server.host, given.server.port.to_string());
+            (server, "--ticket", given.ticket)
+        }
+        None => {
+            let server = (server.hostname.clone(), server.port.clone());
+            (server, "--password", account.password.clone())
+        }
+    };
+    command
+        .args(["--hostname", &server.0, "--port", &server.1])
+        .args([flag, &secret]);
+    let log = LaunchLog::create(&log::folder()?, &secret);
     run_launch(command, log)
 }
 

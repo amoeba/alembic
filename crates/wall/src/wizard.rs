@@ -104,9 +104,10 @@ impl Wizard {
         if Pane::all().contains(&Pane::Recording) {
             lines.push(recording);
         }
+        let listed = config.listed();
         lines.extend([
-            count(config.settings.servers.len(), "server"),
-            count(config.settings.accounts.len(), "account"),
+            count(listed.servers.len(), "server"),
+            count(listed.accounts.len(), "account"),
         ]);
         div()
             .flex()

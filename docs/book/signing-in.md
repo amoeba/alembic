@@ -16,6 +16,9 @@ alembic launch --server server.treestats.net --account me
 - **List** them with `alembic account list`. It only knows those from this computer. To add one
   from another computer, create it again: that changes nothing on the server.
 
+Alembic's [launcher](https://github.com/amoeba/alembic/tree/main/crates/wall) can do all of this too, and has the same login. So you only sign in once
+for both, and each lists the accounts that you created in the other.
+
 The website says where a server is, so you don't need it in Alembic's settings. `launch` uses the
 client that's selected there, with its DLL.
 

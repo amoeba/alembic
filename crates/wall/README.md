@@ -56,6 +56,21 @@ Right-click for more:
 - **A group's heading:** launch or pick every account in it that isn't running. **Launch All** leaves what you've picked in other groups.
 - **A running client**, in the list or on the wall: play it, show its chat, recall its character, inject or eject the relay, or close it. Chat and recalls need the relay, and recalls need a character in the world.
 
+### Signing in without passwords
+
+At the bottom of the sidebar is who you're signed in as, for servers that let you play with an identity you already have, such as a Bluesky account. Click **Sign In** to do that in your browser. After that, clicking it offers:
+
+- **Create Account…**, on any server that the [sign-in website](https://ac.treestats.net) knows. This opens **Accounts** in **Settings**, which lists yours. An account from another computer is added the same way.
+- **Sign Out**. Your accounts stay yours, but aren't listed until you sign in again.
+
+These accounts are in the sidebar with the others. Each launch gets its own login ticket from the website, without the browser.
+
+This is the same login as the command line's `alembic account`, so signing in, signing out or creating an account in one shows up in the other within a few seconds. See [Playing Without Passwords](../../docs/book/signing-in.md). To type a code from a browser on another computer, use `alembic account login`.
+
+Your picture is the one on Bluesky, which the launcher asks for by your DID, your identity's public ID. Without one, it's the first letter of your name.
+
+### Launching without the relay
+
 Tick **Launch without Relay** to launch clients without Alembic's DLL, such as to see whether it's behind a problem. They have no vitals, chat or commands until you click **Inject**, but you can still see and play them, except that turning the camera by holding the right button doesn't work properly, as the client then follows and moves the real mouse. A DLL chosen in Alembic, like Decal, is still injected.
 
 On Linux, **Graphics**, under **Game Client** in **Settings**, is what draws the game in clients you launch:
@@ -74,7 +89,7 @@ cargo run -- --fake 12
 cargo run -- --fake setup # as if for the first time
 ```
 
-Each one draws the input it gets: a crosshair where it thinks the mouse is, the keys being held, recent messages, and a chat box (press Return). Walk with WASD or the arrow keys, turn by dragging with the right button, and zoom with the wheel. As with the game, they slow down when idle, change size after you click Enter, and take a moment to launch from the sidebar. "Broken account" always fails to launch.
+Each one draws the input it gets: a crosshair where it thinks the mouse is, the keys being held, recent messages, and a chat box (press Return). Walk with WASD or the arrow keys, turn by dragging with the right button, and zoom with the wheel. As with the game, they slow down when idle, change size after you click Enter, and take a moment to launch from the sidebar. "Broken account" always fails to launch. You're signed in as `bob.fake`, and creating an account called "taken" fails.
 
 On Linux and Windows they're blank, and don't do any of that yet. Set `WALL_LOG=1` to see the messages they get instead. Holding the right button does start mouse look.
 

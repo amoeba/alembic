@@ -1,7 +1,7 @@
 //! What right-clicking a client, an account or a group's heading offers.
 
 use gpui::{
-    Context, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px,
+    App, Context, Pixels, Point, SharedString, anchored, deferred, div, prelude::*, px,
     rgb,
 };
 use libalembic::link::Part;
@@ -9,6 +9,8 @@ use libalembic::link::Part;
 use crate::Wall;
 use crate::backend::LaunchOptions;
 use crate::pages::{Page, RECALLS};
+use crate::settings;
+use crate::setup::Pane;
 use crate::ui::{BAD, BORDER, HOVER, MUTED};
 
 /// What was clicked.
@@ -20,6 +22,8 @@ pub enum Target {
     Account(usize),
     /// A group in the sidebar, by its ID.
     Group(usize),
+    /// Who's signed in.
+    Profile,
 }
 
 pub struct Menu {
@@ -45,12 +49,14 @@ enum Action {
     LaunchGroup(usize),
     /// Pick all of a group, or none of it.
     PickGroup(usize, bool),
+    CreateAccount,
+    SignOut,
 }
 
 type Item = (SharedString, Action);
 
 impl Wall {
-    pub fn open_menu(&mut self, target: Target, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    pub fn open_menu(&mut self, target: Target, at: Point<Pixels>, cx: &mut Context<Self>) {
         if self.playing.is_some() {
             // It's zooming in, and is about to cover this and take its input.
             return;
@@ -58,14 +64,14 @@ impl Wall {
         self.view_open = false;
         self.menu = Some(Menu {
             target,
-            at: event.position,
-            groups: self.menu_items(target),
+            at,
+            groups: self.menu_items(target, cx),
         });
         cx.notify();
     }
 
     /// What can be done with it now, in groups.
-    fn menu_items(&self, target: Target) -> Vec<Vec<Item>> {
+    fn menu_items(&self, target: Target, cx: &App) -> Vec<Vec<Item>> {
         match target {
             Target::Client(pid) => {
                 let Some(client) = self.clients.get(&pid).filter(|client| client.open) else {
@@ -132,6 +138,15 @@ impl Wall {
                     vec![(pick.into(), Action::Pick(i))],
                 ]
             }
+            Target::Profile => {
+                if !self.config.read(cx).profile.is_signed_in() {
+                    return Vec::new();
+                }
+                vec![
+                    vec![("Create Account…".into(), Action::CreateAccount)],
+                    vec![("Sign Out".into(), Action::SignOut)],
+                ]
+            }
             Target::Group(id) => {
                 let stopped = self.stopped_in(id);
                 if stopped.is_empty() {
@@ -153,7 +168,7 @@ impl Wall {
             return;
         };
         cx.notify();
-        let now = self.menu_items(menu.target);
+        let now = self.menu_items(menu.target, cx);
         if !now.iter().flatten().any(|now| now == item) {
             return;
         }
@@ -182,6 +197,8 @@ impl Wall {
                 self.ticked.retain(|i| !stopped.contains(i));
                 self.launch_accounts(stopped, self.view.launch);
             }
+            Action::CreateAccount => cx.defer(|cx| settings::open_at(Some(Pane::Accounts), cx)),
+            Action::SignOut => self.config.update(cx, |config, cx| config.sign_out(cx)),
             Action::PickGroup(id, true) => self.ticked.extend(self.stopped_in(id)),
             Action::PickGroup(id, false) => {
                 let stopped = self.stopped_in(id);
@@ -195,7 +212,7 @@ impl Wall {
         let menu = self.menu.as_ref()?;
         let at = menu.at;
         let groups = menu.groups.clone();
-        let now: Vec<Item> = self.menu_items(menu.target).into_iter().flatten().collect();
+        let now: Vec<Item> = self.menu_items(menu.target, cx).into_iter().flatten().collect();
         if now.is_empty() {
             // It's gone.
             self.menu = None;
@@ -285,7 +302,7 @@ mod tests {
     use libalembic::link::{Report, Shown, Status};
 
     use super::*;
-    use crate::backend::Backend;
+    use crate::backend::{Backend, Start};
     use crate::capture::Frames;
     use crate::message::WM_CLOSE;
     use crate::sidebar::View;
@@ -305,7 +322,7 @@ mod tests {
             }),
             watch: Box::new(|_| {}),
             launch: Box::new(move |accounts, options| {
-                for (_, account) in accounts {
+                for Start { account, .. } in accounts {
                     let line = format!("launch {} {}", account.username, options.without_relay);
                     launched.borrow_mut().push(line);
                 }
@@ -616,7 +633,7 @@ mod tests {
         in_world(&wall, cx);
         wall.update(cx, |wall, cx| {
             wall.play(Some(7));
-            wall.open_menu(Target::Account(1), &MouseDownEvent::default(), cx);
+            wall.open_menu(Target::Account(1), Point::default(), cx);
             assert!(wall.menu.is_none());
         });
     }
