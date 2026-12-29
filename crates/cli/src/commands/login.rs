@@ -28,7 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(10 * 60);
 const REQUEST_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
-pub struct SignInArgs {
+pub struct LoginArgs {
     /// The website to sign in at, such as https://ac.treestats.net
     site: String,
 
@@ -66,7 +66,7 @@ struct Trade<'a> {
     secret: &'a str,
 }
 
-pub fn sign_in(args: SignInArgs) -> Result<()> {
+pub fn login(args: LoginArgs) -> Result<()> {
     // Find out what's missing before the player signs in.
     let cork = find_cork()?;
     let client = SettingsManager::get(|s| s.get_selected_client().cloned())
