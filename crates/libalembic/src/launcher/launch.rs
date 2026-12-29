@@ -107,7 +107,10 @@ impl Launch<'_> {
         )?;
         let mut command = match self.client {
             #[cfg(all(target_os = "windows", target_env = "msvc"))]
-            ClientConfigType::Windows(_) => Command::new(self.cork),
+            ClientConfigType::Windows(client) => {
+                check_files(&client.client_path, self.dll)?;
+                Command::new(self.cork)
+            }
             #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
             ClientConfigType::Wine(client) => {
                 super::wine::check_files(client, self.dll)?;
@@ -134,6 +137,45 @@ impl Launch<'_> {
             }
         }
         Ok(command)
+    }
+}
+
+/// Fail if the client or the DLL isn't there. For Wine, that's `wine::check_files`.
+#[cfg(any(test, all(target_os = "windows", target_env = "msvc")))]
+fn check_files(client: &Path, dll: Option<&InjectConfig>) -> Result<()> {
+    let files = [
+        ("Client executable", Some(client)),
+        ("DLL", dll.map(|dll| dll.dll_path.as_path())),
+    ];
+    for (name, path) in files {
+        if let Some(path) = path.filter(|path| !path.exists()) {
+            bail!("{name} not found: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use crate::inject_config::DllType;
+
+    #[test]
+    fn missing_files_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("acclient.exe");
+        let dll = InjectConfig {
+            dll_path: dir.path().join("Inject.dll"),
+            dll_type: DllType::Decal,
+            startup_function: None,
+        };
+        assert!(check_files(&client, None).is_err());
+        std::fs::write(&client, "").unwrap();
+        check_files(&client, None).unwrap();
+        let error = check_files(&client, Some(&dll)).unwrap_err().to_string();
+        assert!(error.contains("Inject.dll"), "{error}");
+        std::fs::write(&dll.dll_path, "").unwrap();
+        check_files(&client, Some(&dll)).unwrap();
     }
 }
 
