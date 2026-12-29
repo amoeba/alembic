@@ -66,7 +66,7 @@ thread_local! {
 
 pub fn run(options: Options) -> Result<()> {
     let window = open(options.size)?;
-    let mut renderer = Renderer::new(window)?;
+    let mut renderer = Renderer::new(window, options.log_fps)?;
     let title = match &options.account {
         Some(account) => format!("Test client {}: {account}", std::process::id()),
         None => format!("Test client {}", std::process::id()),

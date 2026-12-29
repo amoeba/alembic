@@ -57,6 +57,14 @@ pub fn frame_time(frames: &Frames, pid: u32) -> Option<f64> {
     (bits != 0).then(|| f64::from_bits(bits))
 }
 
+/// What the interop crate counted for each client's current surface.
+#[cfg(all(feature = "bench", target_os = "linux"))]
+pub fn surface_stats(frames: &Frames) -> HashMap<u32, xgpui_gpu_interop::SurfaceStats> {
+    let frames = frames.lock().unwrap();
+    let shown = frames.iter().filter_map(|(pid, c)| Some((*pid, c.surface.as_ref()?.stats())));
+    shown.collect()
+}
+
 /// The element that paints a client's latest frame via the interop surface, or
 /// `None` for a blank tile.
 pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {
@@ -72,6 +80,19 @@ pub fn tile_child(frames: &Frames, pid: u32) -> Option<gpui::AnyElement> {
         .into_any_element(),
     )
 }
+
+/// Why no client can be captured on this system. Unlike other errors, it won't go away.
+#[derive(Debug)]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(super) struct CantCapture(pub(super) &'static str);
+
+impl std::fmt::Display for CantCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CantCapture {}
 
 /// One client's capture, owned by the scan thread. The worker thread does the
 /// X/GPU work; these let the scan thread retarget and stop it.
@@ -269,7 +290,8 @@ fn open(
                 // scan thread drops this capture once the window is gone.
                 eprintln!("capture for pid {pid} ended: {error:#}");
                 // This one won't go away, and is the same for every client.
-                if error.is::<Unsupported>() && !unsupported.swap(true, Ordering::Relaxed) {
+                let permanent = error.is::<Unsupported>() || error.is::<CantCapture>();
+                if permanent && !unsupported.swap(true, Ordering::Relaxed) {
                     let error = format!("Can't show clients: {error:#}");
                     let _ = events.unbounded_send(Event::CantShow(error));
                 }

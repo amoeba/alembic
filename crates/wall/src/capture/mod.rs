@@ -59,6 +59,10 @@ mod native;
 mod native;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod shared;
+#[cfg(all(feature = "bench", target_os = "linux"))]
+pub mod probe;
+#[cfg(all(feature = "bench", target_os = "linux"))]
+pub use shared::surface_stats;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use shared::{Captured, Frames, frame_time, now, start, tile_child};
 

@@ -27,6 +27,7 @@ wine target/i686-pc-windows-gnu/debug/cork.exe relay
 | `-size WxH`    | Size of the picture                           | `800x600` |
 | `-fps N`       | Frames a second while active                  | `60`      |
 | `-idle-fps N`  | Frames a second while inactive, like the game | `10`      |
+| `-log-fps`     | Print the frame rate every second             |           |
 
 It ignores the game's other arguments.
 
