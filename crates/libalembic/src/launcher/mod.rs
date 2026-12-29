@@ -2,7 +2,10 @@ use std::process::Command;
 
 use crate::settings::ClientConfigType;
 
+mod launch;
 pub mod traits;
+
+pub use launch::Launch;
 
 #[cfg(all(target_os = "windows", target_env = "msvc"))]
 pub mod windows;

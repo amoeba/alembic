@@ -13,6 +13,11 @@ The libalembic crate contains common and shared functionality used across all co
   - Accounts and servers configuration
   - User preferences
 
+- **Launching** - `launcher::Launch` starts a game client from any program
+  - Logs in with a password, or with a login ticket for servers that take them
+  - Prints nothing, and returns the client's process ID or what went wrong
+  - Needs the `cork.exe` of the same version
+
 - **Networking** - Network packet handling
   - Capture and filtering
   - Message parsing (work in progress)

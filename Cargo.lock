@@ -3204,6 +3204,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tarpc",
+ "tempfile",
  "tokio",
  "widestring",
  "windows 0.101.0",

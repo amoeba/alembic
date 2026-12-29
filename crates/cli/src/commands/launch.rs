@@ -1,6 +1,8 @@
 use anyhow::{Context, bail};
 use libalembic::{
-    launcher::{Launcher, traits::ClientLauncher},
+    command_line::Login,
+    cork::find_cork,
+    launcher::Launch,
     settings::{Account, ServerInfo, SettingsManager},
 };
 
@@ -158,20 +160,15 @@ fn run_launcher(
     server_info: ServerInfo,
     account_info: Account,
 ) -> anyhow::Result<()> {
-    let mut launcher = Launcher::new(client_config, inject_config, server_info, account_info);
-
-    // Launch the client - stdout/stderr are inherited by the child process
-    launcher.launch()?;
-
-    // Wait for user to press Enter to exit (keeps the launcher running)
-    println!("\nPress Enter to eject and exit...");
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
-
-    // Cleanup launcher
-    println!("Ejecting...");
-    launcher.eject()?;
-    println!("Exited.");
-
+    let pid = Launch {
+        cork: &find_cork()?,
+        client: &client_config,
+        server: &server_info,
+        account: &account_info.username,
+        login: Login::Password(&account_info.password),
+        dll: inject_config.as_ref(),
+    }
+    .start()?;
+    println!("Launched the client (process {pid}).");
     Ok(())
 }

@@ -1,0 +1,185 @@
+use std::{
+    io::{Read, Seek},
+    path::Path,
+    process::{Command, Stdio},
+};
+
+use anyhow::{Context, Result, bail};
+
+use crate::{
+    command_line::{Login, arguments_for},
+    inject_config::InjectConfig,
+    settings::{ClientConfigType, ServerInfo},
+};
+
+/// A game client to launch. For any program that launches one: it prints nothing, and
+/// says whether it worked.
+pub struct Launch<'a> {
+    /// The cork.exe to launch it with, which has to be from the same version as this
+    /// library. [`crate::cork::find_cork`] finds the one beside the running program.
+    pub cork: &'a Path,
+    pub client: &'a ClientConfigType,
+    pub server: &'a ServerInfo,
+    pub account: &'a str,
+    pub login: Login<'a>,
+    pub dll: Option<&'a InjectConfig>,
+}
+
+impl Launch<'_> {
+    /// Launch the client, and wait until it runs. That doesn't mean it has logged in. It
+    /// keeps running when we exit.
+    ///
+    /// Returns its process ID in Windows. Under Wine, that's not the one that the rest of
+    /// the system knows it by.
+    pub fn start(&self) -> Result<u32> {
+        // A file, as the client inherits this under Wine and can outlive us. It would get
+        // stuck or fail if it wrote to a pipe that nobody reads.
+        let mut output = tempfile::tempfile().context("Failed to create a temporary file")?;
+        let mut command = self.command()?;
+        command
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(output.try_clone()?);
+        // So that Ctrl-C doesn't take the client with it.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let status = command.status().with_context(|| {
+            format!("Failed to run {}", command.get_program().to_string_lossy())
+        })?;
+
+        let mut bytes = Vec::new();
+        output.rewind()?;
+        output.read_to_end(&mut bytes)?;
+        let output = String::from_utf8_lossy(&bytes);
+        let pid = output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("PID ")?.parse().ok());
+        match pid {
+            Some(pid) if status.success() => Ok(pid),
+            _ => {
+                let output = output.replace(self.login.secret(), "<hidden>");
+                bail!(
+                    "Cork couldn't launch the client ({status})\n{}",
+                    output.trim()
+                )
+            }
+        }
+    }
+
+    /// The command that runs cork.
+    fn command(&self) -> Result<Command> {
+        // Cork checks this too, but its message is harder to read.
+        arguments_for(
+            &self.server.hostname,
+            &self.server.port,
+            self.account,
+            self.login,
+        )?;
+        let mut command = match self.client {
+            #[cfg(all(target_os = "windows", target_env = "msvc"))]
+            ClientConfigType::Windows(_) => Command::new(self.cork),
+            #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+            ClientConfigType::Wine(client) => {
+                let mut command = super::wine::wine_command(client);
+                command.arg(self.cork);
+                command
+            }
+            _ => bail!("{} can't run on this system", self.client.name()),
+        };
+        command
+            .args(["launch", "--client"])
+            .arg(self.client.client_path())
+            .args(["--hostname", &self.server.hostname])
+            .args(["--port", &self.server.port])
+            .args(["--account", self.account]);
+        match self.login {
+            Login::Password(password) => command.args(["--password", password]),
+            Login::Ticket(ticket) => command.args(["--ticket", ticket]),
+        };
+        if let Some(dll) = self.dll {
+            command.arg("--dll").arg(&dll.dll_path);
+            if let Some(function) = &dll.startup_function {
+                command.args(["--function", function]);
+            }
+        }
+        Ok(command)
+    }
+}
+
+// They run a shell script in place of Wine.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        client_config::{LaunchCommand, WineClientConfig},
+        inject_config::DllType,
+    };
+
+    fn start(script: &str, login: Login, dll: Option<&InjectConfig>) -> Result<u32> {
+        let client = ClientConfigType::Wine(WineClientConfig {
+            name: "Test".into(),
+            client_path: r"C:\AC\acclient.exe".into(),
+            launch_command: LaunchCommand::new("sh").arg("-c").arg(script).arg("sh"),
+            dlls: vec![],
+            selected_dll: None,
+        });
+        Launch {
+            cork: Path::new("/bin/cork.exe"),
+            client: &client,
+            server: &ServerInfo {
+                name: "Test".into(),
+                hostname: "localhost".into(),
+                port: "9000".into(),
+            },
+            account: "me",
+            login,
+            dll,
+        }
+        .start()
+    }
+
+    #[test]
+    fn returns_the_process_id() {
+        let script = "echo noise >&2; echo 'Client launched'; echo PID 32";
+        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
+    }
+
+    #[test]
+    fn does_not_wait_for_the_client() {
+        // It keeps cork's output open, like a client does under Wine.
+        let started = std::time::Instant::now();
+        let script = "sleep 5 & echo PID 32";
+        assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
+        assert!(started.elapsed().as_secs() < 4);
+    }
+
+    #[test]
+    fn passes_cork_the_login_and_the_dll() {
+        let check = |expected: &str| {
+            format!(
+                r#"[ "$*" = '/bin/cork.exe launch --client C:\AC\acclient.exe --hostname localhost --port 9000 --account me {expected}' ] && echo PID 1"#
+            )
+        };
+        start(&check("--ticket abc"), Login::Ticket("abc"), None).unwrap();
+        let dll = InjectConfig {
+            dll_path: r"C:\Inject.dll".into(),
+            dll_type: DllType::Decal,
+            startup_function: Some("DecalStartup".into()),
+        };
+        let script = check(r"--password abc --dll C:\Inject.dll --function DecalStartup");
+        start(&script, Login::Password("abc"), Some(&dll)).unwrap();
+    }
+
+    #[test]
+    fn says_what_went_wrong_without_the_secret() {
+        let script = "echo \"Error: no client for $*\" >&2; exit 1";
+        for login in [Login::Ticket("s3cret"), Login::Password("s3cret")] {
+            let error = start(script, login, None).unwrap_err().to_string();
+            assert!(error.contains("no client for"), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+        // Cork always says so if there's a client.
+        assert!(start("true", Login::Ticket("abc"), None).is_err());
+        assert!(start("echo PID 1", Login::Ticket(""), None).is_err());
+    }
+}
