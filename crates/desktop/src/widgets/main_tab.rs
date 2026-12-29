@@ -64,7 +64,7 @@ impl Widget for &mut MainTab {
                 }) {
                     let settings = s.lock().unwrap();
 
-                    settings.selected_account.is_some()
+                    settings.get_selected_account_there().is_some()
                 } else {
                     false
                 };
@@ -111,7 +111,7 @@ impl Widget for &mut MainTab {
                         }) {
                             let settings = s.lock().unwrap();
 
-                            settings.selected_account.map(|index| settings.accounts[index].clone())
+                            settings.get_selected_account_there().cloned()
                         } else {
                             None
                         };

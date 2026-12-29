@@ -94,8 +94,9 @@ pub struct Panes {
     /// For a new account that belongs to their identity.
     identity_server: Entity<TextField>,
     identity_account: Entity<TextField>,
-    /// Whether that's being created.
+    /// Whether an account is being created, and its name.
     creating: bool,
+    submitted: String,
     /// What's wrong with what was picked or typed.
     problem: Option<SharedString>,
 }
@@ -110,10 +111,11 @@ impl Panes {
             let (creating, failed) = (profile.creating, profile.problem.is_some());
             if std::mem::replace(&mut panes.creating, creating) && !creating {
                 panes.problem.take_if(|problem| *problem == CREATING);
-                if !failed {
-                    panes
-                        .identity_account
-                        .update(cx, |name, cx| name.set_text("", cx));
+                // They may have typed another one by now.
+                let submitted = std::mem::take(&mut panes.submitted);
+                let name = &panes.identity_account;
+                if !failed && name.read(cx).text().trim() == submitted {
+                    name.update(cx, |name, cx| name.set_text("", cx));
                 }
             }
             cx.notify();
@@ -134,6 +136,7 @@ impl Panes {
             identity_server: field("Server, like server.example.org", cx),
             identity_account: field("Account name", cx),
             creating: false,
+            submitted: String::new(),
             problem: None,
         };
         panes
@@ -741,6 +744,9 @@ impl Panes {
             self.problem = Some("Enter the server's address, and a name for the account.".into());
         } else {
             self.problem = None;
+            if !self.creating {
+                self.submitted = name.clone();
+            }
             self.config
                 .update(cx, |config, cx| config.create_account(server, name, cx));
         }
@@ -1032,4 +1038,38 @@ fn note(color: u32, text: String) -> AnyElement {
         .text_color(rgb(color))
         .child(text)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::fake;
+
+    #[gpui::test]
+    fn a_name_typed_while_creating_an_account_stays(cx: &mut TestAppContext) {
+        cx.update(|cx| fake::config(true).share(cx));
+        let (panes, cx) =
+            cx.add_window_view(|window, cx| Panes::new(Pane::Accounts, false, window, cx));
+        panes.update(cx, |panes, cx| {
+            panes.config.update(cx, |config, cx| config.sign_in(cx));
+        });
+        cx.run_until_parked();
+        panes.update(cx, |panes, cx| {
+            let set = |field: &Entity<TextField>, text, cx: &mut Context<Panes>| {
+                field.update(cx, |field, cx| field.set_text(text, cx));
+            };
+            set(&panes.identity_server, "ticket.fake", cx);
+            set(&panes.identity_account, "one", cx);
+            panes.create_account(cx);
+            set(&panes.identity_account, "two", cx);
+        });
+        cx.run_until_parked();
+        panes.read_with(cx, |panes, cx| {
+            let names = panes.config.read(cx).profile.identity.accounts();
+            assert_eq!(names.map(|it| &*it.account).collect::<Vec<_>>(), ["one"]);
+            assert_eq!(panes.identity_account.read(cx).text(), "two");
+        });
+    }
 }
