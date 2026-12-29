@@ -8,18 +8,51 @@
 
 use anyhow::{Result, ensure};
 
-/// The arguments to log in with. Fails if the client couldn't read one of them.
+/// How an account proves who it is.
+#[derive(Clone, Copy)]
+pub enum Login<'a> {
+    Password(&'a str),
+    /// A login ticket, which the client sends to the server just as it is. Only for servers
+    /// that take tickets. The account name is still needed: without it, the client doesn't
+    /// log in.
+    Ticket(&'a str),
+}
+
+impl<'a> Login<'a> {
+    /// The password or the ticket, to keep it out of messages.
+    pub fn secret(&self) -> &'a str {
+        match self {
+            Login::Password(secret) | Login::Ticket(secret) => secret,
+        }
+    }
+}
+
+/// The arguments to log in with a password. Fails if the client couldn't read one of them.
 pub fn login_arguments(
     hostname: &str,
     port: &str,
     account: &str,
     password: &str,
 ) -> Result<String> {
+    arguments_for(hostname, port, account, Login::Password(password))
+}
+
+/// The arguments to log in either way. Fails if the client couldn't read one of them.
+pub fn arguments_for(
+    hostname: &str,
+    port: &str,
+    account: &str,
+    login: Login<'_>,
+) -> Result<String> {
+    let login = match login {
+        Login::Password(password) => ("-v", "password", password),
+        Login::Ticket(ticket) => ("-glsticketdirect", "login ticket", ticket),
+    };
     let values = [
         ("-h", "server address", hostname),
         ("-p", "server port", port),
         ("-a", "account name", account),
-        ("-v", "password", password),
+        login,
     ];
     let mut arguments = Vec::new();
     for (flag, name, value) in values {
@@ -108,6 +141,34 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn passes_a_ticket_instead_of_a_password() {
+        let arguments = |ticket| arguments_for("localhost", "9000", "me", Login::Ticket(ticket));
+        assert_eq!(
+            split(&arguments("abc.DEF_1-2").unwrap()),
+            [
+                "-h",
+                "localhost",
+                "-p",
+                "9000",
+                "-a",
+                "me",
+                "-glsticketdirect",
+                "abc.DEF_1-2"
+            ]
+        );
+        assert_eq!(
+            arguments("").unwrap_err().to_string(),
+            "The login ticket is empty"
+        );
+        assert!(
+            !arguments("se\"cret")
+                .unwrap_err()
+                .to_string()
+                .contains("cret")
+        );
     }
 
     #[test]

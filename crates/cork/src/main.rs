@@ -14,6 +14,7 @@ mod relay;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use libalembic::command_line::Login;
 use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::time::Duration;
@@ -53,8 +54,17 @@ enum Commands {
         account: String,
 
         /// Account password
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            required_unless_present = "ticket",
+            conflicts_with = "ticket"
+        )]
+        password: Option<String>,
+
+        /// Login ticket, instead of a password. Only for servers that take tickets
         #[arg(long, allow_hyphen_values = true)]
-        password: String,
+        ticket: Option<String>,
 
         /// Path to DLL to inject (e.g., C:\\Program Files (x86)\\Decal 3.0\\Inject.dll)
         #[arg(long)]
@@ -126,7 +136,7 @@ fn launch_client_with_injection(
     hostname: &str,
     port: &str,
     account: &str,
-    password: &str,
+    login: Login<'_>,
     dll_path: Option<&str>,
     dll_function: Option<&str>,
     rodat: bool,
@@ -181,8 +191,7 @@ fn launch_client_with_injection(
     };
 
     // Build the command line arguments
-    let mut arguments =
-        libalembic::command_line::login_arguments(hostname, port, account, password)?;
+    let mut arguments = libalembic::command_line::arguments_for(hostname, port, account, login)?;
     if rodat || multi {
         // A bare flag: the client only opens the files read-only if it has no value,
         // so "-rodat on" would turn it off.
@@ -307,7 +316,7 @@ fn launch_client_with_injection(
     _hostname: &str,
     _port: &str,
     _account: &str,
-    _password: &str,
+    _login: Login<'_>,
     _dll_path: Option<&str>,
     _dll_function: Option<&str>,
     _rodat: bool,
@@ -329,6 +338,7 @@ fn main() -> Result<()> {
             port,
             account,
             password,
+            ticket,
             dll,
             function,
             rodat,
@@ -341,7 +351,10 @@ fn main() -> Result<()> {
             &hostname,
             &port,
             &account,
-            &password,
+            match (&password, &ticket) {
+                (_, Some(ticket)) => Login::Ticket(ticket),
+                (password, None) => Login::Password(password.as_deref().unwrap_or_default()),
+            },
             dll.as_deref(),
             function.as_deref(),
             rodat,
