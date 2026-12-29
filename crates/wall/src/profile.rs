@@ -699,7 +699,7 @@ mod tests {
             assert_eq!(wall.shown_error().unwrap(), "The name is taken");
             wall.launch_accounts(vec![0], Default::default());
             wall.refresh(cx);
-            assert_eq!(wall.shown_error(), None);
+            assert_eq!(wall.error, None);
         });
     }
 
