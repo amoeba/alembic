@@ -11,6 +11,8 @@ use serde::Deserialize;
 use crate::ui::{BORDER, MUTED, RAISED, button, main_button};
 use crate::{Event, STATUS_BAR, Wall, http};
 
+/// Where releases are. We never open an address anywhere else that we're sent.
+const PAGES: &str = "https://github.com/amoeba/alembic/releases/";
 const RELEASES: &str = "https://api.github.com/repos/amoeba/alembic/releases";
 /// How often to look, as wall can be left running for days.
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -35,7 +37,10 @@ impl Release {
 
 pub fn fetch_releases() -> Result<Vec<Release>> {
     let body = http::get(RELEASES)?;
-    serde_json::from_str(&body).context("GitHub sent something unexpected")
+    let mut releases: Vec<Release> =
+        serde_json::from_str(&body).context("GitHub sent something unexpected")?;
+    releases.retain(|release| release.html_url.starts_with(PAGES));
+    Ok(releases)
 }
 
 /// The newest release that's newer than this version.

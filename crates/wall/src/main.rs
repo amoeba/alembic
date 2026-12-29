@@ -583,6 +583,7 @@ impl Wall {
         if self.log && !matches!(event, Event::Frame) {
             eprintln!("{event:?}");
         }
+        let known = self.clients.len();
         match event {
             Event::Update(update) => self.update = Some(update),
             Event::Appeared(pid) => {
@@ -612,7 +613,6 @@ impl Wall {
                     self.play(None);
                     self.end_zoom();
                 }
-                self.leave_elsewhere();
             }
             Event::Disconnected { retrying } => {
                 self.play(None);
@@ -801,6 +801,10 @@ impl Wall {
         } else if let Some(shown) = &mut self.client(pid).shown {
             // It says so too, but idle clients take a moment.
             shown.set(part, on);
+        }
+        // Not when we lose the relay, as they're still there then.
+        if self.clients.len() < known {
+            self.leave_elsewhere();
         }
     }
 

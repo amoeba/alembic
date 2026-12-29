@@ -59,8 +59,12 @@ pub enum OrderBy {
 pub enum Place {
     #[default]
     Everywhere,
-    /// A server, by its address, as names needn't differ.
-    Server { hostname: String, port: String },
+    /// A server. Neither its name nor its address need be its own.
+    Server {
+        name: String,
+        hostname: String,
+        port: String,
+    },
     /// Clients that were started elsewhere.
     Elsewhere,
 }
@@ -233,7 +237,7 @@ fn initials(name: &str) -> String {
     let letters = words.filter_map(|word| word.chars().next());
     let initials: String = letters.take(2).flat_map(char::to_uppercase).collect();
     if initials.is_empty() {
-        "?".into()
+        "#".into()
     } else {
         initials
     }
@@ -241,6 +245,7 @@ fn initials(name: &str) -> String {
 
 fn place_of(server: &ServerInfo) -> Place {
     Place::Server {
+        name: server.name.clone(),
         hostname: server.hostname.clone(),
         port: server.port.clone(),
     }
@@ -1201,7 +1206,7 @@ mod tests {
         assert_eq!(initials("Fake server"), "FS");
         assert_eq!(initials("another-fake server"), "AF");
         assert_eq!(initials("Coldeve"), "C");
-        assert_eq!(initials("***"), "?");
+        assert_eq!(initials("***"), "#");
     }
 
     #[gpui::test]
@@ -1229,6 +1234,7 @@ mod tests {
         // A server that's been removed leaves us looking everywhere.
         wall.update(cx, |wall, cx| {
             let gone = Place::Server {
+                name: "Gone".into(),
                 hostname: "gone".into(),
                 port: "9000".into(),
             };
