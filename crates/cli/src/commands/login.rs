@@ -29,16 +29,17 @@ const REQUEST_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
 pub struct LoginArgs {
-    /// The website to sign in at, such as https://ac.treestats.net
-    site: String,
+    /// The server to play on, such as server.treestats.net. The website lists them
+    pub server: String,
 
-    /// The server's ID on that website, which lists them
-    #[arg(long)]
-    server: String,
-
-    /// The account to play on. If there's none with this name, the server may make one
+    /// The account to play on, instead of the one named after your handle. If there's none with
+    /// this name, the server may make one
     #[arg(long, allow_hyphen_values = true)]
-    account: String,
+    pub account: Option<String>,
+
+    /// The website to sign in at
+    #[arg(long, default_value = "https://ac.treestats.net")]
+    pub site: String,
 
     /// Only print the address to open, for another browser on this computer
     #[arg(long)]
@@ -85,7 +86,7 @@ pub fn login(args: LoginArgs) -> Result<()> {
             hostname: "localhost".into(),
             port: "9000".into(),
         },
-        account: &args.account,
+        account: args.account.as_deref().unwrap_or("account"),
         login: Login::Ticket("ticket"),
         dll: dll.as_ref(),
     };
@@ -96,7 +97,7 @@ pub fn login(args: LoginArgs) -> Result<()> {
     let page = page(
         &site,
         &args.server,
-        &args.account,
+        args.account.as_deref(),
         listener.local_addr()?.port(),
         &secret,
     )?;
@@ -142,14 +143,19 @@ fn parse_site(site: &str) -> Result<Url> {
     Ok(site)
 }
 
-fn page(site: &Url, server: &str, account: &str, port: u16, secret: &str) -> Result<Url> {
+/// Without an account, the website names it after whoever signs in.
+fn page(site: &Url, server: &str, account: Option<&str>, port: u16, secret: &str) -> Result<Url> {
     let challenge = Base64UrlUnpadded::encode_string(&Sha256::digest(secret));
     let mut page = site.join("/sign-in")?;
-    page.query_pairs_mut()
-        .append_pair("server", server)
-        .append_pair("account", account)
+    let mut query = page.query_pairs_mut();
+    query.append_pair("server", server);
+    if let Some(account) = account {
+        query.append_pair("account", account);
+    }
+    query
         .append_pair("port", &port.to_string())
         .append_pair("challenge", &challenge);
+    drop(query);
     Ok(page)
 }
 
@@ -320,10 +326,12 @@ mod tests {
     #[test]
     fn the_page_does_not_have_the_secret() {
         let site = parse_site("https://ac.example.org").unwrap();
-        let page = page(&site, "here", "a&b", 5555, "secret").unwrap();
+        let with = page(&site, "here", Some("a&b"), 5555, "secret").unwrap();
         // What `printf secret | shasum -a 256` returns, as base64url
         let expected = "https://ac.example.org/sign-in?server=here&account=a%26b&port=5555&challenge=K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols";
-        assert_eq!(page.as_str(), expected);
+        assert_eq!(with.as_str(), expected);
+        let without = page(&site, "here", None, 5555, "secret").unwrap();
+        assert_eq!(without.as_str(), expected.replace("&account=a%26b", ""));
     }
 
     #[test]

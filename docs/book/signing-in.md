@@ -4,16 +4,19 @@ Some servers let you log in with an identity that you already have, such as a Bl
 A website signs you in, and gives Alembic a login ticket that works once:
 
 ```bash
-alembic account login https://ac.treestats.net --server localhost --account me
+alembic account login server.treestats.net
 ```
 
 This opens your browser, waits until you've signed in there, and launches the client that's
 selected in the settings, with its DLL. Neither Alembic nor the website sees your password.
 
-- **Server:** its ID on that website, which lists them. The website also says where the
+- **Server:** its name on that website, which lists them. The website also says where the
   server is, so you don't need it in Alembic's settings.
-- **Account:** the one to play on. If there's none with this name, the server may make one for
-  you.
+- **Account:** it has your handle as its name, and the server may make it the first time. For
+  another one, add `--account NAME`. If your handle changes, use that with the old handle to get
+  back to your account.
+- **Another website:** the default is <https://ac.treestats.net>. For others, add
+  `--site ADDRESS`.
 - **Another browser:** with `--no-browser`, this only prints the address. Open it on the same
   computer, as the website sends your browser back to Alembic there.
 
