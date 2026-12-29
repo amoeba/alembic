@@ -768,6 +768,10 @@ impl Wall {
         }
         // Its PID can be another client's by the next event.
         self.check_closing();
+        // Not when we lose the relay, as they're still there then.
+        if self.clients.len() < known {
+            self.leave_elsewhere();
+        }
     }
 
     /// What we know about a client, from now on if it's news to us.
@@ -801,10 +805,6 @@ impl Wall {
         } else if let Some(shown) = &mut self.client(pid).shown {
             // It says so too, but idle clients take a moment.
             shown.set(part, on);
-        }
-        // Not when we lose the relay, as they're still there then.
-        if self.clients.len() < known {
-            self.leave_elsewhere();
         }
     }
 
