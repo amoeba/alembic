@@ -381,7 +381,10 @@ mod game {
                 if *(CLIENT_USE_TIME as *const u8) != JUMP {
                     alone = ui;
                 }
-                say(client, &format!("Frame {frame}: ui {ui}, world {world}, alone {alone}"));
+                say(
+                    client,
+                    &format!("Frame {frame}: ui {ui}, world {world}, alone {alone}"),
+                );
                 frame += 1;
                 std::thread::sleep(FRAME);
             }
