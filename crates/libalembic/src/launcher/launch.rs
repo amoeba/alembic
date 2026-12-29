@@ -1,5 +1,5 @@
 use std::{
-    io::{Read, Seek},
+    io::Read,
     path::Path,
     process::{Command, Stdio},
 };
@@ -38,12 +38,14 @@ impl Launch<'_> {
     pub fn start(&self) -> Result<u32> {
         // A file, as the client inherits this under Wine and can outlive us. It would get
         // stuck or fail if it wrote to a pipe that nobody reads.
-        let mut output = tempfile::tempfile().context("Failed to create a temporary file")?;
+        let file = tempfile::NamedTempFile::new().context("Failed to create a temporary file")?;
+        // With a position of its own, since the client may still be writing when we read.
+        let mut output = file.reopen()?;
         let mut command = self.command()?;
         command
             .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output.try_clone()?);
+            .stdout(file.as_file().try_clone()?)
+            .stderr(file.as_file().try_clone()?);
         // Nobody would read what this makes Wine print, which can include the password.
         #[cfg(not(windows))]
         command.env("WINEDEBUG", "-all");
@@ -58,8 +60,9 @@ impl Launch<'_> {
         })?;
 
         let mut bytes = Vec::new();
-        output.rewind()?;
-        output.read_to_end(&mut bytes)?;
+        // Only what's there by now, or a busy client could keep us here.
+        let length = file.as_file().metadata()?.len();
+        output.by_ref().take(length).read_to_end(&mut bytes)?;
         let output = String::from_utf8_lossy(&bytes);
         let pid = output
             .lines()
@@ -165,6 +168,14 @@ mod tests {
         let script = "sleep 5 & echo PID 32";
         assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
         assert!(started.elapsed().as_secs() < 4);
+    }
+
+    #[test]
+    fn reads_the_process_id_while_the_client_writes() {
+        let script = "echo PID 32; (for i in $(seq 20000); do echo noise; done) &";
+        for _ in 0..20 {
+            assert_eq!(start(script, Login::Ticket("abc"), None).unwrap(), 32);
+        }
     }
 
     #[test]
