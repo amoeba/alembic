@@ -36,6 +36,8 @@ mod text_field;
 mod titlebar;
 mod ui;
 mod update;
+#[cfg(target_os = "linux")]
+mod vsync;
 mod wine;
 mod wizard;
 
@@ -356,6 +358,11 @@ struct Wall {
     error: Option<SharedString>,
     /// Why no client can be shown, if so. Unlike `error`, this lasts.
     cant_show: Option<SharedString>,
+    /// What to put right, if anything. It gives way to errors.
+    warning: Option<&'static str>,
+    /// The game client in use, whose settings are checked for that.
+    #[cfg(target_os = "linux")]
+    game: Option<libalembic::settings::ClientConfigType>,
     /// What last went wrong with the player's identity. It has been shown as `error`.
     profile_problem: Option<SharedString>,
     focus: FocusHandle,
@@ -434,8 +441,13 @@ impl Wall {
         })
         .detach();
 
-        cx.observe_window_activation(window, |wall, window, _| {
+        cx.observe_window_activation(window, |wall, window, cx| {
             wall.active = window.is_window_active();
+            // The game's settings can have been edited while we were away.
+            if wall.active {
+                wall.check_settings();
+                cx.notify();
+            }
             if !wall.active {
                 // We may not hear when the last one is let go of, such as `Ctrl+Alt+,`.
                 #[cfg(target_os = "linux")]
@@ -512,6 +524,9 @@ impl Wall {
             relay: (RelayStatus::Unused, Instant::now()),
             error: None,
             cant_show: None,
+            warning: None,
+            #[cfg(target_os = "linux")]
+            game: None,
             profile_problem: None,
             focus,
             log: std::env::var_os("WALL_LOG").is_some(),
@@ -556,7 +571,24 @@ impl Wall {
         }
         self.view.choose_graphics(config.graphics);
         (self.configure)(config.client());
+        #[cfg(target_os = "linux")]
+        {
+            self.game = config.client().cloned();
+        }
+        self.check_settings();
         cx.notify();
+    }
+
+    /// Look for what to warn about in the game's settings. The game writes them itself, so
+    /// this is called whenever it may have.
+    fn check_settings(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            use libalembic::settings::ClientConfigType;
+
+            let on = matches!(&self.game, Some(ClientConfigType::Wine(game)) if vsync::is_on(game));
+            self.warning = on.then_some(vsync::WARNING);
+        }
     }
 
     fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -592,6 +624,7 @@ impl Wall {
                 (client.open, client.opened) = (true, true);
                 // It can be another client with the same PID.
                 client.size = None;
+                self.check_settings();
                 if first {
                     // There's nothing to capture until now.
                     (self.watch)(self.playing);
@@ -606,6 +639,7 @@ impl Wall {
             Event::Focused(pid) => self.focus_client(pid),
             Event::Resized(pid, size) => self.client(pid).size = Some(size),
             Event::Gone(pid) => {
+                self.check_settings();
                 self.clients.remove(&pid);
                 self.chat.remove(pid);
                 self.map.forget(pid);
@@ -890,6 +924,10 @@ impl Wall {
             (None, None) => None,
         };
         let before = std::mem::replace(&mut self.playing, pid);
+        // The wall is where it matters, and they can have been changed in the game.
+        if pid.is_none() {
+            self.check_settings();
+        }
         if pid.is_some() {
             // Which is what there is to go back to.
             self.page = Page::Clients;
@@ -1256,7 +1294,20 @@ impl Wall {
             )
             .children(
                 self.shown_error()
-                    .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error)),
+                    .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error))
+                    .or_else(|| {
+                        self.warning.map(|warning| {
+                            div()
+                                .debug_selector(|| "warning".into())
+                                .text_color(rgb(ui::WARNING))
+                                // All of it has to show, to say what to do.
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .line_height(px(13.0))
+                                .line_clamp(2)
+                                .child(warning)
+                        })
+                    }),
             )
             .child(
                 div()
@@ -2029,6 +2080,58 @@ mod tests {
             assert_eq!(cx.cx.windows().len(), 2);
             window.update(&mut cx.cx, |_, window, _| window.remove_window()).unwrap();
             cx.run_until_parked();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn warns_while_the_game_waits_for_the_display(cx: &mut TestAppContext) {
+        use libalembic::settings::ClientConfigType;
+
+        let prefix = vsync::tests::Prefix::new("wall");
+        let write = |value: &str| {
+            let text = format!("[Display]\nSyncToRefresh={value}\n");
+            prefix.preferences("drive_c/users/steamuser/Documents", &text);
+        };
+        write("True");
+        let (wall, _, cx) = walking(cx);
+        // The user's name could have settings of its own.
+        let folder = prefix.0.to_str().unwrap().to_string();
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                let Some(ClientConfigType::Wine(mut client)) = config.client().cloned() else {
+                    panic!("no Wine client");
+                };
+                let env = &mut client.launch_command.env;
+                env.insert("WINEPREFIX".into(), folder.clone());
+                env.insert("USER".into(), "nobody".into());
+                config.use_client(ClientConfigType::Wine(client), cx);
+            });
+        });
+        cx.run_until_parked();
+        // Whether it warns, having checked that the status bar says so unless it has an error,
+        // which it can without a display.
+        let warns = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let (warns, error) = wall.read_with(cx, |wall, _| {
+                (wall.warning.is_some(), wall.shown_error().is_some())
+            });
+            assert_eq!(cx.debug_bounds("warning").is_some(), warns && !error);
+            warns
+        };
+        assert!(warns(cx));
+        // Errors come first.
+        wall.update(cx, |wall, _| wall.handle(Event::Failed("no room".into())));
+        assert!(warns(cx));
+        wall.update(cx, |wall, _| wall.error = None);
+        assert!(warns(cx));
+
+        // It goes when the game opens or closes with it off, and comes back.
+        for (value, event) in [("False", Event::Appeared(1)), ("True", Event::Gone(1))] {
+            write(value);
+            wall.update(cx, |wall, _| wall.handle(event));
+            assert_eq!(warns(cx), value == "True");
         }
     }
 
