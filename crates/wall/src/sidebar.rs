@@ -266,24 +266,26 @@ fn at(server: &ServerInfo, place: &Place) -> bool {
 
 /// Compare names ignoring case, and with "Mule 2" before "Mule 10".
 fn natural(a: &str, b: &str) -> Ordering {
-    fn parts(name: &str) -> Vec<(u128, String)> {
-        let mut parts: Vec<(u128, String)> = Vec::new();
-        let mut digits = false;
-        for c in name.to_lowercase().chars() {
-            if parts.is_empty() || c.is_ascii_digit() != digits {
-                digits = c.is_ascii_digit();
-                parts.push((0, String::new()));
-            }
-            if let Some((_, text)) = parts.last_mut() {
-                text.push(c);
-            }
+    natural_key(a).cmp(&natural_key(b))
+}
+
+/// What to sort names by to have them in that order.
+pub fn natural_key(name: &str) -> (Vec<(u128, String)>, &str) {
+    let mut parts: Vec<(u128, String)> = Vec::new();
+    let mut digits = false;
+    for c in name.to_lowercase().chars() {
+        if parts.is_empty() || c.is_ascii_digit() != digits {
+            digits = c.is_ascii_digit();
+            parts.push((0, String::new()));
         }
-        for (number, text) in &mut parts {
-            *number = text.parse().unwrap_or(0);
+        if let Some((_, text)) = parts.last_mut() {
+            text.push(c);
         }
-        parts
     }
-    parts(a).cmp(&parts(b)).then_with(|| a.cmp(b))
+    for (number, text) in &mut parts {
+        *number = text.parse().unwrap_or(0);
+    }
+    (parts, name)
 }
 
 impl Wall {

@@ -56,7 +56,7 @@ The sidebar lists every account on every server, plus any client that was starte
 - **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
 - Click a group's heading to fold it.
 
-This only changes the sidebar: the wall always shows every running client, and the number beside a client is its tile's. Your choices are saved in `wall.json`, next to Alembic's `state.json`.
+This only changes the sidebar: the wall always shows every running client, sorted by account name, with those started elsewhere last. The number beside a client is its tile's. Your choices are saved in `wall.json`, next to Alembic's `state.json`.
 
 Right-click for more:
 

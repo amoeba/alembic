@@ -70,7 +70,7 @@ use pages::{ChatLog, Page};
 use profile::Profile;
 use redraw::FrameRedraws;
 use settings::OpenSettings;
-use sidebar::View;
+use sidebar::{View, natural_key};
 use text_field::{Submitted, TextField};
 use titlebar::{Frame, Framed as _};
 use wine::RelayStatus;
@@ -339,7 +339,7 @@ struct Wall {
     #[cfg(target_os = "macos")]
     _monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 
-    /// By PID. The wall shows the ones that are open, in this order.
+    /// By PID. The wall shows the ones that are open, in the order of `open_clients`.
     clients: BTreeMap<u32, Client>,
     chat: ChatLog,
     map: MapState,
@@ -918,10 +918,18 @@ impl Wall {
         })
     }
 
-    /// The clients on the wall, in its order.
+    /// The clients on the wall, in its order: by account name, then server. Those whose
+    /// account we don't know come last. Clients that are alike stay in the order of their
+    /// PIDs, so only starting, closing or learning the account of one moves others.
     fn open_clients(&self) -> impl Iterator<Item = u32> + '_ {
         let open = self.clients.iter().filter(|(_, client)| client.open);
-        open.map(|(pid, _)| *pid)
+        let mut open: Vec<_> = open.collect();
+        open.sort_by_cached_key(|(_, client)| {
+            let account = client.account.as_ref();
+            let key = account.map(|key| (natural_key(&key.username), &key.hostname, &key.port));
+            (key.is_none(), key)
+        });
+        open.into_iter().map(|(pid, _)| *pid)
     }
 
     /// Play a client, or go back to the wall.
@@ -2333,6 +2341,105 @@ mod tests {
         assert!(!asks(cx));
         press(&wall, cx, 17, "ctrl-alt-w");
         assert!(asks(cx));
+    }
+
+    fn launched(pid: u32, username: &str, port: &str) -> Event {
+        let account = AccountKey {
+            hostname: "localhost".into(),
+            port: port.into(),
+            username: username.into(),
+        };
+        Event::Launched(pid, account)
+    }
+
+    #[gpui::test]
+    fn the_wall_is_sorted_by_account(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let tell = |cx: &mut VisualTestContext, events: Vec<Event>| {
+            wall.update(cx, |wall, cx| {
+                events.into_iter().for_each(|event| wall.handle(event));
+                cx.notify();
+                wall.open_clients().collect::<Vec<_>>()
+            })
+        };
+        // In no order, and with client 1 started elsewhere.
+        let first = vec![
+            launched(20, "mule10", "9000"),
+            launched(90, "Mule2", "9000"),
+            launched(50, "zoe", "9000"),
+            Event::Appeared(50),
+            Event::Appeared(20),
+            Event::Appeared(90),
+        ];
+        assert_eq!(tell(cx, first), [90, 20, 50, 1]);
+
+        // A client isn't on the wall until its window is.
+        assert_eq!(tell(cx, vec![launched(70, "ann", "9001")]), [90, 20, 50, 1]);
+        assert_eq!(tell(cx, vec![Event::Appeared(70)]), [70, 90, 20, 50, 1]);
+        // The same name on another server.
+        let same = vec![launched(80, "ann", "9000"), Event::Appeared(80)];
+        assert_eq!(tell(cx, same), [80, 70, 90, 20, 50, 1]);
+
+        // We can see its window before we hear whose it is.
+        let order = tell(cx, vec![Event::Appeared(10), Event::Appeared(5)]);
+        assert_eq!(order, [80, 70, 90, 20, 50, 1, 5, 10]);
+        let order = tell(cx, vec![launched(10, "bob", "9000")]);
+        assert_eq!(order, [80, 70, 10, 90, 20, 50, 1, 5]);
+
+        // Nothing else moves them.
+        let state = ClientState {
+            screen: Screen::World,
+            ..ClientState::default()
+        };
+        let news = vec![
+            Event::Resized(50, (800.0, 600.0)),
+            Event::Focused(Some(20)),
+            Event::State(5, state),
+            Event::ReportsStarted(90, 1),
+            Event::Appeared(1),
+            Event::Frame,
+        ];
+        assert_eq!(tell(cx, news), order);
+        assert_eq!(tell(cx, vec![Event::Gone(10)]), [80, 70, 90, 20, 50, 1, 5]);
+    }
+
+    #[gpui::test]
+    fn the_client_played_stays_when_others_move(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, _| wall.handle(launched(1, "mule", "9000")));
+        log.borrow_mut().clear();
+        wall.update(cx, |wall, cx| {
+            wall.handle(launched(7, "ann", "9000"));
+            wall.handle(Event::Appeared(7));
+            wall.handle(launched(3, "zoe", "9000"));
+            wall.handle(Event::Appeared(3));
+            assert_eq!(wall.open_clients().collect::<Vec<_>>(), [7, 1, 3]);
+            assert_eq!(wall.playing, Some(1));
+            assert_eq!(wall.numbered_name(1), "2  mule");
+            // The next and previous ones are those beside it.
+            wall.step(1);
+            assert_eq!(wall.playing, Some(3));
+            wall.step(1);
+            assert_eq!(wall.playing, Some(7));
+            wall.step(1);
+            assert_eq!(wall.playing, Some(1));
+            wall.play(None);
+            wall.end_zoom();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // The tiles are where their numbers say, and so are the shortcuts.
+        let x = |cx: &mut VisualTestContext, tile| {
+            let at = cx.debug_bounds(tile).unwrap().origin;
+            (at.y, at.x)
+        };
+        assert!(x(cx, "tile-7") < x(cx, "tile-1"));
+        assert!(x(cx, "tile-1") < x(cx, "tile-3"));
+        for (i, pid) in [7, 1, 3].into_iter().enumerate() {
+            cx.dispatch_action(PlayClient(i));
+            wall.update(cx, |wall, _| assert_eq!(wall.playing, Some(pid)));
+        }
     }
 
     #[gpui::test]
