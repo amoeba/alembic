@@ -2536,6 +2536,84 @@ mod tests {
         assert!(settings.debug_bounds("fix-0").is_none());
     }
 
+    static FIXED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[gpui::test]
+    fn switching_clients_discards_the_old_settings_report(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use checks::{Check, Finding, Report};
+
+        fn look(client: &ClientConfigType) -> Report {
+            let path = client.client_path().display().to_string();
+            Report {
+                findings: vec![Finding {
+                    check: Check::FullScreen,
+                    problem: Some(path),
+                    fixable: true,
+                }],
+                file: Some(client.client_path().to_path_buf()),
+                waits_for_refresh: false,
+            }
+        }
+        fn fix(_: &ClientConfigType, _: Check) -> anyhow::Result<()> {
+            FIXED.fetch_add(1, Relaxed);
+            Ok(())
+        }
+
+        let (wall, _, cx) = walking(cx);
+        let first = wall.read_with(cx, |wall, cx| {
+            wall.config.read(cx).client().cloned().expect("a client")
+        });
+        let mut second = first.clone();
+        match &mut second {
+            ClientConfigType::Wine(client) => {
+                client.name = "Second".into();
+                client.client_path = r"C:\Second\acclient.exe".into();
+            }
+            ClientConfigType::Windows(client) => {
+                client.name = "Second".into();
+                client.client_path = r"C:\Second\acclient.exe".into();
+            }
+        }
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.sources.look = look;
+                config.sources.fix = fix;
+                config.use_client(first.clone(), cx);
+                config.look(cx);
+            });
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, cx| {
+            assert_eq!(
+                wall.config.read(cx).report.as_ref().and_then(|r| r.file.as_deref()),
+                Some(first.client_path())
+            );
+        });
+
+        // Checking the old client hasn't finished when another is chosen.
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.look(cx);
+                config.use_client(second.clone(), cx);
+                config.look(cx);
+                assert!(config.report.is_none());
+                let fixed = FIXED.load(Relaxed);
+                config.fix(Check::FullScreen, cx);
+                assert_eq!(FIXED.load(Relaxed), fixed);
+            });
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, cx| {
+            let config = wall.config.read(cx);
+            let report = config.report.as_ref().expect("the new report");
+            let expected = second.client_path().display().to_string();
+            assert_eq!(report.file.as_deref(), Some(second.client_path()));
+            assert_eq!(report.findings[0].problem.as_deref(), Some(expected.as_str()));
+        });
+    }
+
     #[gpui::test]
     fn settings_choose_the_graphics(cx: &mut TestAppContext) {
         use graphics::Graphics;

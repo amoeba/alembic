@@ -51,6 +51,7 @@ fn parse_process(line: &str) -> Option<(u32, u64)> {
     let (memory, command) = rest.trim_start().split_once(' ')?;
     // Wine shows "wine64-preloader C:\...\acclient.exe -h ...". Cork and shells can have
     // the client's path in their arguments too.
+    let command = command.trim_start();
     let end = command.to_ascii_lowercase().find("acclient.exe")?;
     let ours = runs_under_wine(&command[..end]);
     ours.then_some((pid.parse().ok()?, memory.parse().ok()?))
@@ -61,18 +62,52 @@ fn runs_under_wine(before: &str) -> bool {
     if before.contains(".exe") {
         return false;
     }
+    let trimmed = before.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
     let is_wine = |command: &str| {
         let program = command.trim_end().rsplit(['/', ' ']).next();
         program.is_some_and(|program| program.starts_with("wine"))
     };
-    match before.find(":\\").and_then(|colon| colon.checked_sub(1)) {
-        // On Linux, Wine can leave itself out.
-        Some(0) => true,
-        // An option like --client-path can come right before it instead.
-        Some(drive) => is_wine(&before[..drive]),
-        // It was started from its own folder. A shell that was told to do that isn't it.
-        None => before.is_empty() || (is_wine(before) && !before.contains(" -")),
+    // A Windows path directly before the program: either Wine was handed it, or Wine left
+    // itself out on Linux. Another program's option such as `--client-path` can look like
+    // this too.
+    if let Some(colon) = trimmed.find(":\\") {
+        return match colon.checked_sub(1) {
+            Some(0) => true,
+            Some(drive) => {
+                let command = &trimmed[..drive];
+                is_wine(command) && !command.contains(" -")
+            }
+            None => false,
+        };
     }
+    if is_wine(trimmed) && !trimmed.contains(" -") {
+        return true;
+    }
+    // The client was run directly, perhaps from its own folder. A shell told to do that
+    // isn't the client itself.
+    if !trimmed.contains(char::is_whitespace) {
+        return is_wine(trimmed) || trimmed.ends_with('/') || trimmed.ends_with('\\');
+    }
+    // Wine was handed a relative or Unix path, which can end in a separator and contain
+    // spaces. Try each split before the path, from the right, for the Wine program.
+    if trimmed.contains(" -") {
+        return false;
+    }
+    let path = |text: &str| {
+        let text = text.trim();
+        !text.is_empty()
+            && (text.starts_with('/')
+                || text.starts_with('.')
+                || text.starts_with('\\')
+                || text.ends_with('/')
+                || text.ends_with('\\'))
+    };
+    trimmed
+        .rmatch_indices(char::is_whitespace)
+        .any(|(at, _)| is_wine(trimmed[..at].trim_end()) && path(&trimmed[at..]))
 }
 
 fn output(command: &mut Command) -> Result<String> {
@@ -102,7 +137,12 @@ mod tests {
         assert_eq!(parse_process(&shouting), Some((1, 2)));
         for command in [
             format!("{WINE} acclient.exe -h x"),
+            format!("{WINE} ./acclient.exe -h x"),
+            format!("{WINE} /a/acclient.exe -h x"),
+            format!("{WINE} ../My Folder/acclient.exe -h x"),
             r"C:\Turbine\Asheron's Call\acclient.exe -h x".into(),
+            r".\acclient.exe -h x".into(),
+            "./acclient.exe -h x".into(),
             "acclient.exe -h x".into(),
         ] {
             assert_eq!(
@@ -124,7 +164,9 @@ mod tests {
             r"alembic client start --wine /a/wine64 --client-path C:\AC\acclient.exe".into(),
             "/bin/zsh -c pgrep acclient.exe".into(),
             "/bin/zsh -c wine64 acclient.exe -h x".into(),
+            "/bin/zsh -c ./acclient.exe -h x".into(),
             "vi acclient.exe".into(),
+            "vi /a/acclient.exe".into(),
         ] {
             assert_eq!(parse_process(&format!("1 2 {command}")), None, "{command}");
         }

@@ -1,11 +1,12 @@
 //! Alembic's settings, shared by every window. They're saved in the same files that the
 //! desktop app and command line use.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{App, AppContext as _, Context, Entity, Global};
+use libalembic::client_config::LaunchCommand;
 use libalembic::community::CommunityServer;
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
@@ -47,6 +48,8 @@ pub struct Config {
     pub error: Option<String>,
     /// How the game's settings are, for the client in use. None until they've been checked.
     pub report: Option<Report>,
+    /// Which client the report is for.
+    report_for: Option<ClientKey>,
     /// Whether they're being checked, and whether to do that again after that.
     looking: bool,
     look_again: bool,
@@ -57,6 +60,16 @@ pub struct Config {
 
 struct Shared(Entity<Config>);
 impl Global for Shared {}
+
+/// What identifies the client that a settings report belongs to.
+type ClientKey = (PathBuf, Option<LaunchCommand>);
+
+fn client_key(client: &ClientConfigType) -> ClientKey {
+    (
+        client.client_path().to_path_buf(),
+        client.launch_command().cloned(),
+    )
+}
 
 impl Config {
     /// Read the settings from disk.
@@ -83,6 +96,7 @@ impl Config {
             profile: Profile::new(identities),
             error: None,
             report: None,
+            report_for: None,
             looking: false,
             look_again: false,
             fixing: None,
@@ -105,6 +119,7 @@ impl Config {
     /// read them again first.
     pub fn edit(&mut self, change: impl FnOnce(&mut AlembicSettings), cx: &mut Context<Self>) {
         self.error = None;
+        let before = self.client().map(client_key);
         if self.saved {
             let mut latest = AlembicSettings::new();
             match latest.load() {
@@ -118,6 +133,10 @@ impl Config {
             }
         }
         change(&mut self.settings);
+        if before != self.client().map(client_key) {
+            self.report = None;
+            self.report_for = None;
+        }
         if self.saved
             && let Err(error) = self.settings.save()
         {
@@ -141,16 +160,23 @@ impl Config {
     /// Check the game's settings, in the background. The game writes them itself, so this is
     /// called whenever it may have.
     pub fn look(&mut self, cx: &mut Context<Self>) {
-        if self.looking {
-            self.look_again = true;
-            return;
-        }
         let Some(client) = self.client().cloned() else {
+            self.report_for = None;
             if self.report.take().is_some() {
                 cx.notify();
             }
             return;
         };
+        let key = client_key(&client);
+        if self.report_for.as_ref().is_some_and(|known| known != &key) {
+            self.report = None;
+            self.report_for = None;
+            cx.notify();
+        }
+        if self.looking {
+            self.look_again = true;
+            return;
+        }
         self.looking = true;
         let look = self.sources.look;
         let report = cx.background_executor().spawn(async move { look(&client) });
@@ -162,10 +188,16 @@ impl Config {
                     // It could have been for another client.
                     return config.look(cx);
                 }
-                // Everyone hears about it, so only if there's news.
-                if config.report.as_ref() != Some(&report) {
-                    config.report = Some(report);
-                    cx.notify();
+                if config.client().map(client_key).as_ref() == Some(&key) {
+                    // Everyone hears about it, so only if there's news.
+                    if config.report.as_ref() != Some(&report) {
+                        config.report = Some(report);
+                        cx.notify();
+                    }
+                    config.report_for = Some(key);
+                } else {
+                    // The client changed while this was being checked.
+                    config.look(cx);
                 }
             });
         })
@@ -177,6 +209,9 @@ impl Config {
         let Some(client) = self.client().cloned().filter(|_| self.fixing.is_none()) else {
             return;
         };
+        if self.report_for.as_ref() != Some(&client_key(&client)) {
+            return;
+        }
         self.fixing = Some(check);
         self.fix_problem = None;
         cx.notify();

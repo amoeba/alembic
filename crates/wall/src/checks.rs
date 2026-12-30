@@ -304,13 +304,35 @@ fn shares(folder: &Path, prefix: &Path, file: &Path) -> bool {
     let Some(other) = above.find(|folder| folder.join("drive_c").is_dir()) else {
         return true;
     };
-    if other == prefix {
+    if resolved(other) == resolved(prefix) {
         return true;
     }
     let user = std::env::var("USER").ok();
     let theirs = Place::in_folders(Some(folder), documents(other, user.as_deref()), None);
-    let real = |file: &Path| file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    theirs.is_some_and(|theirs| real(&theirs.file) == real(file))
+    theirs.is_some_and(|theirs| resolved(&theirs.file) == resolved(file))
+}
+
+/// A path with its existing ancestors resolved through links, even when the path itself
+/// isn't there yet.
+fn resolved(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(mut found) = current.canonicalize() {
+            for part in missing.iter().rev() {
+                found.push(part);
+            }
+            return found;
+        }
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        current = parent;
+    }
 }
 
 /// Every client on this computer.
@@ -820,6 +842,9 @@ mod tests {
         let game = other.0.join("drive_c/AC");
         assert!(!shares(&game, &prefix, &file));
         symlink(linked.outside.0.join("Documents"), home.join("Documents")).unwrap();
+        assert!(shares(&game, &prefix, &file));
+        // Still shared when the settings file doesn't exist yet.
+        fs::remove_file(&file).unwrap();
         assert!(shares(&game, &prefix, &file));
     }
 
