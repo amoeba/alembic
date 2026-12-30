@@ -68,6 +68,7 @@ pub fn open_at(pane: Option<Pane>, cx: &mut App) {
             // The same as the wall's.
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some(APP_ID.into()),
+            icon: crate::platform::window_icon(),
             ..Default::default()
         },
         |window, cx| {

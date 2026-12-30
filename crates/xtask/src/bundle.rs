@@ -29,7 +29,12 @@ pub fn bundle(program: &Path) -> Result<PathBuf> {
     }
     fs::create_dir_all(contents.join("MacOS"))
         .with_context(|| format!("Failed to create {}", app.display()))?;
+    fs::create_dir_all(contents.join("Resources"))
+        .with_context(|| format!("Failed to create {}", app.display()))?;
     fs::copy(program, &bundled).with_context(|| format!("Failed to copy {}", program.display()))?;
+    let icon = crate::workspace_root().join("crates/wall/assets/AppIcon.icns");
+    fs::copy(&icon, contents.join("Resources/AppIcon.icns"))
+        .with_context(|| format!("Failed to copy {}", icon.display()))?;
     fs::write(contents.join("Info.plist"), info_plist())?;
 
     // macOS remembers a permission along with the app's signing requirement. By default
@@ -59,10 +64,27 @@ fn info_plist() -> String {
     <string>{NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
 </plist>
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn includes_the_app_icon() {
+        assert!(
+            crate::workspace_root()
+                .join("crates/wall/assets/AppIcon.icns")
+                .is_file()
+        );
+        assert!(info_plist().contains("<key>CFBundleIconFile</key>"));
+    }
 }

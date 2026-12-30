@@ -30,6 +30,11 @@ pub fn title_bar_height() -> f64 {
     0.0
 }
 
+/// The executable's embedded icon is used by Windows.
+pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    None
+}
+
 /// Room for a window's title bar.
 const TITLE_BAR: Pixels = px(32.0);
 /// How much lower than asked gpui opens windows.

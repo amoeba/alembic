@@ -1925,6 +1925,7 @@ fn main() -> Result<()> {
                 // wall. macOS ignores this and keeps its native one.
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some(platform::APP_ID.into()),
+                icon: platform::window_icon(),
                 // Playing should never be held back by a power-saving frame limit.
                 inactive_frame_interval: None,
                 low_power_frame_interval: None,

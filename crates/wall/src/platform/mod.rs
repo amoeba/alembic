@@ -14,6 +14,7 @@
 //! - `PLAYING_HINT`, `WALL_HINT`: the shortcuts to show in the status bar.
 //! - `SETTINGS_KEYS`: the shortcut that opens Settings.
 //! - `APP_ID`: what the desktop knows our windows by.
+//! - `window_icon() -> Option<Arc<RgbaImage>>`: the window icon, where the desktop takes one.
 //! - `can_record() -> bool` / `ask_to_record()`: screen-capture permission.
 //! - `init_menu(cx)` / `show_menu(cx)`: build the app menu, in two steps so key
 //!   bindings are in place before menus copy them.

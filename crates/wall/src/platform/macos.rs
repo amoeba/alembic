@@ -38,6 +38,11 @@ pub fn native_view(window: &Window) -> Option<NativeView> {
     }
 }
 
+/// The app bundle's icon is used by the Dock and Finder, not a window option.
+pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    None
+}
+
 /// How much taller a window is than its content, to leave the title bar out.
 pub fn title_bar_height() -> f64 {
     let Some(mtm) = MainThreadMarker::new() else {
