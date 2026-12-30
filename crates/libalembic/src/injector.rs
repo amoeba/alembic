@@ -116,17 +116,42 @@ fn client_arguments(arguments: &str) -> Result<Vec<u16>> {
 
 /// Launch a process in suspended state, run `before_resume` on it, and resume it.
 /// If `before_resume` fails, the process is ended without having run. Returns the
-/// process ID.
+/// process ID. Arguments are encoded the way the game client reads them.
 pub fn launch_suspended(
     executable_path: &str,
     executable_args: &str,
+    before_resume: impl FnOnce(HANDLE) -> Result<()>,
+) -> Result<u32> {
+    launch_suspended_with(
+        executable_path,
+        client_arguments(executable_args)?,
+        before_resume,
+    )
+}
+
+/// Like `launch_suspended`, but passes arguments as Unicode directly.
+pub fn launch_suspended_wide(
+    executable_path: &str,
+    executable_args: &str,
+    before_resume: impl FnOnce(HANDLE) -> Result<()>,
+) -> Result<u32> {
+    launch_suspended_with(
+        executable_path,
+        executable_args.encode_utf16().collect(),
+        before_resume,
+    )
+}
+
+fn launch_suspended_with(
+    executable_path: &str,
+    executable_args: Vec<u16>,
     before_resume: impl FnOnce(HANDLE) -> Result<()>,
 ) -> Result<u32> {
     // Combine filename and executable_args into command line
     let mut command_line: Vec<u16> = format!("{} ", quote(executable_path))
         .encode_utf16()
         .collect();
-    command_line.extend(client_arguments(executable_args)?);
+    command_line.extend(executable_args);
     command_line.push(0);
 
     // Get working directory from the executable path

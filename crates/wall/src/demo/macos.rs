@@ -1,4 +1,4 @@
-//! The macOS fake clients. They answer the same window messages as the game, and
+//! The macOS demo clients. They answer the same window messages as the game, and
 //! draw what they were sent, so that input can be checked by looking. They also
 //! copy the game's habits that the launcher has to cope with: slowing down while
 //! inactive, changing size on entering the world, taking a while to launch, and
@@ -352,7 +352,7 @@ impl Client {
 
     fn enter_world(&mut self) {
         self.size = WORLD_SIZE;
-        self.say("Welcome to the fake world.".into());
+        self.say("Welcome to the demo world.".into());
     }
 
     fn state(&self) -> ClientState {

@@ -129,7 +129,7 @@ fn write_picture(path: &Path, did: &str, picture: Option<&[u8]>) -> Result<()> {
     Ok(written?)
 }
 
-/// Someone who's only in memory, for `--fake` and tests.
+/// Someone who's only in memory, for `--demo` and tests.
 #[derive(Default)]
 pub struct Fake {
     identity: Mutex<Identity>,
@@ -562,7 +562,7 @@ mod tests {
     use super::*;
     use crate::backend::Backend;
     use crate::capture::Frames;
-    use crate::fake;
+    use crate::demo;
     use crate::setup::{Pane, Panes};
     use crate::sidebar::View;
 
@@ -579,7 +579,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (Entity<Wall>, Rc<RefCell<Vec<String>>>, &mut VisualTestContext) {
         cx.update(|cx| {
-            let mut config = fake::config(true);
+            let mut config = demo::config(true);
             config.profile = Profile::new(Arc::new(identities));
             let config = config.share(cx);
             config.update(cx, |config, cx| config.watch_identity(cx));
@@ -625,7 +625,7 @@ mod tests {
     #[gpui::test]
     fn accounts_of_an_identity_launch_with_a_ticket(cx: &mut TestAppContext) {
         let (wall, launched, cx) = open(Fake::signed_in(), cx);
-        let before = fake::settings().1.len();
+        let before = demo::settings().1.len();
         wall.update(cx, |wall, _| {
             let names = wall.accounts[before..].iter();
             let names: Vec<_> = names
@@ -663,7 +663,7 @@ mod tests {
     #[gpui::test]
     fn clients_stay_with_their_account_when_the_server_moves(cx: &mut TestAppContext) {
         let (wall, _, cx) = open(Fake::signed_in(), cx);
-        let bob = fake::settings().1.len();
+        let bob = demo::settings().1.len();
         let source = wall.update(cx, |wall, cx| {
             wall.launch_accounts(vec![bob], Default::default());
             wall.config.read(cx).profile.source.clone()
@@ -764,7 +764,7 @@ mod tests {
     #[gpui::test]
     fn settings_create_accounts(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let mut config = fake::config(true);
+            let mut config = demo::config(true);
             config.profile = Profile::new(Arc::new(Fake::default()));
             config.share(cx);
         });
@@ -845,7 +845,7 @@ mod tests {
         let fake = Fake::signed_in();
         *fake.kept.lock().unwrap() = Some(png(1));
         cx.update(|cx| {
-            let mut config = fake::config(true);
+            let mut config = demo::config(true);
             config.profile = Profile::new(Arc::new(fake));
             let config = config.share(cx);
             config.update(cx, |config, cx| config.watch_identity(cx));

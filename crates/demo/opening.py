@@ -98,7 +98,7 @@ def check_typing(what):
 
 relay = Program(BUILD / "cork.exe", "relay")
 wait(lambda: relay.has("scanned"), "starting the relay")
-typing = Program(BUILD / "testclient.exe", "-a", "opening.py", "-size", "200x150")
+typing = Program(BUILD / "demo.exe", "-a", "opening.py", "-size", "200x150")
 wait(lambda: typing.has(" active"), "opening the window to type in")
 check_typing("opening nothing")
 

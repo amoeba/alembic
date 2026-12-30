@@ -1,4 +1,4 @@
-//! The fake clients on Linux and Windows. It announces a handful of clients so
+//! The demo clients on Linux and Windows. It announces a handful of clients so
 //! the wall shows populated-but-blank tiles (name, characters and vitals, no
 //! live picture yet). Set WALL_LOG to see the messages they get. The only one they
 //! act on is the right button, for mouse look.
@@ -33,7 +33,7 @@ pub fn start(count: u32, frames: Frames, events: UnboundedSender<Event>) -> Back
         let (servers, _) = settings();
         let mut next_pid = 100u32;
         for i in 1..=count {
-            // Put a few on the other server, as the macOS fake does.
+            // Put a few on the other server, as the macOS demo does.
             let (server, username) = match i {
                 5 | 10 | 15 => (&servers[1], format!("Other {}", i / 5)),
                 _ => (&servers[0], format!("Fake {i}")),

@@ -1,13 +1,13 @@
 //! Builds and runs wall, the gpui launcher, which has a workspace of its own.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 
 use crate::build::{self, Package};
-use crate::{cargo, workspace_root};
+use crate::{cargo, win32, workspace_root};
 
 /// The name of wall's program. Its tests are run through us too, but not named this.
 pub const NAME: &str = "Alembic";
@@ -25,7 +25,7 @@ pub fn run(program: &Path, args: &[OsString]) -> Result<()> {
             target_dir,
             &[],
         )
-        .context("Can't build cork and dll. To try wall without them, pass --fake")?;
+        .context("Can't build cork and dll. To try wall without them, pass -- --demo")?;
     }
     #[cfg(target_os = "macos")]
     if is_wall(program) {
@@ -35,15 +35,38 @@ pub fn run(program: &Path, args: &[OsString]) -> Result<()> {
     replace_with(Command::new(program).args(args))
 }
 
-/// Build wall and run it.
-pub fn start(release: bool, args: &[OsString]) -> Result<()> {
-    // Elsewhere, Cargo is set to run wall through `run`, which does this.
-    if cfg!(not(unix)) && !is_fake(args) {
+/// Build wall and run it. With `demo`, build the DirectX demo too and have wall launch
+/// those clients itself once it has started, with a fake/demo config.
+pub fn start(release: bool, demo: Option<u32>, args: &[OsString]) -> Result<()> {
+    let mut wall_args = Vec::new();
+    if let Some(count) = demo {
+        build::build(
+            &[Package::Cork, Package::Dll, Package::Demo],
+            release,
+            None,
+            &[],
+        )
+        .context("Can't build cork, dll and demo. To try wall without them, pass -- --demo")?;
+        wall_args.push("--demo-clients".into());
+        wall_args.push(count.to_string().into());
+        wall_args.push(demo_exe(release).into_os_string());
+    } else if cfg!(not(unix)) && !is_demo(args) {
+        // Elsewhere, Cargo is set to run wall through `run`, which does this.
         build::build(&[Package::Cork, Package::Dll], release, None, &[])?;
     }
+    wall_args.extend(args.iter().cloned());
     let mut cmd = wall_cargo("run", release);
-    cmd.arg("--").args(args);
+    cmd.arg("--").args(wall_args);
     replace_with(&mut cmd)
+}
+
+fn demo_exe(release: bool) -> PathBuf {
+    let profile = if release { "release" } else { "debug" };
+    workspace_root()
+        .join("target")
+        .join(win32::TARGET)
+        .join(profile)
+        .join("demo.exe")
 }
 
 /// A build of wall alone, in Cargo's usual target directory unless another is given.
@@ -71,11 +94,11 @@ fn is_wall(program: &Path) -> bool {
 }
 
 fn needs_cork(program: &Path, args: &[OsString]) -> bool {
-    is_wall(program) && !is_fake(args)
+    is_wall(program) && !is_demo(args)
 }
 
-fn is_fake(args: &[OsString]) -> bool {
-    args.iter().any(|arg| arg == "--fake")
+fn is_demo(args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "--demo")
 }
 
 fn is_release(program: &Path) -> bool {
@@ -109,7 +132,8 @@ mod tests {
             needs_cork(Path::new(program), &args)
         };
         assert!(needs("/target/debug/Alembic", &[]));
-        assert!(!needs("/target/debug/Alembic", &["--fake", "12"]));
+        assert!(!needs("/target/debug/Alembic", &["--demo"]));
+        assert!(!needs("/target/debug/Alembic", &["--demo", "12"]));
         assert!(!needs("/target/debug/deps/Alembic-0123456789abcdef", &[]));
     }
 
@@ -117,5 +141,18 @@ mod tests {
     fn matches_the_profile() {
         assert!(is_release(Path::new("/target/release/Alembic")));
         assert!(!is_release(Path::new("/target/debug/Alembic")));
+    }
+
+    #[test]
+    fn finds_the_demo_for_this_build() {
+        let exe = demo_exe(true);
+        assert!(
+            exe.ends_with(
+                Path::new("target")
+                    .join(win32::TARGET)
+                    .join("release")
+                    .join("demo.exe")
+            )
+        );
     }
 }

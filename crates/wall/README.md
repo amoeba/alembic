@@ -12,7 +12,16 @@ Install [MinGW](../../README.md#prerequisites), then run this from the repositor
 cargo xtask wall --release
 ```
 
-This also builds cork and Alembic's DLL, and stops if it can't. Arguments for wall go after `--`, such as `cargo xtask wall -- --fake 12`. To build without running, use `cargo xtask build -p wall`.
+This also builds cork and Alembic's DLL, and stops if it can't. Arguments for wall go after `--`, such as `cargo xtask wall -- --demo 12`. To build without running, use `cargo xtask build -p wall`.
+
+To open a few [DirectX demo clients](../demo/README.md) and then start wall:
+
+```sh
+cargo xtask wall --demo    # 6 clients
+cargo xtask wall --demo 2
+```
+
+This builds cork, Alembic's DLL and the demo, then starts wall with a fake demo config instead of your own servers and accounts. Once wall's relay is ready it starts the demo clients through cork, so they stay in the background, using the Wine and prefix of the game client selected in Alembic's settings.
 
 Wall has its own workspace and lockfile, so you can also use Cargo from this directory:
 
@@ -29,7 +38,7 @@ On macOS and Windows, wall (`Alembic`) and the command line (`alembic`) have the
 
 On macOS, `cargo run` puts the launcher in `Alembic.app`, next to the program it built, and runs that. This is how it gets its own entry under Screen Recording, instead of using your terminal's. It keeps the permission when you rebuild, but that's because macOS recognizes it only by its identifier, which any other program could claim. So don't give out this build. Running `target/release/Alembic` directly still uses the terminal's permission.
 
-Set `WALL_LOG=1` to log events, frame rate and delay. `WALL_LOG=input` also logs every click, key and other input sent to a client, with positions in the client's own pixels. That includes anything you type, even passwords. The [test client](../testclient/README.md#checking-input) prints what it gets in the same words.
+Set `WALL_LOG=1` to log events, frame rate and delay. `WALL_LOG=input` also logs every click, key and other input sent to a client, with positions in the client's own pixels. That includes anything you type, even passwords. The [demo](../demo/README.md#checking-input) prints what it gets in the same words.
 
 What each client you launch prints, and when its output ends, is logged to `wall-logs`, next to Alembic's `state.json`. Passwords are left out, each log keeps up to 8 MB of output, and old logs are deleted.
 
@@ -66,7 +75,7 @@ Right-click for more:
 
 ### New versions
 
-Wall looks for a newer release on GitHub when it starts, and every six hours, the same way as **Check for Updates…** below. If there is one, a notice stays in the bottom right corner until you dismiss it. It's hidden while you play a client, and dismissing it lasts until you quit. `--fake` shows a made-up one.
+Wall looks for a newer release on GitHub when it starts, and every six hours, the same way as **Check for Updates…** below. If there is one, a notice stays in the bottom right corner until you dismiss it. It's hidden while you play a client, and dismissing it lasts until you quit. `--demo` shows a made-up one.
 
 ### Signing in without passwords
 
@@ -91,14 +100,14 @@ On Linux, **Graphics**, under **Game Client** in **Settings**, is what draws the
 - **DXVK** always uses DXVK. It has to be installed in the prefix already, as Alembic doesn't install it, and your GPU needs a 32-bit Vulkan driver.
 - **Wine** always uses Wine's own Direct3D, even if DXVK is installed.
 
-### Fake clients
+### Built-in demo clients
 
 To work on the launcher itself, run it with pretend clients. This needs no Wine, MinGW, server, settings or screen recording permission:
 
 ```sh
-cargo run -- --fake    # 6 clients
-cargo run -- --fake 12
-cargo run -- --fake setup # as if for the first time
+cargo run -- --demo    # 6 clients
+cargo run -- --demo 12
+cargo run -- --demo setup # as if for the first time
 ```
 
 Each one draws the input it gets: a crosshair where it thinks the mouse is, the keys being held, recent messages, and a chat box (press Return). Walk with WASD or the arrow keys, turn by dragging with the right button, and zoom with the wheel. As with the game, they slow down when idle, change size after you click Enter, and take a moment to launch from the sidebar. "Broken account" always fails to launch. You're signed in as `bob.fake`, and creating an account called "taken" fails.
@@ -107,11 +116,11 @@ On Linux and Windows they're blank, and don't do any of that yet. Set `WALL_LOG=
 
 The **Map** page has a pretend island and dungeon. To see the real ones, set `WALL_MAP_DATA` to the folder of a game client, with its `.dat` files.
 
-How you set up the client list is remembered only until you quit. The clients are in `src/fake`, behind the same `Backend` as real clients.
+How you set up the client list is remembered only until you quit. The clients are in `src/demo`, behind the same `Backend` as real clients.
 
-### The test client
+### The DirectX demo
 
-`--fake` replaces the whole backend. To exercise the real one (`cork relay`, window capture and input) without the game or a server, use the [test client](../testclient/README.md), a small Direct3D 9 program that runs under Wine, or directly on Windows.
+`--demo` replaces the whole backend with the built-in demo clients. To exercise the real one (`cork relay`, window capture and input) without the game or a server, use `cargo xtask wall --demo` or the [demo](../demo/README.md), a small Direct3D 9 program that runs under Wine, or directly on Windows.
 
 ### Keys
 

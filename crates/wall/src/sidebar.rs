@@ -1069,7 +1069,7 @@ mod tests {
     use crate::backend::Backend;
     use crate::capture::Frames;
     use crate::config::Config;
-    use crate::{CloseClient, Event, LaunchPicked, ShowWall, fake};
+    use crate::{CloseClient, Event, LaunchPicked, ShowWall, demo};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         click_with(cx, selector, Modifiers::default());
@@ -1090,7 +1090,7 @@ mod tests {
 
     #[gpui::test]
     fn clicking_through_the_sidebar(cx: &mut TestAppContext) {
-        let (servers, accounts) = fake::settings();
+        let (servers, accounts) = demo::settings();
         let key = AccountKey::new(&servers[0], &accounts[0]);
         // The first account on the second server.
         assert_eq!(accounts[13].server_index, 1);
@@ -1107,7 +1107,7 @@ mod tests {
             }),
             ..Backend::inert()
         };
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let (events, receiver) = unbounded();
         let (wall, cx) = cx.add_window_view(|window, cx| {
             Wall::new(
@@ -1298,7 +1298,7 @@ mod tests {
 
     #[gpui::test]
     fn picks_like_a_file_manager(cx: &mut TestAppContext) {
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;
             Wall::new(View::default(), Backend::inert(), Frames::default(), events, None, window, cx)
@@ -1424,7 +1424,7 @@ mod tests {
 
     #[gpui::test]
     fn the_rail_narrows_the_list_to_a_server(cx: &mut TestAppContext) {
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;
             Wall::new(View::default(), Backend::inert(), Frames::default(), events, None, window, cx)

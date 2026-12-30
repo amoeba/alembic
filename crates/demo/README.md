@@ -1,4 +1,4 @@
-# Test client
+# Demo
 
 A small stand-in for the game: a real 32-bit Direct3D 9 program, like `acclient.exe`, that needs no game files, server, account or injection. Use it to work on finding, capturing and sending input to clients.
 
@@ -9,11 +9,18 @@ It draws a spinning cube, a crosshair where it thinks the mouse is, a square whe
 From the repository root:
 
 ```sh
-cargo xtask build -p cork -p testclient
-WINEPREFIX=~/.wine wine target/i686-pc-windows-gnu/debug/testclient.exe
+cargo xtask build -p cork -p demo
+WINEPREFIX=~/.wine wine target/i686-pc-windows-gnu/debug/demo.exe
 ```
 
 Run it again for more clients. The [gpui launcher](../wall/README.md) shows them all while it's running, if they're in **the same Wine prefix, with the same Wine**, as the game client chosen in its settings, since that's where it runs `cork relay`.
+
+The repository root can build and start them for you, along with wall, after wall opens and using a fake demo config with the Wine setup from Alembic's settings:
+
+```sh
+cargo xtask wall --demo        # 6 clients
+cargo xtask wall --demo 2
+```
 
 To try input without a launcher, run the relay yourself. It prints each client's PID, and takes lines of `<pid> <message> <wparam> <lparam>`:
 
@@ -21,13 +28,15 @@ To try input without a launcher, run the relay yourself. It prints each client's
 wine target/i686-pc-windows-gnu/debug/cork.exe relay
 ```
 
-| Option         | Meaning                                       | Default   |
-| -------------- | --------------------------------------------- | --------- |
-| `-a NAME`      | A name to show in the panel                   |           |
-| `-size WxH`    | Size of the picture                           | `800x600` |
-| `-fps N`       | Frames a second while active                  | `60`      |
-| `-idle-fps N`  | Frames a second while inactive, like the game | `10`      |
-| `-log-fps`     | Print the frame rate every second             |           |
+| Option         | Meaning                                        | Default   |
+| -------------- | ---------------------------------------------- | --------- |
+| `-a NAME`      | A name to show in the panel                    |           |
+| `-size WxH`    | Size of the picture                            | `800x600` |
+| `-fps N`       | Frames a second while active                   | `60`      |
+| `-idle-fps N`  | Frames a second while inactive, like the game  | `10`      |
+| `-log-fps`     | Print the frame rate every second              |           |
+| `-background`  | Don't bring the window to the front            |           |
+| `-inactive`    | Open inactive, then enable after a moment      |           |
 
 It ignores the game's other arguments.
 
@@ -42,7 +51,7 @@ It ignores the game's other arguments.
 It prints its size whenever that changes, such as `size 800 600`, and every input message it gets, such as `input 32 left down 400,300`: its PID, and what happened where, in its own pixels. The gpui launcher logs what it sends in the same words, so whatever differs was lost or changed on the way:
 
 ```sh
-wine target/i686-pc-windows-gnu/debug/testclient.exe > client.log
+wine target/i686-pc-windows-gnu/debug/demo.exe > client.log
 WALL_LOG=input cargo run 2> wall.log # in crates/wall, then play the client
 diff <(grep '^input 32 ' wall.log | grep -v -e active -e focus) \
   <(tr -d '\r' < client.log | grep '^input ' | grep -v -e active -e focus)
@@ -53,13 +62,13 @@ That leaves out focus, since Windows sends the client some of those messages its
 `input.py` checks the way there without a launcher. It starts a client and the real relay, sends every kind of input, and fails if anything arrives differently or the relay gets its size wrong. A high DPI in the prefix checks that with newer versions of Wine, which enlarge its window:
 
 ```sh
-python3 crates/testclient/input.py
+python3 crates/demo/input.py
 ```
 
 ## What it doesn't do
 
-- Launch from a launcher: `cork launch --multi` patches code that's only in `acclient.exe`, so it refuses this. Start it yourself.
-- Have characters, vitals or chat. Those come from the game's memory and Alembic's DLL. For them, use the gpui launcher's `--fake`.
+- Launch from the launcher's accounts: `cork launch --multi` patches code that's only in `acclient.exe`, so it refuses this. `cargo xtask wall --demo` launches them with `cork launch-demo` instead.
+- Have characters, vitals or chat. Those come from the game's memory and Alembic's DLL. For them, use the gpui launcher's `--demo`.
 
 ## Injecting
 
@@ -68,11 +77,11 @@ python3 crates/testclient/input.py
 `injection.py` uses it to put the DLL into a running client and take it out again many times, with the real relay. It also has it type commands, and hide the UI and the world. Use a **32-bit prefix** of its own, as a 64-bit one has something else at those addresses:
 
 ```sh
-cargo xtask build -p cork -p dll -p testclient -- --bins --lib --example hooked
+cargo xtask build -p cork -p dll -p demo -- --bins --lib --example hooked
 export WINEPREFIX=/tmp/hooked-prefix WINEARCH=win32
 wineboot -i
 wineserver -p300
-python3 crates/testclient/injection.py
+python3 crates/demo/injection.py
 ```
 
 ## Opening without taking the keyboard
@@ -82,11 +91,11 @@ python3 crates/testclient/injection.py
 `opening.py` uses it to check that clients opened with `cork launch --inactive` leave the keyboard alone until they're clicked. It types and clicks, so give it a display of its own. Window managers differ in what they focus, so it needs one of those too:
 
 ```sh
-cargo build --target i686-pc-windows-gnu -p cork -p testclient
+cargo build --target i686-pc-windows-gnu -p cork -p demo
 Xvfb :99 -screen 0 1600x1000x24 &
 export DISPLAY=:99
 xfwm4 &
-python3 crates/testclient/opening.py
+python3 crates/demo/opening.py
 ```
 
 It can't check GNOME on Wayland, which doesn't let it type.
@@ -96,5 +105,5 @@ It can't check GNOME on Wayland, which doesn't let it type.
 The tests are Windows programs too, so they need Wine:
 
 ```sh
-CARGO_TARGET_I686_PC_WINDOWS_GNU_RUNNER=wine cargo test --target i686-pc-windows-gnu -p testclient
+CARGO_TARGET_I686_PC_WINDOWS_GNU_RUNNER=wine cargo test --target i686-pc-windows-gnu -p demo
 ```

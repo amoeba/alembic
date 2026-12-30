@@ -238,7 +238,7 @@ mod tests {
     use crate::backend::Backend;
     use crate::capture::Frames;
     use crate::sidebar::View;
-    use crate::{Wall, fake, platform};
+    use crate::{Wall, demo, platform};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector);
@@ -251,7 +251,7 @@ mod tests {
     fn open(cx: &mut TestAppContext) -> (Entity<Wall>, Entity<Config>, &mut VisualTestContext) {
         let config = cx.update(|cx| {
             platform::init_menu(cx);
-            fake::config(false).share(cx)
+            demo::config(false).share(cx)
         });
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = unbounded().1;

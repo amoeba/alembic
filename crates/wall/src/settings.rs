@@ -146,7 +146,7 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::{fake, platform};
+    use crate::{demo, platform};
 
     const CLOSE: &str = match cfg!(target_os = "macos") {
         true => "cmd-w",
@@ -158,7 +158,7 @@ mod tests {
         cx.update(|cx| {
             platform::init_menu(cx);
             crate::bind_shortcuts(cx);
-            fake::config(configured).share(cx)
+            demo::config(configured).share(cx)
         })
     }
 

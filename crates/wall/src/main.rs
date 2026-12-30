@@ -12,7 +12,7 @@ mod capture;
 mod close_prompt;
 mod config;
 mod context_menu;
-mod fake;
+mod demo;
 #[cfg(not(target_os = "macos"))]
 mod focus;
 mod graphics;
@@ -46,19 +46,25 @@ mod wine;
 mod wizard;
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, Render, SharedString,
     Window, WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use libalembic::characters::{AccountKey, ClientState, Screen};
 use libalembic::link::{Part, Report, Shown, Status};
-use libalembic::settings::{Account, ServerInfo, get_state_dir};
+use libalembic::settings::{
+    Account, AlembicSettings, ClientConfigType, ServerInfo, get_state_dir,
+};
 use libalembic::{community, scanner};
 
 use backend::{Backend, Configure, Inject, Launch, LaunchOptions, Reconnect, ShowPart, Start, TypeLine, Watch};
@@ -325,6 +331,10 @@ struct Wall {
     closing: Option<close_prompt::Closing>,
     /// The quit question, while it's open.
     quitting: Option<quit_prompt::Quitting>,
+    /// DirectX demo clients to start once the relay is ready, if any.
+    demo_clients: Option<PendingDemoClients>,
+    /// Fake accounts can't launch anything in the DirectX demo.
+    demo_mode: bool,
 
     frames: Frames,
     input: Input,
@@ -522,6 +532,8 @@ impl Wall {
             menu: None,
             closing: None,
             quitting: None,
+            demo_clients: None,
+            demo_mode: false,
             frames,
             #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
@@ -718,6 +730,13 @@ impl Wall {
                 let given_up = |error: &SharedString| *error == wine::RELAY_STOPPED;
                 if status == RelayStatus::Connected && self.error.as_ref().is_some_and(given_up) {
                     self.error = None;
+                }
+                if status == RelayStatus::Connected
+                    && let Some(demo) = self.demo_clients.take()
+                    && let Err(error) = spawn_demo_clients(&demo)
+                {
+                    eprintln!("{error:#}");
+                    self.error = Some(error.to_string().into());
                 }
             }
             Event::Launched(pid, key) => {
@@ -1054,6 +1073,10 @@ impl Wall {
     /// Launch these accounts, by their indices, except any that could already have a client.
     fn launch_accounts(&mut self, indices: Vec<usize>, options: LaunchOptions) {
         self.error = None;
+        if self.demo_mode {
+            self.error = Some("Accounts can't be launched in the demo".into());
+            return;
+        }
         let mut accounts = Vec::new();
         for i in indices {
             let account = self.accounts[i].clone();
@@ -1626,32 +1649,149 @@ fn sources() -> Sources {
     }
 }
 
-/// What to pretend, if `--fake` was passed.
+/// What to run, from the command line.
 #[derive(Debug, PartialEq)]
-struct Fake {
+enum Mode {
+    Demo(Demo),
+    DemoClients(DemoClients),
+}
+
+/// Built-in pretend clients, if `--demo` was passed.
+#[derive(Debug, PartialEq)]
+struct Demo {
     /// How many clients to start with.
     count: u32,
     /// Start as if Alembic had never been set up.
     setup: bool,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Fake>> {
-    const USAGE: &str = "Usage: Alembic [--fake [count | setup]]";
-    let mut fake = Fake {
-        count: 6,
-        setup: false,
-    };
+/// DirectX demo clients to start once wall is up, with fake settings.
+#[derive(Debug, PartialEq)]
+struct DemoClients {
+    count: u32,
+    exe: PathBuf,
+}
+
+/// The demo clients and how to run them, once the relay is ready.
+struct PendingDemoClients {
+    count: u32,
+    exe: PathBuf,
+    client: ClientConfigType,
+    events: UnboundedSender<Event>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Mode>> {
+    const USAGE: &str = "Usage: Alembic [--demo [count | setup] | --demo-clients <count> <exe>]";
     match args.next().as_deref() {
-        None => return Ok(None),
-        Some("--fake") => match args.next().as_deref() {
-            None => {}
-            Some("setup") => fake.setup = true,
-            Some(count) => fake.count = count.parse().context(USAGE)?,
-        },
+        None => Ok(None),
+        Some("--demo") => {
+            let mut demo = Demo {
+                count: 6,
+                setup: false,
+            };
+            match args.next().as_deref() {
+                None => {}
+                Some("setup") => demo.setup = true,
+                Some(count) => demo.count = count.parse().context(USAGE)?,
+            }
+            anyhow::ensure!(args.next().is_none(), USAGE);
+            Ok(Some(Mode::Demo(demo)))
+        }
+        Some("--demo-clients") => {
+            let count = args.next().context(USAGE)?.parse().context(USAGE)?;
+            let exe = PathBuf::from(args.next().context(USAGE)?);
+            anyhow::ensure!(args.next().is_none(), USAGE);
+            Ok(Some(Mode::DemoClients(DemoClients { count, exe })))
+        }
         Some(_) => anyhow::bail!(USAGE),
     }
-    anyhow::ensure!(args.next().is_none(), USAGE);
-    Ok(Some(fake))
+}
+
+/// The game client chosen in the user's settings, or the first that runs here.
+fn runnable_client(settings: &AlembicSettings) -> Option<ClientConfigType> {
+    let selected = settings.get_selected_client();
+    selected
+        .into_iter()
+        .chain(&settings.clients)
+        .find(|client| client.runs_here())
+        .cloned()
+}
+
+fn real_client() -> Option<ClientConfigType> {
+    let mut settings = AlembicSettings::new();
+    settings.load().ok()?;
+    runnable_client(&settings)
+}
+
+/// Start the DirectX demo clients through cork, in the same Wine prefix as the game
+/// client, so they open in the background like clients the wall launches.
+fn demo_cork_args(exe: &Path, index: u32) -> Vec<std::ffi::OsString> {
+    let flag = if cfg!(target_os = "macos") {
+        "--background"
+    } else {
+        "--inactive"
+    };
+    [
+        "launch-demo".into(),
+        "--client".into(),
+        demo_arg_path(exe).into(),
+        "--name".into(),
+        format!("demo{index}").into(),
+        flag.into(),
+    ]
+    .into()
+}
+
+fn spawn_demo_clients(demo: &PendingDemoClients) -> Result<()> {
+    for index in 1..=demo.count {
+        let mut cmd = libalembic::launcher::cork_command(&demo.client)?;
+        cmd.args(demo_cork_args(&demo.exe, index));
+        wine::hide_console(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to start cork for {}", demo.exe.display()))?;
+        let stderr = child.stderr.take();
+        let (error_sender, error_receiver) = mpsc::channel();
+        if let Some(stderr) = stderr {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                    let line = String::from_utf8_lossy(&line);
+                    if let Some(error) = line.trim().strip_prefix("Error: ") {
+                        let _ = error_sender.send(error.to_string());
+                    }
+                }
+            });
+        }
+        let events = demo.events.clone();
+        std::thread::spawn(move || {
+            let error = match child.wait() {
+                Ok(status) if status.success() => return,
+                Ok(status) => error_receiver
+                    .recv_timeout(Duration::from_secs(1))
+                    .ok()
+                    .unwrap_or_else(|| format!("cork failed ({status})")),
+                Err(error) => error.to_string(),
+            };
+            let _ = events.unbounded_send(Event::Failed(format!(
+                "Couldn't launch demo client: {error}"
+            )));
+        });
+    }
+    Ok(())
+}
+
+/// How cork sees the demo executable inside its Wine prefix.
+#[cfg(not(target_os = "windows"))]
+fn demo_arg_path(path: &Path) -> String {
+    format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
+}
+
+#[cfg(target_os = "windows")]
+fn demo_arg_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 /// A key with the modifiers that make it the launcher's, rather than the game's.
@@ -1712,9 +1852,11 @@ fn main() -> Result<()> {
 
     let (sender, events) = unbounded();
     let frames = Frames::default();
+    let mut pending_demo = None;
+    let mut demo_mode = false;
     let (config, list, backend) = match parse_args(std::env::args().skip(1))? {
-        Some(Fake { count, setup }) => {
-            // Not saved, so fakes never mix with real clients.
+        Some(Mode::Demo(Demo { count, setup })) => {
+            // Not saved, so demos never mix with real clients.
             let list = View::default();
             let count = if setup { 0 } else { count };
             if !setup {
@@ -1722,12 +1864,41 @@ fn main() -> Result<()> {
             }
             // To see what the notice of a new version looks like.
             let _ = sender.unbounded_send(Event::Update(update::Release::example("v99.0.0")));
-            let backend = fake::start(count, frames.clone(), sender);
-            let mut config = fake::config(!setup);
+            let backend = demo::start(count, frames.clone(), sender);
+            let mut config = demo::config(!setup);
             if !setup {
                 config.profile = Profile::new(Arc::new(profile::Fake::signed_in()));
             }
             (config, list, backend)
+        }
+        Some(Mode::DemoClients(demo)) => {
+            // Keep the fake servers and accounts, but borrow the real game client's Wine
+            // setup so the relay finds the demo clients.
+            #[cfg(not(target_os = "windows"))]
+            let real = Some(
+                real_client()
+                    .context("No game client configured. Choose one in Alembic's settings first.")?,
+            );
+            #[cfg(target_os = "windows")]
+            let real: Option<ClientConfigType> = None;
+            let mut config = demo::config_with(true, real.as_ref());
+            config.profile = Profile::new(Arc::new(profile::Fake::signed_in()));
+            let _ = sender.unbounded_send(Event::Update(update::Release::example("v99.0.0")));
+            let client = config
+                .settings
+                .get_selected_client()
+                .cloned()
+                .context("no demo client configured")?;
+            let demo_events = sender.clone();
+            let backend = Backend::real(platform::title_bar_height(), frames.clone(), sender)?;
+            pending_demo = Some(PendingDemoClients {
+                count: demo.count,
+                exe: demo.exe,
+                client,
+                events: demo_events,
+            });
+            demo_mode = true;
+            (config, View::default(), backend)
         }
         None => {
             let list = View::load(&get_state_dir()?.join("wall.json"));
@@ -1763,7 +1934,12 @@ fn main() -> Result<()> {
             |window, cx| {
                 window.set_window_title("Alembic");
                 let view = platform::native_view(window);
-                cx.new(|cx| Wall::new(list, backend, frames, events, view, window, cx))
+                cx.new(|cx| {
+                    let mut wall = Wall::new(list, backend, frames, events, view, window, cx);
+                    wall.demo_clients = pending_demo;
+                    wall.demo_mode = demo_mode;
+                    wall
+                })
             },
         )
         .expect("couldn't open the main window");
@@ -1821,7 +1997,7 @@ mod tests {
         events: UnboundedReceiver<Event>,
         cx: &mut TestAppContext,
     ) -> (Entity<Wall>, Log, &mut VisualTestContext) {
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let log = Log::default();
         let (sent, configured, reconnected) = (log.clone(), log.clone(), log.clone());
         let backend = Backend {
@@ -2960,7 +3136,7 @@ mod tests {
         let tell = |cx: &mut VisualTestContext, pid: u32, client: u32| {
             wall.update(cx, |wall, cx| {
                 let mut status = Status::default();
-                fake::places::put(&mut status, client * 40, (0.0, 0.0), 0.0);
+                demo::places::put(&mut status, client * 40, (0.0, 0.0), 0.0);
                 wall.handle(Event::Report(pid, Report::Status(Some(status))));
                 cx.notify();
             });
@@ -3043,7 +3219,7 @@ mod tests {
         // All of a tall dungeon's levels can be reached.
         wall.update(cx, |wall, cx| {
             let mut status = Status::default();
-            fake::places::put_in_tower(&mut status);
+            demo::places::put_in_tower(&mut status);
             wall.handle(Event::Report(2, Report::Status(Some(status))));
             cx.notify();
         });
@@ -3858,15 +4034,121 @@ mod tests {
     }
 
     #[test]
-    fn parses_fakes() {
+    fn parses_demos() {
         let parse = |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string()));
         assert_eq!(parse(&[]).unwrap(), None);
-        let fake = |count, setup| Some(Fake { count, setup });
-        assert_eq!(parse(&["--fake"]).unwrap(), fake(6, false));
-        assert_eq!(parse(&["--fake", "12"]).unwrap(), fake(12, false));
-        assert_eq!(parse(&["--fake", "setup"]).unwrap(), fake(6, true));
-        assert!(parse(&["--fake", "many"]).is_err());
+        let demo = |count, setup| Some(Mode::Demo(Demo { count, setup }));
+        assert_eq!(parse(&["--demo"]).unwrap(), demo(6, false));
+        assert_eq!(parse(&["--demo", "12"]).unwrap(), demo(12, false));
+        assert_eq!(parse(&["--demo", "setup"]).unwrap(), demo(6, true));
+        assert!(parse(&["--demo", "many"]).is_err());
         assert!(parse(&["--real"]).is_err());
+        assert_eq!(
+            parse(&["--demo-clients", "2", "/tmp/demo.exe"]).unwrap(),
+            Some(Mode::DemoClients(DemoClients {
+                count: 2,
+                exe: PathBuf::from("/tmp/demo.exe"),
+            }))
+        );
+        assert!(parse(&["--demo-clients", "2"]).is_err());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn demo_clients_keep_fake_settings_and_use_real_wine() {
+        use libalembic::client_config::{LaunchCommand, WineClientConfig};
+
+        let real = ClientConfigType::Wine(WineClientConfig {
+            name: "Wine: Real".into(),
+            client_path: r"C:\AC\acclient.exe".into(),
+            launch_command: LaunchCommand::new("/real/wine64")
+                .arg("--real")
+                .env("WINEPREFIX", "/real/prefix"),
+            dlls: vec![],
+            selected_dll: None,
+        });
+        let config = demo::config_with(true, Some(&real));
+        assert!(config.settings.servers.iter().all(|server| server.hostname == "fake"));
+        assert_eq!(config.settings.accounts[0].username, "Fake 1");
+        let Some(ClientConfigType::Wine(client)) = config.settings.get_selected_client() else {
+            panic!("no demo client");
+        };
+        assert_eq!(client.name, "Wine: /fake/ac");
+        assert_eq!(client.launch_command.program, PathBuf::from("/real/wine64"));
+        assert_eq!(client.launch_command.args, ["--real"]);
+        assert_eq!(
+            client.launch_command.env.get("WINEPREFIX").map(String::as_str),
+            Some("/real/prefix")
+        );
+    }
+
+    #[test]
+    fn demo_clients_launch_through_cork() {
+        let exe = Path::new("/tmp/demo with space.exe");
+        let path = if cfg!(target_os = "windows") {
+            exe.to_string_lossy().into_owned()
+        } else {
+            r"Z:\tmp\demo with space.exe".into()
+        };
+        let flag = if cfg!(target_os = "macos") {
+            "--background"
+        } else {
+            "--inactive"
+        };
+        assert_eq!(
+            demo_cork_args(exe, 3),
+            [
+                std::ffi::OsString::from("launch-demo"),
+                "--client".into(),
+                path.into(),
+                "--name".into(),
+                "demo3".into(),
+                flag.into(),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn demo_mode_refuses_account_launches(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let launched = Rc::new(RefCell::new(Vec::new()));
+        let record = launched.clone();
+        wall.update(cx, |wall, cx| {
+            wall.demo_mode = true;
+            wall.launch = Box::new(move |accounts, _| {
+                record
+                    .borrow_mut()
+                    .extend(accounts.into_iter().map(|start| start.account.username));
+            });
+            wall.launch_accounts(vec![0], Default::default());
+            assert_eq!(
+                wall.error.as_ref().unwrap().as_ref(),
+                "Accounts can't be launched in the demo"
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(launched.borrow().is_empty());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn picks_the_first_runnable_client_when_none_is_selected() {
+        use libalembic::client_config::{LaunchCommand, WineClientConfig};
+
+        let wine = |name: &str| {
+            ClientConfigType::Wine(WineClientConfig {
+                name: name.into(),
+                client_path: r"C:\AC\acclient.exe".into(),
+                launch_command: LaunchCommand::new("wine64"),
+                dlls: vec![],
+                selected_dll: None,
+            })
+        };
+        let mut settings = AlembicSettings::new();
+        assert!(runnable_client(&settings).is_none());
+        settings.clients.push(wine("A"));
+        assert_eq!(runnable_client(&settings).unwrap().name(), "A");
     }
 
     #[test]

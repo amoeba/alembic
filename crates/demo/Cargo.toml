@@ -1,5 +1,5 @@
 [package]
-name = "testclient"
+name = "demo"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ readme = "README.md"
 repository.workspace = true
 license.workspace = true
 publish = false
-default-run = "testclient"
+default-run = "demo"
 
 [target.'cfg(windows)'.dependencies]
 anyhow = { workspace = true }

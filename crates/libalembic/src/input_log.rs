@@ -1,5 +1,5 @@
 //! Describes the window messages that clients take input from, for logs. The gpui launcher
-//! logs what it sends and the test client what it gets, in the same words, so that they
+//! logs what it sends and the demo what it gets, in the same words, so that they
 //! can be compared.
 
 use crate::link::MOUSE_MOVED;

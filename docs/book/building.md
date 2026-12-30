@@ -52,7 +52,7 @@ cargo run --bin desktop
 cargo xtask wall
 ```
 
-Add `--release` for release builds, or `-p <package>` to build only `cork`, `dll`, `desktop`, `cli`, `testclient` or `wall`. `-p wall` builds cork and dll too. Without `-p`, wall isn't built: on macOS and Windows, its program would replace the CLI's, as their names differ only in case.
+Add `--release` for release builds, or `-p <package>` to build only `cork`, `dll`, `desktop`, `cli`, `demo` or `wall`. `-p wall` builds cork and dll too. Without `-p`, wall isn't built: on macOS and Windows, its program would replace the CLI's, as their names differ only in case.
 
 `cargo xtask dist` makes release builds of everything in a release, wall included, and puts them in `target/dist`.
 

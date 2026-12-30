@@ -1045,11 +1045,11 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-    use crate::fake;
+    use crate::demo;
 
     #[gpui::test]
     fn a_name_typed_while_creating_an_account_stays(cx: &mut TestAppContext) {
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let (panes, cx) =
             cx.add_window_view(|window, cx| Panes::new(Pane::Accounts, false, window, cx));
         panes.update(cx, |panes, cx| {
