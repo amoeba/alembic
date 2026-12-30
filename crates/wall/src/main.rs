@@ -307,6 +307,8 @@ struct Wall {
     merged: Vec<(AccountKey, AccountKey)>,
     /// Indices of accounts ticked for launch.
     ticked: HashSet<usize>,
+    /// Where a range of the sidebar's rows starts: the last one clicked without Shift.
+    anchor: Option<sidebar::Row>,
     /// Accounts whose clients are still to be launched, which happens one at a time.
     launching: HashSet<AccountKey>,
     view: View,
@@ -502,6 +504,7 @@ impl Wall {
             keys: Vec::new(),
             merged: Vec::new(),
             ticked: HashSet::new(),
+            anchor: None,
             launching: HashSet::new(),
             view: list,
             update: None,
@@ -573,6 +576,7 @@ impl Wall {
             self.accounts = listed.accounts;
             // These are indices, so they could be for other accounts now.
             self.ticked.clear();
+            self.anchor = None;
             self.menu = None;
         }
         let problem = config.profile.problem.clone().map(SharedString::from);
