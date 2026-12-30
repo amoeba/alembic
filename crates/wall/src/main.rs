@@ -2297,6 +2297,37 @@ mod tests {
         }
     }
 
+    /// The shortcut also plays a client from the wall, so its repeats would undo it.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn holding_the_shortcut_stays_on_the_wall(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        cx.update(|_, cx| bind_shortcuts(cx));
+        wall.update(cx, |wall, _| {
+            wall.handle(Event::Appeared(2));
+            wall.play(Some(2));
+        });
+        log.borrow_mut().clear();
+        let mut press = |repeat| {
+            // gpui only hears what isn't taken, and doesn't tell repeats from presses.
+            if !wall.read_with(cx, |wall, _| wall.input.takes_command_e(repeat)) {
+                cx.simulate_keystrokes("cmd-e");
+            }
+            cx.run_until_parked();
+            wall.read_with(cx, |wall, _| wall.playing)
+        };
+        assert_eq!(press(false), None);
+        for _ in 0..3 {
+            assert_eq!(press(true), None);
+        }
+        // The client only hears that it's inactive.
+        assert_eq!(log.take(), names(&[WM_KILLFOCUS, WM_ACTIVATE]));
+        // From the wall, it plays the first client, once.
+        assert_eq!(press(false), Some(1));
+        assert_eq!(press(true), Some(1));
+        assert_eq!(press(false), None);
+    }
+
     /// The window that's left can get the rest of a held key's repeats.
     #[cfg(target_os = "linux")]
     #[gpui::test]
