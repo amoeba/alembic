@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, Stateful, div, prelude::*, px, rgb};
+use gpui::{ClickEvent, Context, Div, FontWeight, Modifiers, MouseButton, MouseDownEvent, Stateful, div, prelude::*, px, rgb};
 use libalembic::characters::{AccountKey, Screen};
 use libalembic::settings::ServerInfo;
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,14 @@ struct Entry {
     name: String,
     status: Status,
     health: Option<f32>,
+}
+
+/// What a row in the list is for. An account's row becomes its client's when one starts,
+/// and the other way around when it's gone.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pid: Option<u32>,
+    account: Option<usize>,
 }
 
 struct Group {
@@ -375,6 +383,26 @@ impl Wall {
         arrange(entries, &self.view, &servers)
     }
 
+    /// A group's heading, unless the place's own title says it already.
+    fn heading<'a>(&self, place: &Place, group: &'a Group) -> Option<&'a String> {
+        let titled = *place != Place::Everywhere && self.view.group != GroupBy::Status;
+        group.title.as_ref().filter(|_| !titled)
+    }
+
+    fn is_unfolded(&self, heading: Option<&String>) -> bool {
+        heading.is_none_or(|title| !self.view.collapsed.contains(title))
+    }
+
+    /// The rows that are listed now, from the top. This leaves out folded groups.
+    fn rows(&self) -> Vec<Row> {
+        let entries = self.entries();
+        let place = self.place(&entries);
+        let mut groups = self.groups(entries);
+        groups.retain(|group| self.is_unfolded(self.heading(&place, group)));
+        let entries = groups.into_iter().flat_map(|group| group.entries);
+        entries.map(|Entry { pid, account, .. }| Row { pid, account }).collect()
+    }
+
     /// What identifies an account, unless its server doesn't exist.
     pub fn key(&self, i: usize) -> Option<AccountKey> {
         self.keys.get(i)?.clone()
@@ -448,14 +476,11 @@ impl Wall {
             }
             Place::Elsewhere => Some("Started elsewhere".into()),
         };
-        let titled = title.is_some() && self.view.group != GroupBy::Status;
         let mut list = Vec::new();
         for (i, group) in groups.into_iter().enumerate() {
-            let mut open = true;
-            if let Some(title) = group.title
-                && !titled
-            {
-                open = !self.view.collapsed.contains(&title);
+            let heading = self.heading(&place, &group).cloned();
+            let open = self.is_unfolded(heading.as_ref());
+            if let Some(title) = heading {
                 list.push(
                     group_heading(i, group.id, title, group.entries.len(), open, cx).into_any_element(),
                 );
@@ -794,6 +819,11 @@ impl Wall {
             (None, account) => account.map(Target::Account),
         };
 
+        let row = Row {
+            pid: entry.pid,
+            account: entry.account,
+        };
+
         div()
             .id(id)
             .debug_selector(|| format!("{}-{}", id.0, id.1))
@@ -836,12 +866,9 @@ impl Wall {
                     .text_color(rgb(MUTED))
                     .child(aside)
             }))
-            .on_click(cx.listener(move |wall, _, _, cx| {
-                if let Some(pid) = entry.pid {
-                    wall.play(Some(pid));
-                } else if let Some(i) = entry.account {
-                    wall.toggle_picked(i);
-                }
+            .on_click(cx.listener(move |wall, event: &ClickEvent, _, cx| {
+                let modifiers = event.modifiers();
+                wall.click_row(row, modifiers, modifiers.secondary(cx));
                 cx.notify();
             }))
             .when_some(target, |row, target| {
@@ -850,6 +877,54 @@ impl Wall {
                     cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(target, event.position, cx)),
                 )
             })
+    }
+
+    /// Pick accounts like a file manager selects files. Only a plain click plays a client.
+    /// Clients can't be picked, but a range can start or end at one. `toggle` is whether the
+    /// platform's key for picking several is held, which isn't Control on macOS.
+    fn click_row(&mut self, row: Row, modifiers: Modifiers, toggle: bool) {
+        if modifiers.shift {
+            let range = self.range_to(row);
+            if !toggle {
+                self.ticked.clear();
+            }
+            self.ticked.extend(range);
+            return;
+        }
+        self.anchor = Some(row);
+        // As in the list, an account that's running isn't one to pick.
+        let account = row.account.filter(|_| row.pid.is_none());
+        if toggle {
+            if let Some(i) = account {
+                self.toggle_picked(i);
+            }
+            return;
+        }
+        self.ticked.clear();
+        self.ticked.extend(account);
+        if row.pid.is_some() {
+            self.play(row.pid);
+        }
+    }
+
+    /// The accounts to pick from the anchor to this row, leaving out any that could have a
+    /// client. If the anchor isn't listed, this row becomes it.
+    fn range_to(&mut self, row: Row) -> Vec<usize> {
+        let rows = self.rows();
+        let find = |row: Row| {
+            let client = rows.iter().position(|r| r.pid.is_some() && r.pid == row.pid);
+            client.or_else(|| rows.iter().position(|r| r.account.is_some() && r.account == row.account))
+        };
+        let Some(end) = find(row) else {
+            return Vec::new();
+        };
+        let start = self.anchor.and_then(find).unwrap_or_else(|| {
+            self.anchor = Some(row);
+            end
+        });
+        let range = rows[start.min(end)..=start.max(end)].iter();
+        let stopped = range.filter(|r| r.pid.is_none()).filter_map(|r| r.account);
+        stopped.filter(|&i| !self.may_have_client(i)).collect()
     }
 
     /// Pick an account to launch, or not after all.
@@ -995,9 +1070,19 @@ mod tests {
     use crate::{CloseClient, Event, LaunchPicked, ShowWall, fake};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        click_with(cx, selector, Modifiers::default());
+    }
+
+    /// Click with Command on macOS, and with Control elsewhere.
+    fn toggle(cx: &mut VisualTestContext, selector: &'static str) {
+        let key = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        click_with(cx, selector, key);
+    }
+
+    fn click_with(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers) {
         let bounds = cx.debug_bounds(selector);
         let bounds = bounds.unwrap_or_else(|| panic!("{selector} isn't shown"));
-        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.simulate_click(bounds.center(), modifiers);
         cx.run_until_parked();
     }
 
@@ -1052,7 +1137,7 @@ mod tests {
         assert!(available(cx, &LaunchPicked));
         click(cx, "heading-0");
         assert!(cx.debug_bounds("account-1").is_none());
-        click(cx, "account-13");
+        toggle(cx, "account-13");
         // As Settings does.
         cx.update(|_, cx| {
             Config::shared(cx).update(cx, |config, cx| config.choose_graphics(Graphics::Wine, cx))
@@ -1207,6 +1292,132 @@ mod tests {
         assert_eq!(initials("another-fake server"), "AF");
         assert_eq!(initials("Coldeve"), "C");
         assert_eq!(initials("***"), "#");
+    }
+
+    #[gpui::test]
+    fn picks_like_a_file_manager(cx: &mut TestAppContext) {
+        cx.update(|cx| fake::config(true).share(cx));
+        let (wall, cx) = cx.add_window_view(|window, cx| {
+            let events = unbounded().1;
+            Wall::new(View::default(), Backend::inert(), Frames::default(), events, None, window, cx)
+        });
+        // Room for every account, as rows that are scrolled away can't be clicked.
+        cx.simulate_resize(gpui::size(px(1200.0), px(2000.0)));
+        cx.run_until_parked();
+        let shift = |cx: &mut VisualTestContext, selector| {
+            click_with(cx, selector, Modifiers::shift());
+        };
+        let picked = |cx: &mut VisualTestContext| {
+            let mut picked: Vec<usize> = wall.read_with(cx, |w, _| w.ticked.iter().copied().collect());
+            picked.sort();
+            picked
+        };
+        let send = |cx: &mut VisualTestContext, event| {
+            wall.update(cx, |wall, cx| {
+                wall.handle(event);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let key = |cx: &mut VisualTestContext, i| wall.read_with(cx, |wall, _| wall.key(i).unwrap());
+
+        // Without an anchor, Shift picks one and starts there.
+        shift(cx, "account-3");
+        assert_eq!(picked(cx), [3]);
+        shift(cx, "account-5");
+        assert_eq!(picked(cx), [3, 4, 5]);
+
+        click(cx, "account-1");
+        assert_eq!(picked(cx), [1]);
+        click(cx, "account-1");
+        assert_eq!(picked(cx), [1]);
+        click(cx, "account-2");
+        assert_eq!(picked(cx), [2]);
+        toggle(cx, "account-5");
+        toggle(cx, "account-7");
+        toggle(cx, "account-5");
+        assert_eq!(picked(cx), [2, 7]);
+
+        // Ranges start at the last one clicked without Shift, whichever way they go.
+        shift(cx, "account-3");
+        assert_eq!(picked(cx), [3, 4, 5]);
+        shift(cx, "account-6");
+        assert_eq!(picked(cx), [5, 6]);
+        toggle(cx, "account-0");
+        let both = cx.update(|_, cx| Modifiers {
+            shift: true,
+            ..Modifiers::secondary_key(cx)
+        });
+        click_with(cx, "account-1", both);
+        assert_eq!(picked(cx), [0, 1, 5, 6]);
+
+        // They go on into the next group, but leave out what's folded.
+        click(cx, "account-11");
+        shift(cx, "account-14");
+        assert_eq!(picked(cx), [11, 12, 13, 14]);
+        click(cx, "heading-0");
+        shift(cx, "account-14");
+        // The anchor is folded away, so this is the new one.
+        assert_eq!(picked(cx), [14]);
+        shift(cx, "account-13");
+        assert_eq!(picked(cx), [13, 14]);
+        click(cx, "heading-0");
+
+        // They follow the order that's shown.
+        click(cx, "account-9");
+        wall.update(cx, |wall, cx| {
+            wall.set_view(|view| view.order = OrderBy::Name, cx);
+            wall.accounts[1].username = "Fake 10b".into();
+        });
+        cx.run_until_parked();
+        shift(cx, "account-1");
+        assert_eq!(picked(cx), [1, 9]);
+        wall.update(cx, |wall, cx| {
+            wall.accounts[1].username = "Fake 2".into();
+            wall.set_view(|view| view.order = OrderBy::Config, cx);
+        });
+        cx.run_until_parked();
+
+        // The anchor stays with an account that starts, which isn't picked any more.
+        click(cx, "account-2");
+        let second = key(cx, 2);
+        send(cx, Event::Launched(7, second));
+        assert_eq!(picked(cx), [0; 0]);
+        send(cx, Event::Appeared(7));
+        shift(cx, "account-4");
+        assert_eq!(picked(cx), [3, 4]);
+        // Nor is one that's about to start.
+        let third = key(cx, 3);
+        wall.update(cx, |wall, _| {
+            wall.launching.insert(third);
+        });
+        shift(cx, "account-5");
+        assert_eq!(picked(cx), [4, 5]);
+        wall.update(cx, |wall, _| wall.launching.clear());
+
+        // Only a plain click plays a client, but the others can start or end a range at it.
+        click(cx, "account-0");
+        shift(cx, "client-7");
+        assert_eq!(picked(cx), [0, 1]);
+        toggle(cx, "client-7");
+        assert_eq!(picked(cx), [0, 1]);
+        shift(cx, "account-3");
+        assert_eq!(picked(cx), [3]);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
+        click(cx, "client-7");
+        assert_eq!(picked(cx), [0; 0]);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(7)));
+
+        // It's still the anchor once the client is gone.
+        send(cx, Event::Gone(7));
+        shift(cx, "account-3");
+        assert_eq!(picked(cx), [2, 3]);
+
+        // Filtered rows are left out too.
+        click(cx, "account-12");
+        click(cx, "server-1");
+        shift(cx, "account-14");
+        assert_eq!(picked(cx), [14]);
     }
 
     #[gpui::test]
