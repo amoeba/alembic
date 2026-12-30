@@ -39,7 +39,7 @@ enum Task {
 
     /// Build Alembic: cork and dll for 32-bit Windows, the rest for this machine
     Build {
-        /// Build only this package; can be repeated [default: all but testclient]
+        /// Build only this package; can be repeated [default: all but testclient and wall]
         #[arg(short, long = "package", value_name = "PACKAGE", value_enum)]
         packages: Vec<build::Package>,
 
@@ -48,6 +48,17 @@ enum Task {
         release: bool,
 
         /// More arguments for `cargo build`
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+
+    /// Build and run wall, the gpui launcher, with cork and dll
+    Wall {
+        /// Make release builds instead of debug builds
+        #[arg(short, long)]
+        release: bool,
+
+        /// Arguments for wall itself
         #[arg(last = true)]
         args: Vec<OsString>,
     },
@@ -77,6 +88,7 @@ fn main() -> Result<()> {
             release,
             args,
         } => build::build(&packages, release, None, &args),
+        Task::Wall { release, args } => wall::start(release, &args),
         Task::Dist { dir } => dist::dist(dir),
         Task::Run { program, args } => wall::run(&program, &args),
     }

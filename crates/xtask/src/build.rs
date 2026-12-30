@@ -4,9 +4,9 @@ use std::path::Path;
 use anyhow::Result;
 use clap::ValueEnum;
 
-use crate::{cargo, run, win32};
+use crate::{cargo, run, wall, win32};
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 pub enum Package {
     Cork,
     Dll,
@@ -14,10 +14,13 @@ pub enum Package {
     Cli,
     /// A stand-in for the game
     Testclient,
+    /// The gpui launcher, with the cork and dll it needs
+    Wall,
 }
 
 impl Package {
-    /// The ones that are part of Alembic.
+    /// The ones that are part of Alembic, except wall. On macOS and Windows, its program
+    /// would replace the CLI's, as their names differ only in case.
     pub const RELEASED: &[Package] = &[Package::Cork, Package::Dll, Package::Desktop, Package::Cli];
 
     fn name(self) -> &'static str {
@@ -27,6 +30,7 @@ impl Package {
             Package::Desktop => "desktop",
             Package::Cli => "cli",
             Package::Testclient => "testclient",
+            Package::Wall => "wall",
         }
     }
 
@@ -49,8 +53,11 @@ pub fn build(
     } else {
         packages
     };
-    let (win32, native): (Vec<Package>, Vec<Package>) =
-        packages.iter().partition(|package| package.is_win32());
+    let packages = with_needed(packages);
+    let (win32, native): (Vec<Package>, Vec<Package>) = packages
+        .iter()
+        .filter(|&&package| package != Package::Wall)
+        .partition(|package| package.is_win32());
     let cargo_build = |packages: &[Package]| {
         let mut cmd = cargo();
         cmd.arg("build");
@@ -77,5 +84,35 @@ pub fn build(
         println!("Building native components...");
         run(&mut cargo_build(&native))?;
     }
+    if packages.contains(&Package::Wall) {
+        println!("Building wall...");
+        run(wall::cargo_build(release, target_dir).args(args))?;
+    }
     Ok(())
+}
+
+/// Add cork and the DLL if wall is there, as it can't launch the game without them.
+fn with_needed(packages: &[Package]) -> Vec<Package> {
+    let mut packages = packages.to_vec();
+    if packages.contains(&Package::Wall) {
+        for needed in [Package::Cork, Package::Dll] {
+            if !packages.contains(&needed) {
+                packages.push(needed);
+            }
+        }
+    }
+    packages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_cork_and_dll_with_wall() {
+        use Package::*;
+        assert_eq!(with_needed(&[Wall]), [Wall, Cork, Dll]);
+        assert_eq!(with_needed(&[Dll, Wall]), [Dll, Wall, Cork]);
+        assert_eq!(with_needed(&[Cli]), [Cli]);
+    }
 }

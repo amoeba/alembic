@@ -6,7 +6,15 @@ The first time you run it, a wizard sets it up. It shares its settings with Alem
 
 ## Running
 
-Install [MinGW](../../README.md#prerequisites), then run from this directory, which has its own workspace and lockfile:
+Install [MinGW](../../README.md#prerequisites), then run this from the repository root or this directory:
+
+```sh
+cargo xtask wall --release
+```
+
+This also builds cork and Alembic's DLL, and stops if it can't. Arguments for wall go after `--`, such as `cargo xtask wall -- --fake 12`. To build without running, use `cargo xtask build -p wall`.
+
+Wall has its own workspace and lockfile, so you can also use Cargo from this directory:
 
 ```sh
 cd crates/wall

@@ -35,12 +35,34 @@ pub fn run(program: &Path, args: &[OsString]) -> Result<()> {
     replace_with(Command::new(program).args(args))
 }
 
-/// A release build of wall, in its own workspace.
-pub fn cargo_build(target_dir: &Path) -> Command {
+/// Build wall and run it.
+pub fn start(release: bool, args: &[OsString]) -> Result<()> {
+    // Elsewhere, Cargo is set to run wall through `run`, which does this.
+    if cfg!(not(unix)) && !is_fake(args) {
+        build::build(&[Package::Cork, Package::Dll], release, None, &[])?;
+    }
+    let mut cmd = wall_cargo("run", release);
+    cmd.arg("--").args(args);
+    replace_with(&mut cmd)
+}
+
+/// A build of wall alone, in Cargo's usual target directory unless another is given.
+pub fn cargo_build(release: bool, target_dir: Option<&Path>) -> Command {
+    let mut cmd = wall_cargo("build", release);
+    if let Some(dir) = target_dir {
+        cmd.arg("--target-dir").arg(dir);
+    }
+    cmd
+}
+
+/// Cargo, set to run in wall's own workspace, where it finds wall's settings.
+fn wall_cargo(subcommand: &str, release: bool) -> Command {
     let mut cmd = cargo();
     cmd.current_dir(workspace_root().join("crates/wall"))
-        .args(["build", "--locked", "--release", "--target-dir"])
-        .arg(target_dir);
+        .arg(subcommand);
+    if release {
+        cmd.arg("--release");
+    }
     cmd
 }
 
@@ -49,7 +71,11 @@ fn is_wall(program: &Path) -> bool {
 }
 
 fn needs_cork(program: &Path, args: &[OsString]) -> bool {
-    is_wall(program) && !args.iter().any(|arg| arg == "--fake")
+    is_wall(program) && !is_fake(args)
+}
+
+fn is_fake(args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "--fake")
 }
 
 fn is_release(program: &Path) -> bool {
