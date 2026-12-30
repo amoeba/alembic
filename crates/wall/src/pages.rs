@@ -272,10 +272,13 @@ impl Wall {
     /// What every client's chat window says, or only one's.
     pub fn chat_page(&self, cx: &mut Context<Self>) -> AnyElement {
         // We can have chat from clients that we've lost touch with.
-        let mut pids: BTreeSet<u32> = self.open_clients().collect();
-        pids.extend(self.chat.lines.iter().map(|line| line.pid));
+        let mut lost: BTreeSet<u32> = self.chat.lines.iter().map(|line| line.pid).collect();
         // The one picked may have nothing to say, and then there has to be a way to see that.
-        pids.extend(self.chat.only);
+        lost.extend(self.chat.only);
+        // The rest are in the order of their numbers.
+        let mut pids: Vec<u32> = self.open_clients().collect();
+        lost.retain(|pid| !pids.contains(pid));
+        pids.extend(lost);
         let choices = std::iter::once(None).chain(pids.into_iter().map(Some));
         let choices = choices.map(|only| {
             let label = only.map_or("Everyone".into(), |pid| self.numbered_name(pid));
