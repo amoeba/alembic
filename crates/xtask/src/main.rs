@@ -39,7 +39,7 @@ enum Task {
 
     /// Build Alembic: cork and dll for 32-bit Windows, the rest for this machine
     Build {
-        /// Build only this package; can be repeated [default: all but testclient and wall]
+        /// Build only this package; can be repeated [default: all but demo and wall]
         #[arg(short, long = "package", value_name = "PACKAGE", value_enum)]
         packages: Vec<build::Package>,
 
@@ -57,6 +57,10 @@ enum Task {
         /// Make release builds instead of debug builds
         #[arg(short, long)]
         release: bool,
+
+        /// Build and run DirectX demo clients before starting wall
+        #[arg(long, value_name = "COUNT", num_args = 0..=1, default_missing_value = "6")]
+        demo: Option<u32>,
 
         /// Arguments for wall itself
         #[arg(last = true)]
@@ -88,7 +92,11 @@ fn main() -> Result<()> {
             release,
             args,
         } => build::build(&packages, release, None, &args),
-        Task::Wall { release, args } => wall::start(release, &args),
+        Task::Wall {
+            release,
+            demo,
+            args,
+        } => wall::start(release, demo, &args),
         Task::Dist { dir } => dist::dist(dir),
         Task::Run { program, args } => wall::run(&program, &args),
     }

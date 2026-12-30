@@ -7,7 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(target_os = "windows"))]
-compile_error!("testclient can only be built for Windows targets");
+compile_error!("demo can only be built for Windows targets");
 
 #[cfg(target_os = "windows")]
 mod options;

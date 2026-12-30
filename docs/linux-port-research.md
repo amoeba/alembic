@@ -16,7 +16,7 @@ What `wall` does today, straight from `crates/wall/src/capture.rs` and `main.rs`
 - **(c) Many clients, two frame rates.** 10+ clients at once, each stream reconfigured on the fly between **tile mode** (~10 fps, 640 px wide) and **play mode** (up to 240 fps, full size) depending on which one you're viewing.
 - **(d) Frames land on the GPU, drawn zero-copy.** Capture yields a CoreVideo `CVPixelBuffer` kept on the GPU; the draw path is literally one line — `main.rs:632`, `surface(frame.buffer)`.
 
-The `Backend` struct in `crates/wall/src/backend.rs` already abstracts "what the window needs from the outside world, so it can be faked" (there's a `--fake` backend). So the capture + frame-delivery layer is the swappable piece; the UI above it is largely portable.
+The `Backend` struct in `crates/wall/src/backend.rs` already abstracts "what the window needs from the outside world, so it can be faked" (there's a `--demo` backend). So the capture + frame-delivery layer is the swappable piece; the UI above it is largely portable.
 
 Input is **not** part of this problem: `cork relay` sends Win32 window messages *inside* the Wine prefix, which is host-OS-agnostic and already works.
 

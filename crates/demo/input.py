@@ -1,4 +1,4 @@
-"""Sends a test client every kind of input through cork's relay, and checks that it arrives.
+"""Sends the demo every kind of input through cork's relay, and checks that it arrives.
 See the README. Keep the mouse off the client's window meanwhile, as it prints that too.
 """
 
@@ -83,7 +83,7 @@ def wait(done, what):
 relay = Program(BUILD / "cork.exe", "relay")
 wait(lambda: "scanned" in relay.lines, "starting the relay")
 others = {line for line in relay.lines if line.startswith("client ")}
-client = Program(BUILD / "testclient.exe", "-a", "input.py", "-size", "320x240")
+client = Program(BUILD / "demo.exe", "-a", "input.py", "-size", "320x240")
 
 
 def new():

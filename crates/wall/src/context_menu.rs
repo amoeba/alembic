@@ -313,12 +313,12 @@ mod tests {
     use crate::capture::Frames;
     use crate::message::WM_CLOSE;
     use crate::sidebar::View;
-    use crate::{CLIENT_START, Event, fake};
+    use crate::{CLIENT_START, Event, demo};
 
     type Log = Rc<RefCell<Vec<String>>>;
 
     fn open(cx: &mut TestAppContext) -> (Entity<Wall>, Log, &mut VisualTestContext) {
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let log = Log::default();
         let [sent, launched, injected, typed, showed] = std::array::from_fn(|_| log.clone());
         let backend = Backend {

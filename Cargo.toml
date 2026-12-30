@@ -7,7 +7,7 @@ members = [
   "crates/dll",
   "crates/identity",
   "crates/libalembic",
-  "crates/testclient",
+  "crates/demo",
   "crates/tui",
   "crates/xtask",
 ]

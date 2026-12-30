@@ -2,7 +2,7 @@
 //! permission to record the screen.
 //!
 //! The servers, accounts and settings are shared; how the clients are simulated
-//! and drawn is per-platform. macOS runs the full fake world and paints each
+//! and drawn is per-platform. macOS runs the full demo world and paints each
 //! client into a `CVPixelBuffer`. Linux and Windows just announce a handful of
 //! clients so the wall shows blank tiles.
 
@@ -92,11 +92,22 @@ pub(crate) fn settings() -> (Vec<ServerInfo>, Vec<Account>) {
 
 /// Alembic's settings, either with those servers and accounts, or never set up.
 pub fn config(configured: bool) -> Config {
+    config_with(configured, None)
+}
+
+/// The demo settings, with the Wine and prefix of a real client when one is given so
+/// that the relay can find demo clients, while the client shown in Settings stays fake.
+pub fn config_with(configured: bool, real: Option<&ClientConfigType>) -> Config {
     let mut settings = AlembicSettings::new();
     if configured {
         (settings.servers, settings.accounts) = self::settings();
         settings.is_configured = true;
-        let client = found("/fake/ac", true).config;
+        let mut client = found("/fake/ac", true).config;
+        if let (ClientConfigType::Wine(fake), Some(ClientConfigType::Wine(real))) =
+            (&mut client, real)
+        {
+            fake.launch_command = real.launch_command.clone();
+        }
         settings.use_client(client);
     }
     let sources = Sources {

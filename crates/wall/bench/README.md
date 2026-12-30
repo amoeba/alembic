@@ -1,11 +1,11 @@
 # Measuring capture on Linux
 
-`bench.py` measures what showing clients in Wall costs, with the [test client](../../testclient/README.md) in place of the game. It runs in a headless GNOME of its own, with its own X display, settings and Wine prefix, so it doesn't touch your desktop or other clients. They do share the CPU and GPU.
+`bench.py` measures what showing clients in Wall costs, with the [demo](../../demo/README.md) in place of the game. It runs in a headless GNOME of its own, with its own X display, settings and Wine prefix, so it doesn't touch your desktop or other clients. They do share the CPU and GPU.
 
 It needs GNOME Shell, GCC, Wine and a GPU driver that reports GPU time in `/proc/<pid>/fdinfo`, like amdgpu. From the repository root:
 
 ```sh
-cargo xtask build -p cork -p testclient
+cargo xtask build -p cork -p demo
 (cd crates/wall && cargo build --release --features bench)
 python3 crates/wall/bench/bench.py --prefix ~/wall-bench-prefix --out results.jsonl
 ```

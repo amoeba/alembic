@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use crate::backend::Backend;
     use crate::capture::Frames;
-    use crate::fake;
+    use crate::demo;
     use crate::sidebar::View;
 
     #[test]
@@ -193,7 +193,7 @@ mod tests {
 
     #[gpui::test]
     fn the_notice_stays_until_dismissed(cx: &mut TestAppContext) {
-        cx.update(|cx| fake::config(true).share(cx));
+        cx.update(|cx| demo::config(true).share(cx));
         let (wall, cx) = cx.add_window_view(|window, cx| {
             let events = futures::channel::mpsc::unbounded().1;
             Wall::new(

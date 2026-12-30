@@ -1430,6 +1430,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5729f5117e208430e437df2f4843f5e5952997175992d1414f94c57d61e270b4"
 
 [[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libalembic",
+ "windows 0.101.0",
+ "windows-numerics 0.101.0",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6151,16 +6161,6 @@ dependencies = [
  "wezterm-dynamic",
  "wezterm-input-types",
  "winapi",
-]
-
-[[package]]
-name = "testclient"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libalembic",
- "windows 0.101.0",
- "windows-numerics 0.101.0",
 ]
 
 [[package]]

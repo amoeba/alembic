@@ -13,7 +13,7 @@ pub enum Package {
     Desktop,
     Cli,
     /// A stand-in for the game
-    Testclient,
+    Demo,
     /// The gpui launcher, with the cork and dll it needs
     Wall,
 }
@@ -29,14 +29,14 @@ impl Package {
             Package::Dll => "dll",
             Package::Desktop => "desktop",
             Package::Cli => "cli",
-            Package::Testclient => "testclient",
+            Package::Demo => "demo",
             Package::Wall => "wall",
         }
     }
 
     /// Whether this always builds for 32-bit Windows, to match the game client.
     fn is_win32(self) -> bool {
-        matches!(self, Package::Cork | Package::Dll | Package::Testclient)
+        matches!(self, Package::Cork | Package::Dll | Package::Demo)
     }
 }
 

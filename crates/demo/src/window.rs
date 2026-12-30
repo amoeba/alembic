@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use libalembic::input_log;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
@@ -65,12 +66,15 @@ thread_local! {
 }
 
 pub fn run(options: Options) -> Result<()> {
-    let window = open(options.size)?;
+    let window = open(options.size, options.background, options.inactive)?;
     let mut renderer = Renderer::new(window, options.log_fps)?;
     let title = match &options.account {
-        Some(account) => format!("Test client {}: {account}", std::process::id()),
-        None => format!("Test client {}", std::process::id()),
+        Some(account) => format!("Demo {}: {account}", std::process::id()),
+        None => format!("Demo {}", std::process::id()),
     };
+    let mut enable_inactive = options
+        .inactive
+        .then(|| Instant::now() + Duration::from_secs(2));
 
     let mut next_frame = Instant::now();
     loop {
@@ -83,6 +87,10 @@ pub fn run(options: Options) -> Result<()> {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+        }
+        if enable_inactive.is_some_and(|when| Instant::now() >= when) {
+            let _ = unsafe { EnableWindow(window, true) };
+            enable_inactive = None;
         }
 
         if INPUT.with_borrow_mut(|input| std::mem::take(&mut input.resize)) {
@@ -112,24 +120,30 @@ pub fn run(options: Options) -> Result<()> {
 
 const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
-fn open(size: (u32, u32)) -> Result<HWND> {
+fn open(size: (u32, u32), background: bool, inactive: bool) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("AlembicTestClient"),
+            lpszClassName: w!("AlembicDemo"),
             ..Default::default()
         };
         anyhow::ensure!(RegisterClassW(&class) != 0, "RegisterClassW failed");
         let (width, height) = outer_size(size)?;
+        let ex_style = if background {
+            WS_EX_NOACTIVATE
+        } else {
+            WINDOW_EX_STYLE(0)
+        };
+        let style = if inactive { STYLE | WS_DISABLED } else { STYLE };
         let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            ex_style,
             class.lpszClassName,
             // What cork's relay looks for. It adds our PID.
             &HSTRING::from("Asheron's Call"),
-            STYLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width,
@@ -140,7 +154,12 @@ fn open(size: (u32, u32)) -> Result<HWND> {
             None,
         )
         .context("Failed to open the window")?;
-        let _ = ShowWindow(window, SW_SHOWNORMAL);
+        let show = if background || inactive {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_SHOWNORMAL
+        };
+        let _ = ShowWindow(window, show);
         Ok(window)
     }
 }

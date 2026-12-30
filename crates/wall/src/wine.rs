@@ -249,7 +249,7 @@ impl Process {
 }
 
 /// Keep Windows from opening a console window for cork.
-fn hide_console(_command: &mut Command) {
+pub(crate) fn hide_console(_command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

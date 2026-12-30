@@ -2,7 +2,7 @@
 //! that, at the same addresses, so `cork launch` can patch it as it does the game. See the
 //! README.
 //!
-//! It prints the input it gets, as the test client does, and its frame rate once a second. It
+//! It prints the input it gets, as the demo does, and its frame rate once a second. It
 //! draws nothing. F2 resizes it, as entering the world does the game.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]

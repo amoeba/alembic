@@ -13,6 +13,10 @@ pub struct Options {
     pub idle_fps: u32,
     /// Print the frame rate every second.
     pub log_fps: bool,
+    /// Don't bring the window to the front when it opens.
+    pub background: bool,
+    /// Open without taking the keyboard; click to activate later.
+    pub inactive: bool,
 }
 
 impl Default for Options {
@@ -25,6 +29,8 @@ impl Default for Options {
             // About what the game limits itself to.
             idle_fps: 10,
             log_fps: false,
+            background: false,
+            inactive: false,
         }
     }
 }
@@ -41,6 +47,8 @@ impl Options {
                 "-fps" => options.fps = parse_fps(&value()?)?,
                 "-idle-fps" => options.idle_fps = parse_fps(&value()?)?,
                 "-log-fps" => options.log_fps = true,
+                "-background" => options.background = true,
+                "-inactive" => options.inactive = true,
                 // The game's others with a value, which could look like one of ours.
                 "-h" | "-p" | "-v" => drop(value()?),
                 _ => {}
@@ -92,8 +100,11 @@ mod tests {
 
     #[test]
     fn parses_its_own() {
-        let options = parse("-size 1024x768 -fps 144 -idle-fps 5 -log-fps").unwrap();
+        let options =
+            parse("-size 1024x768 -fps 144 -idle-fps 5 -log-fps -background -inactive").unwrap();
         assert!(options.log_fps);
+        assert!(options.background);
+        assert!(options.inactive);
         assert_eq!(options.size, (1024, 768));
         assert_eq!((options.fps, options.idle_fps), (144, 5));
         for bad in ["-size 1024", "-size 0x0", "-fps 0", "-fps", "-idle-fps x"] {

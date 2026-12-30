@@ -96,6 +96,25 @@ enum Commands {
         inactive: bool,
     },
 
+    /// Launch a DirectX demo client without the game's login or patches
+    LaunchDemo {
+        /// Path to demo.exe
+        #[arg(long)]
+        client: String,
+
+        /// Name to show in the demo panel
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Don't bring the demo to the front when it opens
+        #[arg(long)]
+        background: bool,
+
+        /// Open the demo without taking the keyboard from the window that has it
+        #[arg(long, conflicts_with = "background")]
+        inactive: bool,
+    },
+
     /// Pass input to running clients, whether or not they're focused. See relay.rs.
     #[cfg(target_os = "windows")]
     Relay,
@@ -234,6 +253,51 @@ fn launch_client_with_injection(
     Ok(())
 }
 
+/// Launch a DirectX demo client, optionally in the background or inactive.
+#[cfg(target_os = "windows")]
+fn launch_demo(
+    client_path: &str,
+    name: Option<&str>,
+    background: bool,
+    inactive: bool,
+) -> Result<()> {
+    let client_file = Path::new(client_path);
+    anyhow::ensure!(
+        client_file.is_file(),
+        "ERROR: demo executable not found at path: {client_path}"
+    );
+
+    let mut arguments = String::new();
+    if let Some(name) = name {
+        arguments.push_str("-a ");
+        arguments.push_str(&libalembic::command_line::quote(name));
+    }
+    if background {
+        arguments.push_str(" -background");
+    }
+    if inactive {
+        arguments.push_str(" -inactive");
+    }
+
+    let pid =
+        libalembic::injector::launch_suspended_wide(client_path, arguments.trim_start(), |_| {
+            Ok(())
+        })?;
+    println!("Client launched successfully!");
+    println!("PID {pid}");
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch_demo(
+    _client_path: &str,
+    _name: Option<&str>,
+    _background: bool,
+    _inactive: bool,
+) -> Result<()> {
+    anyhow::bail!("Cork client launching is only supported on Windows");
+}
+
 /// How long a client's window stays disabled once it's open: enough for the window manager
 /// to have decided not to focus it, even when it's busy.
 #[cfg(target_os = "windows")]
@@ -363,6 +427,12 @@ fn main() -> Result<()> {
             background,
             inactive,
         ),
+        Commands::LaunchDemo {
+            client,
+            name,
+            background,
+            inactive,
+        } => launch_demo(&client, name.as_deref(), background, inactive),
         Commands::Inject { dll, function } => inject_into_running_client(&dll, function.as_deref()),
         #[cfg(target_os = "windows")]
         Commands::Relay => relay::run(),

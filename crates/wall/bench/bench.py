@@ -115,7 +115,7 @@ def processes():
             continue
         kind = (
             "wall" if "Alembic --bench" in command
-            else "clients" if "testclient.exe" in command
+            else "clients" if "demo.exe" in command
             else "compositor" if command.startswith("gnome-shell")
             else "xwayland" if "Xwayland" in command
             else "wine" if "wineserver" in command or ".exe" in command
@@ -169,7 +169,7 @@ def run(count, case):
     try:
         for i in range(count):
             clients.append(Program("client", [
-                options.wine, str(EXE / "testclient.exe"), "-a", f"bench{i}", "-size", options.size,
+                options.wine, str(EXE / "demo.exe"), "-a", f"bench{i}", "-size", options.size,
                 "-fps", str(options.fps), "-idle-fps", str(options.fps), "-log-fps"],
                 env | ({"vblank_mode": "3"} if options.vsync else {})))
         for client in clients:
