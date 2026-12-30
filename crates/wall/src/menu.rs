@@ -21,7 +21,7 @@ use crate::text_field::{Copy, Cut, Paste, SelectAll};
 use crate::update::{Release, fetch_releases, newest};
 use crate::{
     CloseClient, LaunchPicked, NextClient, OpenSetup, PreviousClient, ShowWall, ToggleUi,
-    ToggleWorld,
+    ToggleWorld, Wall,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -54,7 +54,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| quit(cx));
     cx.on_action(|_: &CloseWindow, cx| with_window(cx, |window| window.remove_window()));
     cx.on_action(|_: &FullScreen, cx| with_window(cx, |window| window.toggle_fullscreen()));
     cx.on_action(|_: &Minimize, cx| with_window(cx, |window| window.minimize_window()));
@@ -135,6 +135,19 @@ pub fn show(cx: &App) {
             MenuItem::action("Report an Issue…", ReportIssue),
         ]),
     ]);
+}
+
+/// Quit through the wall, which asks first if any clients are connected.
+fn quit(cx: &mut App) {
+    let wall = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<Wall>());
+    if let Some(wall) = wall {
+        let _ = wall.update(cx, |wall, window, cx| wall.request_quit(window, cx));
+    } else {
+        cx.quit();
+    }
 }
 
 /// Act on the frontmost window, once it's done handling the current event.

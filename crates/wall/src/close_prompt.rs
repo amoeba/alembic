@@ -16,7 +16,7 @@ pub struct Closing {
 impl Wall {
     /// Ask whether to close a client. Until that's answered, it gets no input.
     pub fn ask_to_close(&mut self, pid: u32, cx: &mut Context<Self>) {
-        if self.closing.is_some() || !self.is_open(pid) {
+        if self.closing.is_some() || self.quitting.is_some() || !self.is_open(pid) {
             return;
         }
         self.view_open = false;
@@ -32,7 +32,7 @@ impl Wall {
 
     /// Stop asking, and give input back to the client played.
     pub fn stop_asking(&mut self) {
-        if self.closing.take().is_some() {
+        if self.closing.take().is_some() && self.quitting.is_none() {
             self.input.pause(false);
             self.look();
         }

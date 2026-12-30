@@ -28,6 +28,7 @@ mod platform;
 mod profile;
 #[cfg(target_os = "linux")]
 mod prompt;
+mod quit_prompt;
 mod redraw;
 mod settings;
 mod setup;
@@ -320,6 +321,8 @@ struct Wall {
     menu: Option<context_menu::Menu>,
     /// The client we're asking whether to close, if any.
     closing: Option<close_prompt::Closing>,
+    /// The quit question, while it's open.
+    quitting: Option<quit_prompt::Quitting>,
 
     frames: Frames,
     input: Input,
@@ -484,6 +487,12 @@ impl Wall {
             std::future::ready(())
         })
         .detach();
+        let close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            close
+                .update(cx, |wall, cx| wall.window_should_close(window, cx))
+                .unwrap_or(true)
+        });
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -509,6 +518,7 @@ impl Wall {
             view_open: false,
             menu: None,
             closing: None,
+            quitting: None,
             frames,
             #[cfg(target_os = "macos")]
             _monitor: view.and_then(|view| input.watch(view)),
@@ -816,6 +826,7 @@ impl Wall {
         }
         // Its PID can be another client's by the next event.
         self.check_closing();
+        self.check_quitting();
         // Not when we lose the relay, as they're still there then.
         if self.clients.len() < known {
             self.leave_elsewhere();
@@ -920,6 +931,11 @@ impl Wall {
         open.map(|(pid, _)| *pid)
     }
 
+    /// Whether a question is waiting to be answered.
+    fn asking(&self) -> bool {
+        self.closing.is_some() || self.quitting.is_some()
+    }
+
     /// Play a client, or go back to the wall.
     fn play(&mut self, pid: Option<u32>) {
         // Every change of page comes through here too, even with nothing being played.
@@ -975,7 +991,8 @@ impl Wall {
             .playing
             .and_then(|pid| self.clients.get(&pid))
             .is_some_and(|client| client.looking);
-        self.input.look(self.active && looking && self.closing.is_none());
+        self.input
+            .look(self.active && looking && !self.asking());
     }
 
     /// Leave the clients as if nobody is playing them, and stop the relay.
@@ -1159,6 +1176,9 @@ impl Wall {
                     cx.notify();
                 }))
             })
+            .on_action(cx.listener(|wall, _: &settings::CloseWindow, window, cx| {
+                wall.request_quit(window, cx);
+            }))
             .on_action(cx.listener(|wall, PlayClient(i): &PlayClient, _, cx| {
                 let pid = wall.open_clients().nth(*i);
                 if pid.is_some() {
@@ -1354,6 +1374,15 @@ impl Render for Wall {
                 .size_full()
                 .text_color(rgb(ui::TEXT))
                 .child(wizard.clone())
+                .on_action(cx.listener(|wall, _: &settings::CloseWindow, window, cx| {
+                    wall.request_quit(window, cx);
+                }))
+                .when(self.quitting.is_some(), |root| {
+                    root.capture_key_down(cx.listener(|wall, event, _, cx| {
+                        wall.quitting_key_down(event, cx);
+                    }))
+                })
+                .children(self.quit_prompt(cx))
                 .into_any_element();
             return self.framed(frame, content, window, cx);
         }
@@ -1361,7 +1390,7 @@ impl Render for Wall {
             self.line.update(cx, |line, cx| line.set_text("", cx));
         }
         // Once it's out of sight, the client played or our shortcuts need the keys.
-        let can_type = self.can_type() && self.closing.is_none();
+        let can_type = self.can_type() && !self.asking();
         if !can_type && self.line.read(cx).is_focused(window) {
             self.focus.focus(window, cx);
         }
@@ -1426,14 +1455,27 @@ impl Render for Wall {
             .track_focus(&self.focus)
             .key_context("Wall")
             // Nothing but an answer does anything while asking.
-            .map(|root| match self.closing {
-                Some(_) => root
-                    .capture_key_down(cx.listener(|wall, event, _, cx| {
+            .map(|root| {
+                if self.closing.is_some() {
+                    root.capture_key_down(cx.listener(|wall, event, _, cx| {
                         wall.closing_key_down(event, cx);
                     }))
                     // Otherwise the app would handle it, whatever the window is doing.
-                    .on_action(|_: &OpenSettings, _, _| {}),
-                None => self.with_shortcuts(root, cx),
+                    .on_action(|_: &OpenSettings, _, _| {})
+                    .on_action(cx.listener(|wall, _: &settings::CloseWindow, window, cx| {
+                        wall.request_quit(window, cx);
+                    }))
+                } else if self.quitting.is_some() {
+                    root.capture_key_down(cx.listener(|wall, event, _, cx| {
+                        wall.quitting_key_down(event, cx);
+                    }))
+                    .on_action(|_: &OpenSettings, _, _| {})
+                    .on_action(cx.listener(|wall, _: &settings::CloseWindow, window, cx| {
+                        wall.request_quit(window, cx);
+                    }))
+                } else {
+                    self.with_shortcuts(root, cx)
+                }
             })
             .relative()
             .size_full()
@@ -1546,6 +1588,7 @@ impl Render for Wall {
             .children((zoomed <= 0.0).then(|| self.update_toast(cx)).flatten())
             .children(self.context_menu(cx))
             .children(self.close_prompt(cx))
+            .children(self.quit_prompt(cx))
             .when(self.menu.is_some(), |root| {
                 root.on_key_down(cx.listener(|wall, event: &gpui::KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape" {
@@ -3344,6 +3387,164 @@ mod tests {
         assert!(looks(cx));
     }
 
+    fn quits(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.debug_bounds("quit-prompt").is_some()
+    }
+
+    /// Ask whether to quit in `walking`, where client 1 is connected.
+    fn ask_quit(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.dispatch_action(settings::CloseWindow);
+        assert!(quits(cx));
+    }
+
+    #[gpui::test]
+    fn closing_the_window_asks_when_clients_are_connected(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        assert!(!cx.simulate_close());
+        assert!(quits(cx));
+        wall.read_with(cx, |wall, _| {
+            assert_eq!(
+                wall.quitting_text(),
+                (
+                    "Quit Alembic?".into(),
+                    "1 client is still connected.".into()
+                )
+            );
+        });
+        click(cx, "cancel-quit");
+        assert!(!quits(cx));
+
+        // Once no clients are left, closing the window is allowed.
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Gone(1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        log.borrow_mut().clear();
+        assert!(cx.simulate_close());
+        assert!(!quits(cx));
+    }
+
+    #[gpui::test]
+    fn quitting_asks_first_and_can_leave_clients_running(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        ask_quit(cx);
+        wall.read_with(cx, |wall, _| {
+            assert_eq!(
+                wall.quitting_text(),
+                (
+                    "Quit Alembic?".into(),
+                    "1 client is still connected.".into()
+                )
+            );
+        });
+        // It lets go of W, but stays active.
+        assert_eq!(*log.borrow(), names(&[WM_KEYUP]));
+        log.borrow_mut().clear();
+        // Other shortcuts wait, and another question doesn't stack.
+        cx.dispatch_action(CloseClient);
+        cx.dispatch_action(ShowWall);
+        cx.dispatch_action(OpenSettings);
+        assert!(quits(cx));
+        assert!(cx.debug_bounds("close-prompt").is_none());
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+
+        click(cx, "quit-now");
+        assert!(!quits(cx));
+        assert!(!log.borrow().contains(&format!("{WM_CLOSE:#x}")));
+    }
+
+    #[gpui::test]
+    fn quitting_can_close_all_clients(cx: &mut TestAppContext) {
+        let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Appeared(2));
+            wall.handle(Event::Appeared(3));
+            cx.notify();
+        });
+        ask_quit(cx);
+        wall.read_with(cx, |wall, _| {
+            assert_eq!(wall.quitting_text().1, "3 clients are still connected.");
+        });
+        log.borrow_mut().clear();
+        click(cx, "close-all-clients");
+        assert!(!quits(cx));
+        assert_eq!(*log.borrow(), names(&[WM_CLOSE, WM_CLOSE, WM_CLOSE]));
+    }
+
+    #[gpui::test]
+    fn keys_answer_whether_to_quit(cx: &mut TestAppContext) {
+        // Return cancels unless another choice is highlighted.
+        for (keys, closes) in [
+            ("escape", false),
+            ("enter", false),
+            ("space", false),
+            ("tab escape", false),
+            ("tab enter", false),
+            ("tab tab enter", true),
+            ("right right space", true),
+            ("tab left enter", false),
+            ("left enter", true),
+        ] {
+            let (wall, log, cx) = walking(cx);
+            ask_quit(cx);
+            log.borrow_mut().clear();
+            // On Linux, releasing a key is what tells the next press from a repeat.
+            let type_keys = |cx: &mut VisualTestContext, keys: &str| {
+                for key in keys.split(' ') {
+                    cx.simulate_keystrokes(key);
+                    cx.simulate_event(gpui::KeyUpEvent {
+                        keystroke: gpui::Keystroke::default(),
+                    });
+                }
+            };
+            type_keys(cx, "a ctrl-enter 1");
+            assert!(quits(cx), "{keys}");
+            type_keys(cx, keys);
+            assert!(!quits(cx), "{keys}");
+            let expected = if closes { names(&[WM_CLOSE]) } else { vec![] };
+            assert_eq!(*log.borrow(), expected, "{keys}");
+            wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+        }
+    }
+
+    #[gpui::test]
+    fn quitting_stops_asking_when_the_clients_go(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let ended: [fn() -> Event; 2] = [
+            || Event::Gone(2),
+            || Event::ClientChanged,
+        ];
+        for end in ended {
+            ask_quit(cx);
+            wall.update(cx, |wall, cx| {
+                wall.handle(Event::Appeared(2));
+                wall.handle(Event::Gone(1));
+                cx.notify();
+            });
+            assert!(quits(cx));
+            wall.update(cx, |wall, cx| {
+                wall.handle(end());
+                wall.handle(Event::Appeared(1));
+                cx.notify();
+            });
+            assert!(!quits(cx));
+        }
+    }
+
+    #[gpui::test]
+    fn the_title_bar_close_button_asks_when_clients_are_connected(cx: &mut TestAppContext) {
+        let (_wall, _, cx) = walking(cx);
+        decorate(cx);
+        click(cx, "close");
+        assert!(quits(cx));
+        click(cx, "cancel-quit");
+        assert!(!quits(cx));
+    }
+
     /// Holding the shortcut, or what answers, does nothing more in either.
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -3454,6 +3655,10 @@ mod tests {
     #[gpui::test]
     fn title_bar_closes_the_window(cx: &mut TestAppContext) {
         let (wall, log, cx) = walking(cx);
+        wall.update(cx, |wall, cx| {
+            wall.handle(Event::Gone(1));
+            cx.notify();
+        });
         drop(wall);
         decorate(cx);
         click(cx, "close");
