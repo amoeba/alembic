@@ -312,6 +312,17 @@ impl Input {
     /// Returns whether the event went to a client, so gpui shouldn't see it.
     #[cfg(target_os = "macos")]
     fn handle(&self, event: &NSEvent) -> bool {
+        // To gpui, a repeat is like any other press. So holding ⌘E would go to the wall and
+        // then straight back into a client. And pressing ⌘ while walking makes W's repeats
+        // look like ⌘W, which would close the client.
+        if event.r#type() == NSEventType::KeyDown
+            && event
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Command)
+            && event.isARepeat()
+        {
+            return true;
+        }
         let mut state = self.state.borrow_mut();
         if state.paused {
             // A held key isn't an answer.
@@ -338,9 +349,7 @@ impl Input {
                     .modifierFlags()
                     .contains(NSEventModifierFlags::Command)
                 {
-                    // Pressing ⌘ while walking makes W's repeats look like ⌘W, which
-                    // would close the client.
-                    return event.isARepeat();
+                    return false;
                 }
                 let code = event.keyCode();
                 if let Some(key) = Key::from_mac(code) {
@@ -736,6 +745,30 @@ mod tests {
 
     const NONE: NSEventModifierFlags = NSEventModifierFlags::empty();
     const COMMAND: NSEventModifierFlags = NSEventModifierFlags::Command;
+
+    impl Input {
+        /// Press ⌘E, or let it repeat. Returns whether gpui doesn't hear about it.
+        pub fn takes_command_e(&self, repeat: bool) -> bool {
+            self.handle(&press(NSEventType::KeyDown, COMMAND, repeat, "e", 14))
+        }
+    }
+
+    #[test]
+    fn shortcuts_do_not_repeat() {
+        let (input, sent) = playing();
+        let command_w = |repeat| input.handle(&key(NSEventType::KeyDown, COMMAND, repeat));
+        for pid in [Some(1), None] {
+            input.play(pid);
+            sent.borrow_mut().clear();
+            assert!(!command_w(false));
+            assert!(command_w(true));
+            // Pressing it again isn't a repeat.
+            assert!(!command_w(false));
+            assert_eq!(*sent.borrow(), []);
+        }
+        // Other keys still repeat in text fields.
+        assert!(!input.handle(&key(NSEventType::KeyDown, NONE, true)));
+    }
 
     #[test]
     fn walking_into_command_does_not_close_the_client() {
