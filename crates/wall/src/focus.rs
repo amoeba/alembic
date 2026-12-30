@@ -1,4 +1,4 @@
-//! Which client's own window has the keyboard, on Linux and Windows.
+//! Which client's own window has the keyboard.
 //!
 //! The launcher tells clients that they're inactive, and then only it can tell them
 //! otherwise: Windows, or Wine, never thought they were. So without this, a client would
@@ -8,11 +8,15 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{client_of, watch};
+#[cfg(target_os = "macos")]
+pub use macos::watch;
 #[cfg(target_os = "windows")]
 pub use windows::watch;
 

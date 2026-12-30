@@ -127,7 +127,6 @@ impl Backend {
             client: None,
             relay: None,
         }));
-        #[cfg(not(target_os = "macos"))]
         crate::focus::watch(events.clone());
         #[cfg(target_os = "linux")]
         crate::stacking::watch();

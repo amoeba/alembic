@@ -77,7 +77,7 @@ python3 crates/testclient/injection.py
 
 ## Opening without taking the keyboard
 
-`src/bin/opening.rs` stands in for how the game opens its window. It has the game's own code for that, at the same addresses, so `cork launch` can patch and start it like the game. It draws nothing. If `OPENING_LOG` is set, it prints to that file.
+`src/bin/opening.rs` stands in for how the game opens its window. It has the game's own code for that, at the same addresses, so `cork launch` can patch and start it like the game. It only draws a background. If `OPENING_LOG` is set, it prints to that file.
 
 `opening.py` uses it to check that clients opened with `cork launch --inactive` leave the keyboard alone until they're clicked. It types and clicks, so give it a display of its own. Window managers differ in what they focus, so it needs one of those too:
 
@@ -90,6 +90,13 @@ python3 crates/testclient/opening.py
 ```
 
 It can't check GNOME on Wayland, which doesn't let it type.
+
+On macOS, `opening.swift` does the same for `cork launch --inactive-on-mac`, and checks that clients don't come to the front. It needs Xcode's command line tools, and your terminal needs permission for Accessibility and Screen Recording. It uses the real mouse and keyboard, so leave those alone for a minute. It stops if another program comes to the front:
+
+```sh
+cargo xtask build -p cork -p testclient
+WINE=wine64 swift crates/testclient/opening.swift
+```
 
 ## Tests
 

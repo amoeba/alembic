@@ -94,6 +94,11 @@ enum Commands {
         /// with --background, clicking the client activates it as usual.
         #[arg(long, conflicts_with = "background")]
         inactive: bool,
+
+        /// Like --inactive, for Wine on macOS. That also has to be kept from bringing the
+        /// client to the front.
+        #[arg(long, conflicts_with_all = ["background", "inactive"])]
+        inactive_on_mac: bool,
     },
 
     /// Pass input to running clients, whether or not they're focused. See relay.rs.
@@ -144,6 +149,7 @@ fn launch_client_with_injection(
     alembic_dll: bool,
     background: bool,
     inactive: bool,
+    inactive_on_mac: bool,
 ) -> Result<()> {
     if dll_path.is_some() || alembic_dll {
         println!("Cork: Launching AC client with DLL injection");
@@ -207,6 +213,9 @@ fn launch_client_with_injection(
         }
         // Coming to the front is a nuisance, but no reason not to start.
         if background && let Err(error) = libalembic::injector::open_in_background(process) {
+            println!("Warning: {error:#}");
+        }
+        if inactive_on_mac && let Err(error) = libalembic::injector::open_inactive_on_mac(process) {
             println!("Warning: {error:#}");
         }
         if inactive {
@@ -324,6 +333,7 @@ fn launch_client_with_injection(
     _alembic_dll: bool,
     _background: bool,
     _inactive: bool,
+    _inactive_on_mac: bool,
 ) -> Result<()> {
     anyhow::bail!("Cork client launching is only supported on Windows");
 }
@@ -346,6 +356,7 @@ fn main() -> Result<()> {
             alembic_dll,
             background,
             inactive,
+            inactive_on_mac,
         } => launch_client_with_injection(
             &client,
             &hostname,
@@ -362,6 +373,7 @@ fn main() -> Result<()> {
             alembic_dll,
             background,
             inactive,
+            inactive_on_mac,
         ),
         Commands::Inject { dll, function } => inject_into_running_client(&dll, function.as_deref()),
         #[cfg(target_os = "windows")]
