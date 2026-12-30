@@ -354,6 +354,16 @@ type Running<'a> = &'a dyn Fn() -> Result<usize>;
 type Download<'a> = &'a dyn Fn(&Path) -> Result<()>;
 
 fn fix_at(place: &Place, check: Check, running: Running, download: Download) -> Result<()> {
+    fix_at_with(place, check, running, download, &|path| is_evicted(path))
+}
+
+fn fix_at_with(
+    place: &Place,
+    check: Check,
+    running: Running,
+    download: Download,
+    evicted: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
     ensure_closed(running)?;
     if let Some((section, key, value)) = check.setting() {
         download(&place.file)?;
@@ -366,8 +376,18 @@ fn fix_at(place: &Place, check: Check, running: Running, download: Download) -> 
             let link = link_out(place).context("Documents isn't a link to outside the prefix")?;
             give_own_folder(&link, running, download)
         }
-        _ if place.file.exists() => download(&place.file),
-        _ => create(&place.file),
+        Check::File => {
+            let folder = place.file.parent().context("The settings have no folder")?;
+            if evicted(folder) {
+                download(folder)?;
+            }
+            if place.file.exists() {
+                download(&place.file)
+            } else {
+                create(&place.file)
+            }
+        }
+        _ => unreachable!("settings were handled above"),
     }
 }
 
@@ -672,6 +692,28 @@ mod tests {
         let report = look_at(None, true, &|_| false);
         assert!(failed(&report).iter().all(|(_, fixable)| !fixable));
         assert!(!report.is_good());
+    }
+
+    #[test]
+    fn downloads_an_evicted_folder_before_making_settings() {
+        let prefix = Prefix::new("evicted-folder");
+        let folder = prefix.0.join("drive_c/users/ann/Documents/Asheron's Call");
+        fs::create_dir_all(&folder).unwrap();
+        let place = place(&prefix);
+        let evicted = Cell::new(true);
+        let asked = Cell::new(None);
+        let download = |path: &Path| {
+            asked.set(Some(path.to_path_buf()));
+            if path == folder {
+                evicted.set(false);
+            }
+            Ok(())
+        };
+        let is_evicted = |path: &Path| evicted.get() && path == folder;
+        fix_at_with(&place, Check::File, &none, &download, &is_evicted).unwrap();
+        assert_eq!(asked.take(), Some(folder));
+        assert!(!evicted.get());
+        assert_eq!(fs::read_to_string(&place.file).unwrap(), GOOD);
     }
 
     #[test]

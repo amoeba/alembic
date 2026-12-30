@@ -293,6 +293,7 @@ pub mod tests {
         assert!(!on(Some("ann")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn minds_neither_capitals_nor_links() {
         let prefix = Prefix::new("links");
@@ -321,10 +322,13 @@ pub mod tests {
             assert!(on(), "{key}");
         }
         // Another drive.
-        std::fs::create_dir_all(prefix.0.join("dosdevices")).unwrap();
-        std::os::unix::fs::symlink(&prefix.0, prefix.0.join("dosdevices/z:")).unwrap();
-        prefix.registry("Shell Folders", r#""Z:\\drive_c\\Mine""#);
-        assert!(on());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(prefix.0.join("dosdevices")).unwrap();
+            std::os::unix::fs::symlink(&prefix.0, prefix.0.join("dosdevices/z:")).unwrap();
+            prefix.registry("Shell Folders", r#""Z:\\drive_c\\Mine""#);
+            assert!(on());
+        }
         // What we can't follow leaves the usual place.
         for value in [
             r#"str(2):"%USERPROFILE%\\Mine""#,

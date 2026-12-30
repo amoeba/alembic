@@ -136,6 +136,7 @@ impl Config {
         if before != self.client().map(client_key) {
             self.report = None;
             self.report_for = None;
+            self.fix_problem = None;
         }
         if self.saved
             && let Err(error) = self.settings.save()
@@ -171,6 +172,7 @@ impl Config {
         if self.report_for.as_ref().is_some_and(|known| known != &key) {
             self.report = None;
             self.report_for = None;
+            self.fix_problem = None;
             cx.notify();
         }
         if self.looking {
@@ -209,7 +211,8 @@ impl Config {
         let Some(client) = self.client().cloned().filter(|_| self.fixing.is_none()) else {
             return;
         };
-        if self.report_for.as_ref() != Some(&client_key(&client)) {
+        let key = client_key(&client);
+        if self.report_for.as_ref() != Some(&key) {
             return;
         }
         self.fixing = Some(check);
@@ -223,7 +226,11 @@ impl Config {
             let fixed = fixed.await;
             let _ = this.update(cx, |config, cx| {
                 config.fixing = None;
-                config.fix_problem = fixed.err().map(|error| format!("{error:#}."));
+                config.fix_problem = if config.client().map(client_key).as_ref() == Some(&key) {
+                    fixed.err().map(|error| format!("{error:#}."))
+                } else {
+                    None
+                };
                 config.look(cx);
                 cx.notify();
             });

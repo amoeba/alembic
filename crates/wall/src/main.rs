@@ -2615,6 +2615,90 @@ mod tests {
     }
 
     #[gpui::test]
+    fn switching_clients_discards_the_old_fix_problem(cx: &mut TestAppContext) {
+        use checks::{Check, Finding, Report};
+
+        fn look(client: &ClientConfigType) -> Report {
+            Report {
+                findings: vec![Finding {
+                    check: Check::FullScreen,
+                    problem: Some("It's on.".into()),
+                    fixable: true,
+                }],
+                file: Some(client.client_path().to_path_buf()),
+                waits_for_refresh: false,
+            }
+        }
+        fn fail(_: &ClientConfigType, _: Check) -> anyhow::Result<()> {
+            anyhow::bail!("still running")
+        }
+
+        let (wall, _, cx) = walking(cx);
+        let first = wall.read_with(cx, |wall, cx| {
+            wall.config.read(cx).client().cloned().expect("a client")
+        });
+        let mut second = first.clone();
+        match &mut second {
+            ClientConfigType::Wine(client) => {
+                client.name = "Second".into();
+                client.client_path = r"C:\Second\acclient.exe".into();
+            }
+            ClientConfigType::Windows(client) => {
+                client.name = "Second".into();
+                client.client_path = r"C:\Second\acclient.exe".into();
+            }
+        }
+        let setup = |config: &mut Config, client: &ClientConfigType, cx: &mut Context<Config>| {
+            config.use_client(client.clone(), cx);
+            config.look(cx);
+        };
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.sources.look = look;
+                config.sources.fix = fail;
+                setup(config, &first, cx);
+            });
+        });
+        cx.run_until_parked();
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.fix(Check::FullScreen, cx);
+            });
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, cx| {
+            assert_eq!(
+                wall.config.read(cx).fix_problem.as_deref(),
+                Some("still running.")
+            );
+        });
+
+        // Switching clients clears the old error, including one that finishes later.
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                setup(config, &second, cx);
+                assert_eq!(config.fix_problem, None);
+            });
+        });
+        cx.run_until_parked();
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.fix(Check::FullScreen, cx);
+                setup(config, &first, cx);
+            });
+        });
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, cx| {
+            let config = wall.config.read(cx);
+            assert_eq!(config.fix_problem, None);
+            assert_eq!(
+                config.report.as_ref().and_then(|r| r.file.as_deref()),
+                Some(first.client_path())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn settings_choose_the_graphics(cx: &mut TestAppContext) {
         use graphics::Graphics;
 
