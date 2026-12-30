@@ -10,6 +10,7 @@ use libalembic::community::CommunityServer;
 use libalembic::scanner::{Discovery, Found};
 use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInfo};
 
+use crate::checks::{Check, Report};
 use crate::graphics::Graphics;
 use crate::map::MapData;
 use crate::profile::{Identities, Profile};
@@ -24,6 +25,9 @@ pub struct Sources {
     /// Whether we're allowed to record the screen, and asking to be.
     pub can_record: fn() -> bool,
     pub ask_to_record: fn(),
+    /// Check the game's settings, and put one thing in them right. Both can be slow.
+    pub look: fn(&ClientConfigType) -> Report,
+    pub fix: fn(&ClientConfigType, Check) -> Result<()>,
     /// Open the files of a game client that maps are drawn from. Also slow.
     pub map: fn(&ClientConfigType) -> Result<Box<dyn MapData>>,
 }
@@ -41,6 +45,14 @@ pub struct Config {
     pub profile: Profile,
     /// Why the last change wasn't saved.
     pub error: Option<String>,
+    /// How the game's settings are, for the client in use. None until they've been checked.
+    pub report: Option<Report>,
+    /// Whether they're being checked, and whether to do that again after that.
+    looking: bool,
+    look_again: bool,
+    /// What's being put right in them, and why the last one wasn't.
+    pub fixing: Option<Check>,
+    pub fix_problem: Option<String>,
 }
 
 struct Shared(Entity<Config>);
@@ -70,6 +82,11 @@ impl Config {
             graphics: Graphics::default(),
             profile: Profile::new(identities),
             error: None,
+            report: None,
+            looking: false,
+            look_again: false,
+            fixing: None,
+            fix_problem: None,
         }
     }
 
@@ -119,6 +136,64 @@ impl Config {
         let selected = self.settings.get_selected_client();
         let mut clients = selected.into_iter().chain(&self.settings.clients);
         clients.find(|client| client.runs_here())
+    }
+
+    /// Check the game's settings, in the background. The game writes them itself, so this is
+    /// called whenever it may have.
+    pub fn look(&mut self, cx: &mut Context<Self>) {
+        if self.looking {
+            self.look_again = true;
+            return;
+        }
+        let Some(client) = self.client().cloned() else {
+            if self.report.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        self.looking = true;
+        let look = self.sources.look;
+        let report = cx.background_executor().spawn(async move { look(&client) });
+        cx.spawn(async move |this, cx| {
+            let report = report.await;
+            let _ = this.update(cx, |config, cx| {
+                config.looking = false;
+                if std::mem::take(&mut config.look_again) {
+                    // It could have been for another client.
+                    return config.look(cx);
+                }
+                // Everyone hears about it, so only if there's news.
+                if config.report.as_ref() != Some(&report) {
+                    config.report = Some(report);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Put one thing right in the game's settings, in the background.
+    pub fn fix(&mut self, check: Check, cx: &mut Context<Self>) {
+        let Some(client) = self.client().cloned().filter(|_| self.fixing.is_none()) else {
+            return;
+        };
+        self.fixing = Some(check);
+        self.fix_problem = None;
+        cx.notify();
+        let fix = self.sources.fix;
+        let fixed = cx
+            .background_executor()
+            .spawn(async move { fix(&client, check) });
+        cx.spawn(async move |this, cx| {
+            let fixed = fixed.await;
+            let _ = this.update(cx, |config, cx| {
+                config.fixing = None;
+                config.fix_problem = fixed.err().map(|error| format!("{error:#}."));
+                config.look(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn use_client(&mut self, client: ClientConfigType, cx: &mut Context<Self>) {

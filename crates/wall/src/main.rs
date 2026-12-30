@@ -9,6 +9,7 @@ mod backend;
 #[cfg(all(feature = "bench", target_os = "linux"))]
 mod bench;
 mod capture;
+mod checks;
 mod close_prompt;
 mod config;
 mod context_menu;
@@ -25,6 +26,7 @@ mod menu;
 mod message;
 mod pages;
 mod platform;
+mod preferences;
 mod profile;
 #[cfg(target_os = "linux")]
 mod prompt;
@@ -40,8 +42,6 @@ mod text_field;
 mod titlebar;
 mod ui;
 mod update;
-#[cfg(target_os = "linux")]
-mod vsync;
 mod wine;
 mod wizard;
 
@@ -84,6 +84,11 @@ use wine::RelayStatus;
 use wizard::Wizard;
 
 const STATUS_BAR: f32 = 28.0;
+
+/// What to say if the game waits for the display's refresh. It has to fit in two lines of the
+/// status bar.
+const REFRESH_WARNING: &str = "Clients behind other windows nearly stop. Turn off SyncToRefresh \
+    (game options or UserPreferences.ini) and restart them";
 const SIDEBAR: f32 = 320.0;
 const GAP: f32 = 12.0;
 const LABEL: f32 = 24.0;
@@ -382,8 +387,9 @@ struct Wall {
     /// What to put right, if anything. It gives way to errors.
     warning: Option<&'static str>,
     /// The game client in use, whose settings are checked for that.
-    #[cfg(target_os = "linux")]
-    game: Option<libalembic::settings::ClientConfigType>,
+    game: Option<ClientConfigType>,
+    /// Whether to check them, once this is drawn.
+    look_at_game: bool,
     /// What last went wrong with the player's identity. It has been shown as `error`.
     profile_problem: Option<SharedString>,
     focus: FocusHandle,
@@ -564,8 +570,8 @@ impl Wall {
             error: None,
             cant_show: None,
             warning: None,
-            #[cfg(target_os = "linux")]
             game: None,
+            look_at_game: false,
             profile_problem: None,
             focus,
             log: std::env::var_os("WALL_LOG").is_some(),
@@ -611,24 +617,22 @@ impl Wall {
         }
         self.view.choose_graphics(config.graphics);
         (self.configure)(config.client());
-        #[cfg(target_os = "linux")]
-        {
+        self.warning = warning(config.report.as_ref());
+        // Not whenever the config changes, as the report is part of it.
+        let command = |client: &ClientConfigType| {
+            (client.client_path().to_path_buf(), client.launch_command().cloned())
+        };
+        if self.game.as_ref().map(command) != config.client().map(command) {
             self.game = config.client().cloned();
+            self.check_settings();
         }
-        self.check_settings();
         cx.notify();
     }
 
     /// Look for what to warn about in the game's settings. The game writes them itself, so
-    /// this is called whenever it may have.
+    /// this is called whenever it may have, and before launching it.
     fn check_settings(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            use libalembic::settings::ClientConfigType;
-
-            let on = matches!(&self.game, Some(ClientConfigType::Wine(game)) if vsync::is_on(game));
-            self.warning = on.then_some(vsync::WARNING);
-        }
+        self.look_at_game = true;
     }
 
     fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1098,6 +1102,7 @@ impl Wall {
                 self.error = Some(error.into());
             }
         }
+        self.check_settings();
         (self.launch)(accounts, options);
     }
 
@@ -1363,11 +1368,19 @@ impl Wall {
             )
             .children(
                 self.shown_error()
-                    .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error))
+                    .map(|error| {
+                        let error = div().text_color(rgb(0xff7b72)).truncate().child(error);
+                        error.into_any_element()
+                    })
                     .or_else(|| {
                         self.warning.map(|warning| {
                             div()
+                                .id("warning")
                                 .debug_selector(|| "warning".into())
+                                .cursor_pointer()
+                                .on_click(|_, _, cx| {
+                                    settings::open_at(Some(setup::Pane::Game), cx);
+                                })
                                 .text_color(rgb(ui::WARNING))
                                 // All of it has to show, to say what to do.
                                 .min_w_0()
@@ -1375,6 +1388,7 @@ impl Wall {
                                 .line_height(px(13.0))
                                 .line_clamp(2)
                                 .child(warning)
+                                .into_any_element()
                         })
                     }),
             )
@@ -1400,6 +1414,9 @@ impl Wall {
 impl Render for Wall {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.redraws.drawn();
+        if std::mem::take(&mut self.look_at_game) {
+            self.config.update(cx, |config, cx| config.look(cx));
+        }
         if self.log {
             eprintln!("render {} clients", self.open_clients().count());
         }
@@ -1638,6 +1655,16 @@ impl Render for Wall {
     }
 }
 
+/// What to say about the game's settings, if anything. On Linux, the first thing is what
+/// makes clients look frozen.
+fn warning(report: Option<&checks::Report>) -> Option<&'static str> {
+    let report = report?;
+    if cfg!(target_os = "linux") && report.waits_for_refresh {
+        return Some(REFRESH_WARNING);
+    }
+    report.warning()
+}
+
 fn sources() -> Sources {
     Sources {
         discover: scanner::discover,
@@ -1645,6 +1672,8 @@ fn sources() -> Sources {
         community: || community::parse(&http::get(community::URL)?),
         can_record: platform::can_record,
         ask_to_record: platform::ask_to_record,
+        look: checks::look,
+        fix: checks::fix,
         map: map::open,
     }
 }
@@ -2388,11 +2417,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn warns_while_the_game_waits_for_the_display(cx: &mut TestAppContext) {
-        use libalembic::settings::ClientConfigType;
-
-        let prefix = vsync::tests::Prefix::new("wall");
+        let prefix = preferences::tests::Prefix::new("wall");
         let write = |value: &str| {
-            let text = format!("[Display]\nSyncToRefresh={value}\n");
+            let text = format!(
+                "[Net]\nComputeUniquePort=True\n[Display]\nFullScreen=False\nSyncToRefresh={value}\n"
+            );
             prefix.preferences("drive_c/users/steamuser/Documents", &text);
         };
         write("True");
@@ -2407,6 +2436,7 @@ mod tests {
                 let env = &mut client.launch_command.env;
                 env.insert("WINEPREFIX".into(), folder.clone());
                 env.insert("USER".into(), "nobody".into());
+                config.sources.look = checks::look;
                 config.use_client(ClientConfigType::Wine(client), cx);
             });
         });
@@ -2435,6 +2465,75 @@ mod tests {
             wall.update(cx, |wall, _| wall.handle(event));
             assert_eq!(warns(cx), value == "True");
         }
+    }
+
+    #[gpui::test]
+    fn warns_about_the_games_settings_and_fixes_them(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+        use checks::{Check, Finding, Report};
+
+        /// 0 is bad and can't be fixed yet, 1 is bad, and 2 is good.
+        static STATE: AtomicU8 = AtomicU8::new(2);
+        let (wall, _, cx) = walking(cx);
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, _| {
+                config.sources.look = |_| Report {
+                    findings: vec![Finding {
+                        check: Check::FullScreen,
+                        problem: (STATE.load(Relaxed) < 2).then(|| "It's on.".into()),
+                        fixable: STATE.load(Relaxed) < 2,
+                    }],
+                    ..Report::default()
+                };
+                config.sources.fix = |_, check| {
+                    assert_eq!(check, Check::FullScreen);
+                    anyhow::ensure!(STATE.load(Relaxed) == 1, "a client is running");
+                    STATE.store(2, Relaxed);
+                    Ok(())
+                };
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("warning").is_none());
+
+        // Launching checks again, but launches anyway.
+        STATE.store(0, Relaxed);
+        wall.update(cx, |wall, cx| {
+            wall.error = None;
+            wall.launch_accounts(vec![5], LaunchOptions::default());
+            assert!(wall.may_have_client(5));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("warning").is_some());
+
+        click(cx, "warning");
+        let window = settings_window(cx).expect("Settings didn't open");
+        let mut settings = VisualTestContext::from_window(window.into(), cx);
+        click(&mut settings, "fix-0");
+        let problem = |cx: &mut VisualTestContext| {
+            wall.read_with(cx, |wall, cx| wall.config.read(cx).fix_problem.clone())
+        };
+        assert_eq!(problem(cx).as_deref(), Some("a client is running."));
+        assert!(cx.debug_bounds("warning").is_some());
+        STATE.store(1, Relaxed);
+        click(&mut settings, "fix-0");
+        assert_eq!(problem(cx), None);
+        assert!(settings.debug_bounds("fix-0").is_none());
+        assert!(cx.debug_bounds("warning").is_none());
+
+        // There's nothing to click while clients are running.
+        STATE.store(1, Relaxed);
+        wall.update(cx, |wall, cx| {
+            wall.config.update(cx, |config, cx| {
+                config.running = 1;
+                config.look(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(settings.debug_bounds("check-0").is_some());
+        assert!(settings.debug_bounds("fix-0").is_none());
     }
 
     #[gpui::test]

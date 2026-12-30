@@ -44,7 +44,7 @@ What each client you launch prints, and when its output ends, is logged to `wall
 
 ### Setting up
 
-The wizard goes through the game client, permission to record the screen on macOS, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…** on macOS, or change the same things in **Settings**. That's in the **Alembic** menu on macOS. On Linux, click the gear in the title bar, or in the status bar if your desktop draws the title bar or you're in fullscreen. On Windows, it's in the status bar.
+The wizard goes through the game client, [the game's settings](#the-games-settings), permission to record the screen on macOS, servers and accounts. **Skip Setup** leaves at any step. Either way, `is_configured` is set in Alembic's `state.json`, so that neither launcher's wizard opens again by itself. Open it again with **Alembic → Setup Assistant…** on macOS, or change the same things in **Settings**. That's in the **Alembic** menu on macOS. On Linux, click the gear in the title bar, or in the status bar if your desktop draws the title bar or you're in fullscreen. On Windows, it's in the status bar.
 
 It looks for `acclient.exe` in:
 
@@ -56,6 +56,21 @@ It looks for `acclient.exe` in:
 On Windows, it looks in the usual folders on `C:`. If it misses yours, choose the client's folder.
 
 In each prefix it picks the final (2016) client over older copies, and it uses the Wine that the prefix belongs to. If it still misses yours, choose the prefix, its app, or `acclient.exe` yourself. This is in `libalembic/src/scanner`, and the desktop app and `alembic` command use it too.
+
+### The game's settings
+
+**Settings → Game Settings**, and the wizard, check the settings file that the game uses, which is usually `Documents\Asheron's Call\UserPreferences.ini`:
+
+- **Settings aren't in iCloud** (macOS only). Wine makes a prefix's Documents a link to yours. If iCloud syncs that, macOS can remove the game's settings from this Mac to save space. The game then starts without them, in full screen.
+- **Settings can be read.** There's a file, and it's on this computer.
+- **Full screen is off:** `FullScreen=False` under `[Display]`.
+- **Each client uses its own port:** `ComputeUniquePort=True` under `[Net]`, for running several.
+
+A setting that isn't in the file counts as wrong. They're checked again whenever a client is launched, opens or closes, and when you come back to the launcher. If something's wrong, the status bar says so, but clients still launch. Click it to open the checks.
+
+Nothing is changed until you click **Fix**. That needs every client that uses the same settings to be closed, even one you started elsewhere, because the game can save its own copy over them. For iCloud, **Fix** replaces the prefix's link with a folder of its own, and copies `Asheron's Call` into it. Your own Documents folder isn't changed, but other programs in that prefix no longer see it. To link it again, use **Desktop Integration** in `winecfg`.
+
+macOS may ask whether Alembic can use your Documents folder. If you don't allow it, the settings can't be checked.
 
 ### The client list
 
@@ -196,6 +211,6 @@ The maps are drawn from `client_cell_1.dat` and `client_portal.dat`, in the fold
 
 On Windows, capturing needs a GPU with Direct3D 12. Without a real GPU, as in most virtual machines, the launcher runs but says that it can't show clients: gpui and wgpu each pick a different one of Windows' two software GPUs.
 
-Client windows have to stay open behind the launcher. Minimizing one stops its picture. The game also has to run in a window, not full screen, which is how it starts the first time: set `FullScreen=False` under `[Display]` in `Documents\Asheron's Call\UserPreferences.ini`.
+Client windows have to stay open behind the launcher. Minimizing one stops its picture. The game also has to run in a window, not full screen, which is how it starts the first time. [Game Settings](#the-games-settings) can change that.
 
-On Linux, also turn off `SyncToRefresh`, in the game's options or with `SyncToRefresh=False` in that file, and restart the client. With it on, Xwayland slows a client that other windows cover to about a frame a second, so its tile looks frozen. The status bar warns while it's on, unless it has an error to show.
+On Linux, also turn off `SyncToRefresh`, in the game's options or with `SyncToRefresh=False` in `UserPreferences.ini`, and restart the client. With it on, Xwayland slows a client that other windows cover to about a frame a second, so its tile looks frozen. The status bar warns while it's on, unless it has an error to show.

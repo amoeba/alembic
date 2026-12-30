@@ -197,8 +197,8 @@ mod tests {
         let config = init(false, cx);
         let window = open(cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        // macOS has another pane before this one.
-        click(cx, if cfg!(target_os = "macos") { "pane-2" } else { "pane-1" });
+        // macOS has one more pane before this one.
+        click(cx, if cfg!(target_os = "macos") { "pane-3" } else { "pane-2" });
         click(cx, "server-name");
         cx.simulate_input("Mine");
         cx.simulate_keystrokes("tab");
@@ -224,7 +224,7 @@ mod tests {
         };
         let window = open(cx);
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        click(cx, "pane-2");
+        click(cx, "pane-3");
         let before = count(cx);
         click(cx, "remove-0");
         assert!(cx.debug_bounds("answer-Remove").is_some());

@@ -6,7 +6,7 @@
 //! client into a `CVPixelBuffer`. Linux and Windows just announce a handful of
 //! clients so the wall shows blank tiles.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use libalembic::settings::{Account, AlembicSettings, ClientConfigType, ServerInf
 
 use crate::{Event, profile};
 use crate::backend::{Inject, ShowPart, TypeLine};
+use crate::checks::{self, Check, Finding};
 use crate::config::{Config, Sources};
 
 /// The account that never launches.
@@ -27,6 +28,9 @@ pub(crate) const BROKEN: &str = "Broken account";
 pub mod places;
 
 static CAN_RECORD: AtomicBool = AtomicBool::new(false);
+
+/// Which checks of the game's settings pass, as bits. They all do in tests.
+static FIXED: AtomicU8 = AtomicU8::new(if cfg!(test) { u8::MAX } else { 0 });
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -140,6 +144,22 @@ pub fn config_with(configured: bool, real: Option<&ClientConfigType>) -> Config 
         },
         can_record: || CAN_RECORD.load(Ordering::Relaxed),
         ask_to_record: || CAN_RECORD.store(true, Ordering::Relaxed),
+        look: |_| {
+            let fixed = FIXED.load(Ordering::Relaxed);
+            let checks = [Check::Folder, Check::File, Check::FullScreen, Check::Ports];
+            let bad = |check| fixed & 1 << check as u8 == 0;
+            let findings = checks.map(|check| Finding {
+                check,
+                problem: bad(check).then(|| "A pretend problem, which Fix pretends to fix.".into()),
+                fixable: bad(check),
+            });
+            checks::Report { findings: findings.into(), ..checks::Report::default() }
+        },
+        fix: |_, check| {
+            std::thread::sleep(Duration::from_secs(1));
+            FIXED.fetch_or(1 << check as u8, Ordering::Relaxed);
+            Ok(())
+        },
         map: places::open,
     };
     Config::unsaved(settings, sources, Arc::new(profile::Fake::default()))
