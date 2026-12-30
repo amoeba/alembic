@@ -134,6 +134,8 @@ On macOS, these and the usual shortcuts are in the menu bar. While you play, the
 
 Closing a client, with the shortcut or its menu, asks first. Until you answer, the game gets no input. `Tab` moves between the buttons, `Return` presses the one that's highlighted, which is **Cancel** at first, and `Escape` cancels.
 
+Quitting while clients are connected asks too: **Quit Now** leaves them running, **Close All Clients** asks every client to close and then quits, and **Cancel** stays. It uses the same keys as closing a client.
+
 On X11, unlike Wayland, mouse look stops at the edge of the screen.
 
 **Alembic → Check for Updates…** compares this version with the releases on GitHub, betas included. It only checks when you ask.

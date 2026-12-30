@@ -314,8 +314,8 @@ impl Wall {
 
     /// Opens Settings, which macOS has in the menu bar instead.
     pub fn settings_button(&self) -> Option<impl IntoElement + use<>> {
-        // The close prompt doesn't cover the title bar.
-        let asking = self.closing.is_some();
+        // The prompts don't cover the title bar.
+        let asking = self.asking();
         cfg!(not(target_os = "macos")).then(|| {
             control("settings")
                 .size(px(24.0))
@@ -340,6 +340,11 @@ pub trait Framed: Sized + 'static {
     /// What the title bar has on each side, besides the window's buttons.
     fn controls(&self, _: &mut Context<Self>) -> [Option<AnyElement>; 2] {
         [None, None]
+    }
+
+    /// Close the window, as its close button does.
+    fn close(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        window.remove_window();
     }
 
     /// Put the window's frame around its content, if that's up to us.
@@ -405,34 +410,34 @@ pub trait Framed: Sized + 'static {
         let layout = cx.button_layout().unwrap_or(BUTTONS);
         let can = window.window_controls();
         let maximized = window.is_maximized();
-        let buttons = |side: [Option<WindowButton>; 3]| {
-            let shown = side
-                .into_iter()
+        let buttons = |side: [Option<WindowButton>; 3], cx: &mut Context<Self>| {
+            side.into_iter()
                 .flatten()
                 .filter(move |button| match button {
                     WindowButton::Minimize => can.minimize,
                     WindowButton::Maximize => can.maximize,
                     WindowButton::Close => true,
-                });
-            shown.map(move |button| {
-                let shape = match button {
-                    WindowButton::Minimize => Icon::Minimize,
-                    WindowButton::Maximize if maximized => Icon::Restore,
-                    WindowButton::Maximize => Icon::Maximize,
-                    WindowButton::Close => Icon::Close,
-                };
-                control(button.id())
-                    .size(px(24.0))
-                    .rounded_full()
-                    .bg(rgb(HOVER))
-                    .hover(|button| button.bg(rgb(BORDER)))
-                    .child(icon(shape, TEXT))
-                    .on_click(move |_, window, _| match button {
-                        WindowButton::Minimize => window.minimize_window(),
-                        WindowButton::Maximize => window.zoom_window(),
-                        WindowButton::Close => window.remove_window(),
-                    })
-            })
+                })
+                .map(|button| {
+                    let shape = match button {
+                        WindowButton::Minimize => Icon::Minimize,
+                        WindowButton::Maximize if maximized => Icon::Restore,
+                        WindowButton::Maximize => Icon::Maximize,
+                        WindowButton::Close => Icon::Close,
+                    };
+                    control(button.id())
+                        .size(px(24.0))
+                        .rounded_full()
+                        .bg(rgb(HOVER))
+                        .hover(|button| button.bg(rgb(BORDER)))
+                        .child(icon(shape, TEXT))
+                        .on_click(cx.listener(move |view, _, window, cx| match button {
+                            WindowButton::Minimize => window.minimize_window(),
+                            WindowButton::Maximize => window.zoom_window(),
+                            WindowButton::Close => view.close(window, cx),
+                        }))
+                })
+                .collect::<Vec<_>>()
         };
         // Equal sides keep the title centred.
         let side = || div().flex().flex_1().items_center().gap_2();
@@ -460,7 +465,7 @@ pub trait Framed: Sized + 'static {
             })
             .child(
                 side()
-                    .children(buttons(layout.left))
+                    .children(buttons(layout.left, cx))
                     .children(left),
             )
             .child(div().flex_none().child(Self::TITLE))
@@ -468,7 +473,7 @@ pub trait Framed: Sized + 'static {
                 side()
                     .justify_end()
                     .children(right)
-                    .children(buttons(layout.right)),
+                    .children(buttons(layout.right, cx)),
             )
     }
 }
@@ -478,6 +483,10 @@ impl Framed for Wall {
 
     fn grabbed(&mut self) -> &mut bool {
         &mut self.grabbed
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit(window, cx);
     }
 
     fn controls(&self, cx: &mut Context<Self>) -> [Option<AnyElement>; 2] {
