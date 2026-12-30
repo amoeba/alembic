@@ -173,9 +173,12 @@ cargo xtask build
 
 # Run the desktop app
 cargo run --bin desktop
+
+# Or build and run wall, the gpui launcher, with the cork and dll it needs
+cargo xtask wall
 ```
 
-Add `--release` for release builds, or `-p <package>` to build only `cork`, `dll`, `desktop`, `cli` or `testclient`.
+Add `--release` for release builds, or `-p <package>` to build only `cork`, `dll`, `desktop`, `cli`, `testclient` or `wall`. `-p wall` builds cork and dll too. Without `-p`, wall isn't built: on macOS and Windows, its program would replace the CLI's, as their names differ only in case.
 
 `cargo xtask dist` makes release builds of everything in a release, wall included, and puts them in `target/dist`.
 

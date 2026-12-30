@@ -36,7 +36,7 @@ pub fn dist(dir: Option<PathBuf>) -> Result<()> {
     // matter there. So it's built once that has been copied, and gets another name.
     if cfg!(unix) {
         println!("Building wall...");
-        run(&mut wall::cargo_build(&target_dir))?;
+        run(wall::cargo_build(true, Some(&target_dir)).arg("--locked"))?;
         install_file(&native.join(wall::NAME), &dir.join("alembic-wall"))?;
     }
 
