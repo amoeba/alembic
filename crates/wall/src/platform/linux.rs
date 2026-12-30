@@ -29,6 +29,20 @@ pub fn title_bar_height() -> f64 {
     0.0
 }
 
+/// The window icon that X11 shows for our windows.
+pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<image::RgbaImage>>> =
+        std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        Some(std::sync::Arc::new(
+            image::load_from_memory(include_bytes!("../../assets/appicon.png"))
+                .ok()?
+                .into_rgba8(),
+        ))
+    })
+    .clone()
+}
+
 /// Screen capture needs no special permission on Linux.
 pub fn can_record() -> bool {
     true
