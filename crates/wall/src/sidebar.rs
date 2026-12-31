@@ -289,6 +289,45 @@ pub fn natural_key(name: &str) -> (Vec<(u128, String)>, &str) {
 }
 
 impl Wall {
+    /// Write this client's player list to the player's PDS, in the background. The repo is
+    /// the durable copy of what's on each account, encrypted; the local state is for play.
+    pub(crate) fn sync_pds(&mut self, pid: u32) {
+        // Tests never touch a real PDS.
+        if cfg!(test) || self.demo_mode || !identity::pds::Pds::is_linked() {
+            return;
+        }
+        let Some(client) = self.clients.get(&pid) else { return };
+        let Some(account_key) = client.account.clone() else { return };
+        let Some(i) = (0..self.accounts.len())
+            .find(|&i| self.is_account(&account_key, i))
+        else {
+            return;
+        };
+        let Some(state) = client.state.clone() else { return };
+        let account = self.accounts[i].clone();
+        let Some(server) = self.servers.get(account.server_index).cloned() else { return };
+        let characters = state
+            .characters
+            .iter()
+            .map(|character| identity::pds::CharacterState {
+                id: character.id,
+                name: character.name.clone(),
+                deleting: character.deleting,
+            })
+            .collect();
+        let record = identity::pds::AccountState {
+            server: server.name.clone(),
+            account: account.username.clone(),
+            characters,
+        };
+        std::thread::spawn(move || {
+            let Some(mut pds) = identity::pds::Pds::load() else { return };
+            if let Err(error) = pds.write_account(&record) {
+                eprintln!("Couldn't write account state to the PDS: {error:#}");
+            }
+        });
+    }
+
     fn entries(&self) -> Vec<Entry> {
         let running = |pid: u32, client: &Client, account: Option<usize>| Entry {
             pid: Some(pid),

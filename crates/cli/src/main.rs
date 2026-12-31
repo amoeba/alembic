@@ -118,6 +118,18 @@ enum IdentityCommands {
     /// List the accounts that you created on this computer
     List,
 
+    /// Connect to a PDS, so the account state is written there encrypted as it changes
+    Pds {
+        /// The PDS, such as https://pds.example.org
+        url: String,
+    },
+
+    /// Forget the PDS connection. The encrypted records stay on the PDS
+    PdsForget,
+
+    /// Rebuild the accounts from the PDS, such as after losing the local record
+    Recover,
+
     /// Sign out. Your accounts stay yours
     Logout,
 }
@@ -608,6 +620,9 @@ fn main() -> anyhow::Result<()> {
             IdentityCommands::Login(args) => commands::identity::login(args),
             IdentityCommands::Create { server, name } => commands::identity::create(&server, &name),
             IdentityCommands::List => commands::identity::list(),
+            IdentityCommands::Pds { url } => commands::identity::pds(&url),
+            IdentityCommands::PdsForget => commands::identity::pds_forget(),
+            IdentityCommands::Recover => commands::identity::recover(),
             IdentityCommands::Logout => commands::identity::log_out(),
         },
         Commands::Inject => commands::inject::inject(),

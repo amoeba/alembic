@@ -35,6 +35,57 @@ Alembic keeps your login in `identity.json` in its state folder, which is `~/.lo
 macOS and Linux, and `%LOCALAPPDATA%\Alembic` on Windows. Whoever has that file can play as you, so don't
 share it.
 
+## Keeping account state on your PDS
+
+`identity.json` is the whole local record of which accounts you have. Lose it and the accounts are
+forgotten from Alembic's side, though they still exist on the servers. To keep a durable copy,
+Alembic can write that state to your PDS, encrypted:
+
+```bash
+alembic account pds https://pds.example.org   # ask for an app password from the PDS
+```
+
+That prompts for your identifier and an [app password](https://bsky.app/settings/app-passwords)
+for the PDS. Once connected, every time Alembic learns the player list for an account (a game
+client sends it over the relay), the record for that account is written to your PDS:
+
+```
+net.treestats.alembic.accountState
+{
+  "$type": "net.treestats.alembic.accountState",
+  "updated": 1750000000,
+  "data": "base64url-unpadded ChaCha20-Poly1305 of JSON: {server, account, characters: [{id, name, deleting}]}"
+}
+```
+
+The record is opaque to anyone else: the key is derived from your app password with HKDF, and
+the shell only says when it was written. It is never sent anywhere else, and the state stays on
+this computer too. The write runs continuously in the background, and each account is written
+under the same record key (derived from the server name and account name), so repeated writes
+overwrite one record per account rather than piling up.
+
+Recover after losing the file with `alembic account recover`. It reads your PDS, and adds the
+accounts that it finds. This doesn't contact the servers, so it confirms the local list, not
+server existence: if an account is gone on the server, you'll hear so the first time you play.
+
+`alembic account pds-forget` drops the connection. The records stay on your PDS.
+
+**Note — what "private" means here.** A record in your PDS is in your repository, so it is only
+readable by you when you connect, in the sense that you are the only one with the key. The
+containers that hold records are not access-controlled per-record in the AT Protocol: anybody
+who can read your repository can read the record, but not decrypt it. A truly private record
+would need a per-record ACL, which is not part of the protocol today.
+
+**Why the client writes, and not the game server.** The alternative is for the game server to
+record this, since it is the one that holds the player list. That doesn't work well for
+sites like treestats where the server is just the game: adding PDS handling there would mean
+the server keeps a long-lived app password or OAuth grant for each account owner, which it
+would have to store and refresh, and the clients would not need to know anything. The client
+already knows everything — the identity, the account list and the current player list are all
+here — so the durable copy is written at the point where the state is known, and the server
+stays a game server. The trade-off is that the write runs on the client, so it only keeps the
+record current while game clients are running here.
+
 Other people who use the computer can see the ticket while the client runs, but it only works
 once.
 

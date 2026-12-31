@@ -12,6 +12,8 @@ license.workspace = true
 anyhow = { workspace = true }
 asheron-rs = "0.5.0"
 base64ct = { version = "1.8", features = ["alloc"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
 libalembic = { path = "../libalembic" }
 rand = { workspace = true }
 serde = { version = "1.0.217", features = ["derive"] }
