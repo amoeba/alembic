@@ -758,6 +758,7 @@ impl Wall {
                     self.forget_teller(pid);
                 }
                 self.client(pid).state = Some(state);
+                self.sync_pds(pid);
             }
             Event::Report(pid, Report::Status(status)) => {
                 if status.is_none() {

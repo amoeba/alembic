@@ -3,10 +3,11 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 
-use anyhow::{Error, Result};
+use anyhow::{Context, Error, Result};
 use clap::Args;
 use identity::sign_in::{DEFAULT_SITE, SignIn};
 use identity::{Identity, SignedOut};
+use identity::pds;
 
 #[derive(Args)]
 pub struct LoginArgs {
@@ -107,6 +108,102 @@ pub fn list() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The OAuth/PDS side of the identity.
+///
+/// 1. Discover the Authorization Server for the player's DID.
+/// 2. Start an authorization flow: PKCE, PAR, and a browser URL.
+/// 3. The user signs in in the browser and the browser lands back here.
+/// 4. We check the callback, do the token exchange, and save the session.
+pub fn pds(url: Option<&str>) -> Result<()> {
+    let identity = Identity::load()?;
+    let signed_in = identity.signed_in().map_err(hint)?;
+    let do_identify = signed_in.did.clone();
+    let handle = signed_in.name().to_string();
+    let (auth_server, pds_url) = pds::discover(&do_identify, url)
+        .map_err(|e| e.context("To sign in here, run 'alembic account login' first"))?;
+    let begin = pds::begin_flow(&pds_url, &do_identify, &handle)
+        .with_context(|| format!("Starting the PDS flow: {auth_server}"))?;
+    // Best effort: if the browser doesn't open, the address is printed.
+    let _ = pds::open_browser(&begin.authorization_url);
+    println!("Sign in in your browser. If it didn't open, go to:\n{}\n", begin.authorization_url);
+    println!("When the sign-in page says you're done, paste the address of this page here:");
+    let line = read_line()?;
+    let pds = pds::finish_flow(begin, line.trim())?;
+    println!(
+        "Account state will now live on the PDS. Records for it will be written as the player plays:\n{} ({})",
+        pds.handle(),
+        pds.did()
+    );
+    Ok(())
+}
+
+pub fn pds_forget() -> Result<()> {
+    if !pds::Pds::is_linked() {
+        println!("No PDS is linked.");
+        return Ok(());
+    }
+    pds::Pds::forget()?;
+    println!("Forgotten. The records stay on your PDS; they'll be stale from now on.");
+    Ok(())
+}
+
+/// Bring back accounts the PDS remembered.
+pub fn recover() -> Result<()> {
+    let mut pds = pds::Pds::load()
+        .ok_or_else(|| Error::msg("No PDS is linked. Use 'alembic account pds' first"))?;
+    let states = pds.read_all()?;
+    if states.is_empty() {
+        println!("Your PDS has no account state to recover.");
+        return Ok(());
+    }
+    let did = pds.did().to_string();
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    let mut records: Vec<(String, String)> = Vec::new();
+    for state in &states {
+        records.push((state.server.clone(), state.account.clone()));
+    }
+    Identity::change(|identity| {
+        for (server, account) in &records {
+            let as_known = identity.accounts().any(|it| {
+                it.server == *server && it.account == *account
+            });
+            if as_known {
+                skipped += 1;
+                continue;
+            }
+            if identity.recover(&did, server, account) {
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+    })?;
+    if added == 0 && skipped == 0 {
+        println!("Nothing to recover.");
+    } else {
+        println!("Restored {added} account(s) from the PDS.");
+        if skipped > 0 {
+            println!("{skipped} account(s) were already here.");
+        }
+    }
+    let identity = Identity::load()?;
+    let signed_in = identity.signed_in().map_err(hint)?;
+    if signed_in.did != did {
+        println!(
+            "Warning: you're signed in as {}, but the PDS records belong to the DID {did}.              Those accounts may want a fresh sign-in.",
+            signed_in.name()
+        );
+    }
+    Ok(())
+}
+
+fn read_line() -> Result<String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line)
 }
 
 pub fn log_out() -> Result<()> {
