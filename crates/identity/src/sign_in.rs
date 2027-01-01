@@ -27,7 +27,7 @@ const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// How long a browser can take to send its request. Some open connections that they don't use.
 const REQUEST_TIME: Duration = Duration::from_secs(2);
 
-pub const DEFAULT_SITE: &str = "https://ac.treestats.net";
+pub const DEFAULT_SITE: &str = "https://zefir.treestats.net";
 
 /// What the website gives us.
 #[derive(Debug, Deserialize)]

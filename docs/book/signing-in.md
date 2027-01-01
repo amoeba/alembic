@@ -28,7 +28,7 @@ client that's selected there, with its DLL.
   another computer". The website then shows a short code to type into the terminal. With
   `--no-browser`, Alembic doesn't open a browser itself, and the box is already ticked. Never give
   that code to anyone.
-- **Another website:** the default is <https://ac.treestats.net>. For others, use
+- **Another website:** the default is <https://zefir.treestats.net>. For others, use
   `alembic account login --site ADDRESS`.
 
 Alembic keeps your login in `identity.json` in its state folder, which is `~/.local/state/Alembic` on
