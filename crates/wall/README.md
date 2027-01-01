@@ -81,7 +81,7 @@ Wall looks for a newer release on GitHub when it starts, and every six hours, th
 
 The round picture at the bottom of the server rail is who you're signed in as, for servers that let you play with an identity you already have, such as a Bluesky account. Click it to sign in in your browser. While you do, clicking it offers to cancel. After that, clicking it offers:
 
-- **Create Account…**, on any server that the [sign-in website](https://ac.treestats.net) knows. This opens **Accounts** in **Settings**, which lists yours. An account from another computer is added the same way.
+- **Create Account…**, on any server that the [sign-in website](https://zefir.treestats.net) knows. This opens **Accounts** in **Settings**, which lists yours. An account from another computer is added the same way.
 - **Sign Out**. Your accounts stay yours, but aren't listed until you sign in again.
 
 These accounts are in the sidebar with the others. Each launch gets its own login ticket from the website, without the browser.
