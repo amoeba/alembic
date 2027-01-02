@@ -101,6 +101,10 @@ impl Wizard {
             false => (false, "Screen recording isn't allowed yet".into()),
         };
         let mut lines = vec![client];
+        lines.extend(config.report.as_ref().map(|report| match report.is_good() {
+            true => (true, "Game settings checked".to_string()),
+            false => (false, "Some game settings need fixing".into()),
+        }));
         if Pane::all().contains(&Pane::Recording) {
             lines.push(recording);
         }
@@ -286,6 +290,9 @@ mod tests {
             assert_eq!(config.client().unwrap().name(), best);
         });
 
+        // The game's settings.
+        assert!(cx.debug_bounds("check-0").is_some());
+        click(cx, "next");
         if cfg!(target_os = "macos") {
             // Past the permission to record the screen.
             click(cx, "next");

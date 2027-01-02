@@ -13,6 +13,7 @@ use libalembic::community::CommunityServer;
 use libalembic::scanner::Discovery;
 use libalembic::settings::{ClientConfigType, ServerInfo};
 
+use crate::checks::Finding;
 use crate::config::Config;
 use crate::graphics::Graphics;
 use crate::text_field::{Submitted, TextField};
@@ -21,6 +22,7 @@ use crate::ui::{BAD, BORDER, CHOSEN, GOOD, HOVER, MUTED, WARNING, button, main_b
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pane {
     Client,
+    Game,
     Recording,
     Servers,
     Accounts,
@@ -30,15 +32,22 @@ impl Pane {
     /// The ones for this system. Only macOS needs permission to record the screen.
     pub fn all() -> &'static [Pane] {
         if cfg!(target_os = "macos") {
-            &[Pane::Client, Pane::Recording, Pane::Servers, Pane::Accounts]
+            &[
+                Pane::Client,
+                Pane::Game,
+                Pane::Recording,
+                Pane::Servers,
+                Pane::Accounts,
+            ]
         } else {
-            &[Pane::Client, Pane::Servers, Pane::Accounts]
+            &[Pane::Client, Pane::Game, Pane::Servers, Pane::Accounts]
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Pane::Client => "Game Client",
+            Pane::Game => "Game Settings",
             Pane::Recording => "Screen Recording",
             Pane::Servers => "Servers",
             Pane::Accounts => "Accounts",
@@ -53,6 +62,9 @@ impl Pane {
                 } else {
                     "Alembic runs the Asheron's Call client that's installed in one of your Wine prefixes."
                 }
+            }
+            Pane::Game => {
+                "Some of the game's own settings keep Alembic from showing your clients, or from running several. Nothing is changed until you click Fix."
             }
             Pane::Recording => {
                 "Alembic shows your clients by recording their windows, which macOS needs your permission for. It doesn't record anything else, and nothing is saved."
@@ -188,6 +200,7 @@ impl Panes {
         self.problem = None;
         match pane {
             Pane::Client if matches!(self.discovery, Loading::Not) => self.discover(cx),
+            Pane::Game => self.config.update(cx, |config, cx| config.look(cx)),
             Pane::Servers if matches!(self.community, Loading::Not) => self.fetch_servers(cx),
             _ => {}
         }
@@ -216,7 +229,7 @@ impl Panes {
                 }
                 true
             }
-            Pane::Recording => true,
+            Pane::Game | Pane::Recording => true,
             Pane::Servers => {
                 !typed(&[&self.server_name, &self.server_host], cx) || self.add_server(window, cx)
             }
@@ -598,6 +611,65 @@ impl Panes {
             .into_any_element()
     }
 
+    fn game_pane(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = self.config.read(cx);
+        if config.client().is_none() {
+            return vec![muted("Choose a game client first.")];
+        }
+        let Some(report) = config.report.clone() else {
+            return vec![muted("Checking the game's settings…")];
+        };
+        let (locked, fixing) = (config.running > 0, config.fixing);
+        let problem = config.fix_problem.clone();
+        let rows = report.findings.iter().enumerate().map(|(i, finding)| {
+            let &Finding { check, fixable, .. } = finding;
+            let (color, mark) = match finding.problem {
+                None => (GOOD, "✓"),
+                Some(_) => (WARNING, "!"),
+            };
+            row(("check", i), false)
+                .child(div().flex_none().w(px(12.0)).text_color(rgb(color)).child(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().child(check.title()))
+                        .children(finding.problem.clone().map(|problem| {
+                            div().text_xs().text_color(rgb(MUTED)).child(problem)
+                        })),
+                )
+                .when(fixing == Some(check), |row| row.child(note(MUTED, "Fixing…".into())))
+                .when(fixable && !locked && fixing.is_none(), |row| {
+                    row.child(button(format!("fix-{i}"), "Fix").on_click(cx.listener(
+                        move |panes, _, _, cx| {
+                            panes.config.update(cx, |config, cx| config.fix(check, cx));
+                        },
+                    )))
+                })
+        });
+        let rows = div().flex().flex_col().gap_1().children(rows);
+        let mut pane = vec![rows.into_any_element()];
+        pane.extend(problem.map(|problem| note(BAD, problem)));
+        if locked && report.findings.iter().any(|finding| finding.fixable) {
+            pane.push(muted("Close your running clients to fix these."));
+        }
+        if let Some(file) = &report.file {
+            pane.push(note(MUTED, format!("Checked {}", tilde(&file.display().to_string()))));
+        }
+        pane.push(
+            button("look-again", "Check Again")
+                .self_start()
+                .on_click(cx.listener(|panes, _, _, cx| {
+                    panes.config.update(cx, |config, cx| {
+                        config.fix_problem = None;
+                        config.look(cx);
+                    });
+                }))
+                .into_any_element(),
+        );
+        pane
+    }
+
     fn recording_pane(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let sources = self.config.read(cx).sources;
         if (sources.can_record)() {
@@ -904,6 +976,7 @@ impl Render for Panes {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.pane {
             Pane::Client => self.client_pane(cx),
+            Pane::Game => self.game_pane(cx),
             Pane::Recording => self.recording_pane(cx),
             Pane::Servers => self.servers_pane(cx),
             Pane::Accounts => self.accounts_pane(cx),

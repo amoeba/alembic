@@ -12,6 +12,7 @@ pub mod launcher;
 pub mod link;
 pub mod msg;
 pub mod rpc;
+pub mod running;
 pub mod scanner;
 pub mod settings;
 pub mod util;
