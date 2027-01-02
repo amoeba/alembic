@@ -7,6 +7,9 @@
 //! and a per-client compute pass copies it into an `xgpui-gpu-interop` slot that
 //! gpui composites as the tile. No CPU readback in the hot path.
 //!
+//! Xwayland changes a window's backing pixmap whenever it attaches a frame, so on
+//! damage we name the window's pixmap again and follow it if it changed (`follow`).
+//!
 //! Known limitation: Xwayland slows windows that are covered to about 1 frame a second, if
 //! they wait for the display's refresh. The game doesn't unless `SyncToRefresh` is on in its
 //! `UserPreferences.ini`, and then keeps its full rate behind others.
@@ -43,6 +46,9 @@ const IDLE: Duration = Duration::from_millis(16);
 /// How long we can fail to get at a window's buffer before giving up on it. It can happen
 /// for a moment, such as when the window is resized.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// How many buffers imported for a window to keep around, so one that comes back around
+/// doesn't have to be imported again.
+const REMEMBERED: usize = 8;
 /// AMD's PCI vendor ID.
 const AMD: u32 = 0x1002;
 
@@ -364,6 +370,26 @@ pub(super) fn capture_loop(
                 }
             }
         }
+        // A window can move to a different backing pixmap without resizing or being
+        // remapped: Xwayland gives it another buffer whenever it attaches a frame,
+        // and only gets the old one back once the compositor releases it. A covered
+        // window on KDE can be left unpresented, so it keeps moving on; following it
+        // keeps us from copying a buffer it no longer draws to (black on KDE).
+        if damaged && let Some(b) = bound.as_mut() {
+            match follow(&engine.device, &conn, window, b) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // A different size needs everything new, not just the source.
+                    pending_rebind = true;
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("capture follow for pid {} failed: {error:#}", tile.pid);
+                    pending_rebind = true;
+                    continue;
+                }
+            }
+        }
         let b = bound.as_mut().unwrap();
         if b.shown && engine.finished.settled(drawn, copied) {
             #[cfg(feature = "bench")]
@@ -432,6 +458,12 @@ struct Bound {
     /// The window's buffer, to wait for the GPU to finish drawing to it.
     fence: std::os::fd::OwnedFd,
     src_view: wgpu::TextureView,
+    /// The dma-buf `src_view` came from, to notice the window moving to another.
+    inode: (u64, u64),
+    /// The size of the pixmap it came from, to tell a buffer swap from a resize.
+    pixmap: (u32, u32),
+    /// Other buffers imported for this window, newest last.
+    remembered: Vec<Imported>,
     /// The `Crop` uniform: which part of the source is the window's content.
     crop: wgpu::Buffer,
     /// The window and its ancestors as of this bind, to notice when they change.
@@ -450,6 +482,12 @@ impl Bound {
     }
 }
 
+/// A window buffer imported to a texture, remembered by the dma-buf it came from.
+struct Imported {
+    inode: (u64, u64),
+    texture: wgpu::Texture,
+}
+
 /// Name the window's current backing pixmap, import it, and build an interop
 /// target sized for the wanted tile/play output.
 fn bind(
@@ -461,15 +499,8 @@ fn bind(
     // Measured before naming the pixmap: if a resize lands in between, its
     // ConfigureNotify finds a different geometry and we bind again.
     let enclosing = watch_enclosing(conn, window)?;
-    let pixmap = conn.generate_id()?;
-    conn.composite_name_window_pixmap(window, pixmap)?
-        .check()
-        .context("name window pixmap")?;
-    let shared = buffers_from_pixmap(conn, pixmap);
-    // The dma-buf fds keep the backing bo alive, so release the X pixmap XID now;
-    // otherwise every rebind (resize / play toggle) would leak a pixmap and bo.
-    let _ = conn.free_pixmap(pixmap);
-    let mut buf = shared.context(CantCapture("the X server doesn't share this window"))?;
+    let mut buf = current_pixmap(conn, window)?;
+    let inode = dma_inode(&buf.fds[0]).context("stat dma-buf")?;
     let imported = import_dmabuf(&engine.device, &buf)
         .context(CantCapture("the GPU can't read the X server's windows"))?;
     let src_view = imported.create_view(&Default::default());
@@ -517,12 +548,76 @@ fn bind(
         // They're all the same buffer, which importing it made sure of.
         fence: buf.fds.swap_remove(0),
         src_view,
+        inode,
+        pixmap: (buf.width, buf.height),
+        remembered: Vec::new(),
         crop,
         enclosing,
         slot_size: (w, h),
         playing,
         shown: false,
     })
+}
+
+/// Follow the window to the buffer it's drawing to now, if it has moved off the
+/// one `src_view` was imported from. Returns `false` if the new one is a different
+/// size, which needs a full rebind and not just another source.
+fn follow(
+    device: &wgpu::Device,
+    conn: &RustConnection,
+    window: XWindow,
+    bound: &mut Bound,
+) -> Result<bool> {
+    let mut buf = current_pixmap(conn, window)?;
+    let inode = dma_inode(&buf.fds[0]).context("stat dma-buf")?;
+    if inode != bound.inode {
+        if (buf.width, buf.height) != bound.pixmap {
+            return Ok(false);
+        }
+        let known = bound.remembered.iter().position(|i| i.inode == inode);
+        let texture = match known {
+            Some(at) => bound.remembered.swap_remove(at).texture,
+            None => import_dmabuf(device, &buf)
+                .context(CantCapture("the GPU can't read the X server's windows"))?,
+        };
+        let src_view = texture.create_view(&Default::default());
+        // Keep the one we're leaving, in case the compositor goes back to it.
+        let left = Imported { inode: bound.inode, texture: bound._imported.clone() };
+        bound.remembered.push(left);
+        if bound.remembered.len() > REMEMBERED {
+            bound.remembered.remove(0);
+        }
+        bound.inode = inode;
+        bound._imported = texture;
+        bound.src_view = src_view;
+    }
+    // They're all the same buffer, which importing it made sure of.
+    bound.fence = buf.fds.swap_remove(0);
+    Ok(true)
+}
+
+/// Name the window's current backing pixmap and hand it over as dma-bufs.
+fn current_pixmap(conn: &RustConnection, window: XWindow) -> Result<Dmabuf> {
+    let pixmap = conn.generate_id()?;
+    conn.composite_name_window_pixmap(window, pixmap)?
+        .check()
+        .context("name window pixmap")?;
+    let shared = buffers_from_pixmap(conn, pixmap);
+    // The dma-buf fds keep the backing bo alive, so release the X pixmap XID now;
+    // otherwise every name (resize / play toggle / buffer swap) would leak a pixmap
+    // and bo.
+    let _ = conn.free_pixmap(pixmap);
+    shared.context(CantCapture("the X server doesn't share this window"))
+}
+
+/// What identifies a dma-buf: the device and inode of its file. Exporting a buffer
+/// again gives the same pair; another buffer gives another.
+fn dma_inode(fd: &std::os::fd::OwnedFd) -> Option<(u64, u64)> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `fd` is open while borrowed, and `stat` is fully written by fstat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0)
+        .then_some((st.st_dev as u64, st.st_ino as u64))
 }
 
 // ---- X helpers -------------------------------------------------------------
@@ -720,15 +815,8 @@ fn import_dmabuf(device: &wgpu::Device, buf: &Dmabuf) -> Result<wgpu::Texture> {
     // a single bo (color + DCC metadata at offsets); a truly disjoint layout
     // (distinct bos) would import as garbage, so detect and reject it.
     if buf.fds.len() > 1 {
-        use std::os::unix::io::AsRawFd;
-        let inode = |fd: &std::os::unix::io::OwnedFd| -> Option<(u64, u64)> {
-            // SAFETY: `fd` is a live descriptor; `stat` is fully written by fstat.
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            (unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0)
-                .then_some((st.st_dev as u64, st.st_ino as u64))
-        };
-        let first = inode(&buf.fds[0]);
-        if first.is_none() || buf.fds.iter().any(|fd| inode(fd) != first) {
+        let first = dma_inode(&buf.fds[0]);
+        if first.is_none() || buf.fds.iter().any(|fd| dma_inode(fd) != first) {
             bail!(
                 "disjoint multi-plane dma-buf (modifier 0x{:016x}, {} planes) not supported",
                 buf.modifier,
