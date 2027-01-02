@@ -1364,10 +1364,21 @@ impl Wall {
             )
             .children(
                 self.shown_error()
-                    .map(|error| div().text_color(rgb(0xff7b72)).truncate().child(error))
+                    .map(|error| {
+                        div()
+                            .id("error")
+                            .debug_selector(|| "error".into())
+                            // The status bar cuts a long message short, so the whole of it
+                            // is in the tooltip.
+                            .tooltip(ui::tooltip(error.clone()))
+                            .text_color(rgb(0xff7b72))
+                            .truncate()
+                            .child(error)
+                    })
                     .or_else(|| {
                         self.warning.map(|warning| {
                             div()
+                                .id("warning")
                                 .debug_selector(|| "warning".into())
                                 .text_color(rgb(ui::WARNING))
                                 // All of it has to show, to say what to do.

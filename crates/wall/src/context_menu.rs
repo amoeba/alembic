@@ -104,7 +104,7 @@ impl Wall {
                 } else {
                     "Launch with Relay"
                 };
-                let pick = if self.ticked.contains(&i) {
+                let pick = if self.ticked.contains(i) {
                     "Unpick"
                 } else {
                     "Pick"
@@ -537,13 +537,13 @@ mod tests {
     fn picked_clients_share_recalls(cx: &mut TestAppContext) {
         let (wall, log, cx) = open(cx);
         let keys = wall.read_with(cx, |wall, _| {
-            [0usize, 1].map(|i| {
+            [0usize, 1, 2].map(|i| {
                 let account = &wall.accounts[i];
                 AccountKey::new(&wall.servers[account.server_index], account)
             })
         });
         wall.update(cx, |wall, cx| {
-            for (pid, key) in [7, 8].into_iter().zip(keys) {
+            for (pid, key) in [7, 8, 9].into_iter().zip(keys) {
                 wall.handle(Event::Launched(pid, key));
                 wall.handle(Event::Appeared(pid));
                 wall.handle(Event::ReportsStarted(pid, pid as usize));
@@ -563,12 +563,13 @@ mod tests {
             *log.borrow(),
             ["type 7 @lifestone", "type 8 @lifestone"]
         );
+        log.borrow_mut().clear();
 
-        // Right-clicking a client that isn't picked only recalls it.
-        wall.update(cx, |wall, _| wall.ticked.clear());
-        cx.run_until_parked();
-        press(cx, "client-7", MouseButton::Right);
-        assert!(cx.debug_bounds("menu-Recall to Lifestone").is_some());
+        // Right-clicking a client that isn't picked only recalls it, even while others are.
+        press(cx, "client-9", MouseButton::Right);
+        assert!(cx.debug_bounds("menu-Recall 2 Clients to Lifestone").is_none());
+        press(cx, "menu-Recall to Lifestone", MouseButton::Left);
+        assert_eq!(*log.borrow(), ["type 9 @lifestone"]);
     }
 
     #[gpui::test]
