@@ -139,15 +139,18 @@ pub fn show(cx: &App) {
 
 /// Quit through the wall, which asks first if any clients are connected.
 fn quit(cx: &mut App) {
-    let wall = cx
-        .windows()
-        .into_iter()
-        .find_map(|window| window.downcast::<Wall>());
-    if let Some(wall) = wall {
-        let _ = wall.update(cx, |wall, window, cx| wall.request_quit(window, cx));
-    } else {
-        cx.quit();
-    }
+    // The window this came from is busy handling the shortcut until it's done.
+    cx.defer(|cx| {
+        let wall = cx
+            .windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<Wall>());
+        if let Some(wall) = wall {
+            let _ = wall.update(cx, |wall, window, cx| wall.request_quit(window, cx));
+        } else {
+            cx.quit();
+        }
+    });
 }
 
 /// Act on the frontmost window, once it's done handling the current event.

@@ -3719,6 +3719,16 @@ mod tests {
         assert!(quits(cx));
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn command_q_asks_when_clients_are_connected(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        cx.update(|_, cx| platform::init_menu(cx));
+        cx.simulate_keystrokes("cmd-q");
+        assert!(quits(cx));
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(1)));
+    }
+
     #[gpui::test]
     fn closing_the_window_asks_when_clients_are_connected(cx: &mut TestAppContext) {
         let (wall, log, cx) = walking(cx);
