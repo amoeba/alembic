@@ -59,7 +59,7 @@ In each prefix it picks the final (2016) client over older copies, and it uses t
 
 ### The client list
 
-The sidebar lists every account on every server, plus any client that was started elsewhere. Click a running client to play it, or a stopped account to pick it for launching. To pick several, even across servers, click them with `⌘` held, or `Ctrl` on Linux and Windows. Click with `Shift` held to pick everything from the last one you clicked, except running clients. A plain click drops what was picked before. The rail down the left edge narrows the list to one server, and a green dot marks those with clients running. No client starts by itself, and you choose the character in the client.
+The sidebar lists every account on every server, plus any client that was started elsewhere. Click an account to pick it for launching; click a client's tile on the wall to play it. To pick several, even across servers, click them with `⌘` held, or `Ctrl` on Linux and Windows. Click with `Shift` held to pick everything from the last one you clicked, except accounts that are still starting. A plain click drops what was picked before. Running accounts can be picked alongside stopped ones, but only stopped ones launch. The rail down the left edge narrows the list to one server, and a green dot marks those with clients running. No client starts by itself, and you choose the character in the client.
 
 - **All, Running, Stopped** filter the list.
 - **View** groups it by server or status, or not at all. It also orders it by config, name or lowest health. Health comes from Alembic's DLL (see [below](#vitals-coordinates-and-chat)), and clients without it go last.
