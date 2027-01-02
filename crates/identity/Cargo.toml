@@ -7,6 +7,7 @@ description = "Signs players in without passwords, for Alembic's command line an
 readme.workspace = true
 repository.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
@@ -14,8 +15,8 @@ asheron-rs = "0.5.0"
 base64ct = { version = "1.8", features = ["alloc"] }
 libalembic = { path = "../libalembic" }
 rand = { workspace = true }
-serde = { version = "1.0.217", features = ["derive"] }
-serde_json = "1.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = "0.10.9"
 ureq = { version = "3", features = ["json"] }
 url = { version = "2", features = ["serde"] }

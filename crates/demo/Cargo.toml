@@ -7,7 +7,7 @@ description = "Tiny Direct3D 9 stand-in for the game client, for development"
 readme = "README.md"
 repository.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 default-run = "demo"
 
 [target.'cfg(windows)'.dependencies]
