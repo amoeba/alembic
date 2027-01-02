@@ -462,9 +462,9 @@ impl Wall {
         let tabs = self.tabs(&entries, cx);
         // Picks made in other places are still launched, so say so.
         let hidden = self
-            .ticked
-            .iter()
-            .filter(|&&i| !entries.iter().any(|e| e.account == Some(i)))
+            .picked_to_launch()
+            .into_iter()
+            .filter(|&i| !entries.iter().any(|e| e.account == Some(i)))
             .count();
         let groups = self.groups(entries);
         let empty = groups.is_empty();
@@ -536,7 +536,7 @@ impl Wall {
                         list.child(div().pt_3().px_2().text_color(rgb(MUTED)).child(text))
                     }),
             )
-            // Nothing can be picked while only running clients are listed.
+            // Nothing can be launched while only running clients are listed.
             .when(self.view.show != Show::Running, |sidebar| {
                 sidebar
                     .child(self.relay_choice(cx))
@@ -792,7 +792,7 @@ impl Wall {
     }
 
     fn entry(&self, entry: Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let ticked = entry.pid.is_none() && entry.account.is_some_and(|i| self.ticked.contains(&i));
+        let ticked = entry.account.is_some_and(|i| self.ticked.contains(&i));
         // Accounts and PIDs could otherwise share an ID.
         let id = match (entry.pid, entry.account) {
             (Some(pid), _) => ("client", pid as usize),
@@ -881,9 +881,10 @@ impl Wall {
             })
     }
 
-    /// Pick accounts like a file manager selects files. Only a plain click plays a client.
-    /// Clients can't be picked, but a range can start or end at one. `toggle` is whether the
-    /// platform's key for picking several is held, which isn't Control on macOS.
+    /// Pick accounts like a file manager selects files. Clients are played from their wall
+    /// tiles, not here. Running accounts can be picked alongside stopped ones, though only
+    /// accounts without an open client launch. `toggle` is whether the platform's key for
+    /// picking several is held, which isn't Control on macOS.
     fn click_row(&mut self, row: Row, modifiers: Modifiers, toggle: bool) {
         if modifiers.shift {
             let range = self.range_to(row);
@@ -894,8 +895,7 @@ impl Wall {
             return;
         }
         self.anchor = Some(row);
-        // As in the list, an account that's running isn't one to pick.
-        let account = row.account.filter(|_| row.pid.is_none());
+        let account = row.account;
         if toggle {
             if let Some(i) = account {
                 self.toggle_picked(i);
@@ -904,13 +904,17 @@ impl Wall {
         }
         self.ticked.clear();
         self.ticked.extend(account);
-        if row.pid.is_some() {
-            self.play(row.pid);
-        }
     }
 
-    /// The accounts to pick from the anchor to this row, leaving out any that could have a
-    /// client. If the anchor isn't listed, this row becomes it.
+    /// The config account a range includes: one that's running, or one that isn't starting.
+    /// A row started elsewhere has no account.
+    fn range_account(&self, row: Row) -> Option<usize> {
+        let i = row.account?;
+        (row.pid.is_some() || !self.may_have_client(i)).then_some(i)
+    }
+
+    /// The accounts to pick from the anchor to this row, including running accounts but
+    /// leaving out any that are only starting. If the anchor isn't listed, this row becomes it.
     fn range_to(&mut self, row: Row) -> Vec<usize> {
         let rows = self.rows();
         let find = |row: Row| {
@@ -925,15 +929,26 @@ impl Wall {
             end
         });
         let range = rows[start.min(end)..=start.max(end)].iter();
-        let stopped = range.filter(|r| r.pid.is_none()).filter_map(|r| r.account);
-        stopped.filter(|&i| !self.may_have_client(i)).collect()
+        range.filter_map(|r| self.range_account(*r)).collect()
     }
 
-    /// Pick an account to launch, or not after all.
+    /// Pick an account in the sidebar, or unpick it.
     pub fn toggle_picked(&mut self, i: usize) {
         if !self.ticked.remove(&i) {
             self.ticked.insert(i);
         }
+    }
+
+    /// The picked accounts that can be launched now, leaving out any that already have an
+    /// open client.
+    pub fn picked_to_launch(&self) -> Vec<usize> {
+        let picked = self.ticked.iter().copied();
+        picked.filter(|&i| !self.is_running(i)).collect()
+    }
+
+    /// Whether this account has a client open.
+    pub fn is_running(&self, i: usize) -> bool {
+        self.entries().iter().any(|e| e.account == Some(i) && e.pid.is_some())
     }
 
     /// Whether this account is listed as stopped. It can still be starting.
@@ -976,7 +991,7 @@ impl Wall {
     }
 
     fn launch_button(&self, hidden: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let count = self.ticked.len();
+        let count = self.picked_to_launch().len();
         div()
             .id("launch")
             .debug_selector(|| "launch".into())
@@ -1178,6 +1193,21 @@ mod tests {
             wall.handle(Event::Gone(99));
         });
 
+        // Running accounts can be picked with stopped ones, but only stopped ones launch.
+        click(cx, "account-1");
+        toggle(cx, "client-7");
+        wall.read_with(cx, |wall, _| assert_eq!(wall.ticked, [0, 1].into_iter().collect()));
+        launched.borrow_mut().clear();
+        click(cx, "launch");
+        assert_eq!(
+            *launched.borrow(),
+            [("Fake server".to_string(), "Fake 2".to_string())]
+        );
+        wall.update(cx, |wall, _| {
+            assert_eq!(wall.ticked, [0].into_iter().collect());
+            wall.launching.clear();
+        });
+
         // Nor are ones that a filter hides.
         click(cx, "account-1");
         click(cx, "show-1");
@@ -1185,7 +1215,15 @@ mod tests {
         assert!(cx.debug_bounds("launch").is_none());
         wall.read_with(cx, |wall, _| assert!(wall.ticked.is_empty()));
 
+        // Picking a running client doesn't play it. Its tile on the wall does.
         click(cx, "client-7");
+        wall.read_with(cx, |wall, _| {
+            assert_eq!(wall.playing, None);
+            assert!(wall.ticked.contains(&0));
+        });
+        assert!(!available(cx, &LaunchPicked));
+        assert!(!available(cx, &CloseClient));
+        click(cx, "tile-7");
         wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(7)));
         assert!(available(cx, &CloseClient));
     }
@@ -1380,35 +1418,38 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // The anchor stays with an account that starts, which isn't picked any more.
+        // A running account stays selectable, but one that's only starting isn't.
         click(cx, "account-2");
         let second = key(cx, 2);
         send(cx, Event::Launched(7, second));
         assert_eq!(picked(cx), [0; 0]);
         send(cx, Event::Appeared(7));
         shift(cx, "account-4");
-        assert_eq!(picked(cx), [3, 4]);
+        assert_eq!(picked(cx), [2, 3, 4]);
         // Nor is one that's about to start.
         let third = key(cx, 3);
         wall.update(cx, |wall, _| {
             wall.launching.insert(third);
         });
         shift(cx, "account-5");
-        assert_eq!(picked(cx), [4, 5]);
+        assert_eq!(picked(cx), [2, 4, 5]);
         wall.update(cx, |wall, _| wall.launching.clear());
 
-        // Only a plain click plays a client, but the others can start or end a range at it.
+        // A plain click picks a running client without playing it, and the others can still
+        // start or end a range at it.
         click(cx, "account-0");
         shift(cx, "client-7");
-        assert_eq!(picked(cx), [0, 1]);
+        assert_eq!(picked(cx), [0, 1, 2]);
         toggle(cx, "client-7");
         assert_eq!(picked(cx), [0, 1]);
+        toggle(cx, "client-7");
+        assert_eq!(picked(cx), [0, 1, 2]);
         shift(cx, "account-3");
-        assert_eq!(picked(cx), [3]);
+        assert_eq!(picked(cx), [2, 3]);
         wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
         click(cx, "client-7");
-        assert_eq!(picked(cx), [0; 0]);
-        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, Some(7)));
+        assert_eq!(picked(cx), [2]);
+        wall.read_with(cx, |wall, _| assert_eq!(wall.playing, None));
 
         // It's still the anchor once the client is gone.
         send(cx, Event::Gone(7));

@@ -312,7 +312,7 @@ struct Wall {
     keys: Vec<Option<AccountKey>>,
     /// Keys that mean the same account, or did before they signed out, say.
     merged: Vec<(AccountKey, AccountKey)>,
-    /// Indices of accounts ticked for launch.
+    /// Indices of accounts picked in the sidebar.
     ticked: HashSet<usize>,
     /// Where a range of the sidebar's rows starts: the last one clicked without Shift.
     anchor: Option<sidebar::Row>,
@@ -1065,7 +1065,8 @@ impl Wall {
     }
 
     fn launch(&mut self) {
-        let mut ticked: Vec<usize> = self.ticked.drain().collect();
+        let mut ticked = self.picked_to_launch();
+        self.ticked.retain(|i| !ticked.contains(i));
         ticked.sort();
         self.launch_accounts(ticked, self.view.launch);
     }
@@ -1205,7 +1206,7 @@ impl Wall {
                     wall.ask_to_close(pid, cx);
                 }))
             })
-            .when(!self.ticked.is_empty(), |root| {
+            .when(!self.picked_to_launch().is_empty(), |root| {
                 root.on_action(cx.listener(|wall, _: &LaunchPicked, _, cx| {
                     wall.launch();
                     cx.notify();
