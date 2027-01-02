@@ -4,10 +4,13 @@
 [package]
 name = "wall"
 version = "0.1.0"
+authors = ["Bryce Mecum <brycemecum@gmail.com>"]
 edition = "2024"
-publish = false
 description = "Prototype gpui launcher with a live wall of game clients (macOS, Linux and Windows)"
+readme = "README.md"
+repository = "https://github.com/amoeba/alembic"
 license = "MIT"
+publish = false
 
 # On macOS, `cargo xtask run` puts this in a bundle of the same name.
 [[bin]]
@@ -99,4 +102,3 @@ winresource = "0.1.34"
 
 [dev-dependencies]
 gpui = { package = "xgpui", version = "9.0.1", features = ["test-support"] }
-image = { version = "0.25", default-features = false, features = ["png"] }

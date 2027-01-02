@@ -1298,16 +1298,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctor"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
-dependencies = [
- "link-section",
- "linktime-proc-macro",
-]
-
-[[package]]
 name = "ctrlc"
 version = "3.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1484,7 +1474,6 @@ dependencies = [
  "futures",
  "image",
  "libalembic",
- "log",
  "rand 0.10.5",
  "reqwest",
  "ringbuffer",
@@ -3284,11 +3273,9 @@ name = "libalembic"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ctor",
  "directories",
  "once_cell",
  "region 4.0.2",
- "retour",
  "serde",
  "serde-xml-rs",
  "serde_json",
@@ -3296,7 +3283,6 @@ dependencies = [
  "tarpc",
  "tempfile",
  "tokio",
- "widestring",
  "windows 0.101.0",
 ]
 
@@ -3358,18 +3344,6 @@ name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
-
-[[package]]
-name = "link-section"
-version = "0.19.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
-
-[[package]]
-name = "linktime-proc-macro"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-raw-sys"
@@ -7339,12 +7313,6 @@ dependencies = [
  "static_assertions",
  "web-sys",
 ]
-
-[[package]]
-name = "widestring"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"

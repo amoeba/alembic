@@ -7,8 +7,8 @@ description = "Development tasks for Alembic, run with `cargo xtask`"
 readme.workspace = true
 repository.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { version = "4.6", features = ["derive"] }
+clap = { workspace = true }

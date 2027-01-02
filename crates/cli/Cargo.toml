@@ -7,6 +7,7 @@ description = "CLI for Alembic"
 readme.workspace = true
 repository.workspace = true
 license.workspace = true
+publish.workspace = true
 build = "build.rs"
 
 [[bin]]
@@ -15,9 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { version = "4.6", features = ["derive"] }
+clap = { workspace = true }
 comfy-table = "8.0"
 identity = { path = "../identity" }
 libalembic = { path = "../libalembic" }
-serde = { version = "1.0.217", features = ["derive"] }
-serde_json = "1.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
