@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 mod create;
+pub mod pds;
 pub mod sign_in;
 
 /// Everything we remember. It's not in the settings, as people share those, and the session is as
@@ -166,6 +167,26 @@ impl Identity {
     pub fn accounts(&self) -> impl Iterator<Item = &Account> {
         let did = self.signed_in.as_ref().map(|it| &it.did);
         self.accounts.iter().filter(move |it| Some(&it.did) == did)
+    }
+
+    /// Add accounts from a PDS recovery.
+    ///
+    /// The recovery only adds what we don't have: the servers these accounts
+    /// were tied to, the account name, and the DID they belong to. We do not
+    /// have the server's current address, so `at` stays `None` until the
+    /// first play finds it.
+    pub fn recover(&mut self, did: &str, server: &str, account: &str) -> bool {
+        let account = Account {
+            did: did.into(),
+            server: server.into(),
+            account: account.into(),
+            at: None,
+        };
+        if self.accounts.contains(&account) {
+            return false;
+        }
+        self.accounts.push(account);
+        true
     }
 }
 
@@ -379,6 +400,18 @@ mod tests {
             let error = create_account("server", name).unwrap_err().to_string();
             assert!(error.contains("account name"), "{error}");
         }
+    }
+
+    #[test]
+    fn recovered_accounts_are_added_once() {
+        let mut identity = Identity::default();
+        assert!(identity.recover("did:plc:x", "server.example.org", "me"));
+        assert!(!identity.recover("did:plc:x", "server.example.org", "me"));
+        assert!(identity.recover("did:plc:x", "server.example.org", "other"));
+        assert_eq!(identity.accounts.len(), 2);
+        let account = &identity.accounts[0];
+        assert_eq!(account.place().host, "server.example.org");
+        assert!(account.at.is_none());
     }
 
     #[test]

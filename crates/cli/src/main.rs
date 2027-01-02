@@ -120,6 +120,18 @@ enum IdentityCommands {
 
     /// Sign out. Your accounts stay yours
     Logout,
+
+    /// Keep account state on your own PDS, so it can be restored later
+    Pds {
+        /// The PDS to talk to. By default, the one your identity record names
+        url: Option<String>,
+    },
+
+    /// Stop keeping account state on your PDS. The records stay there
+    PdsForget,
+
+    /// Bring back accounts that a PDS remembers. Doesn't touch servers
+    Recover,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -609,6 +621,9 @@ fn main() -> anyhow::Result<()> {
             IdentityCommands::Create { server, name } => commands::identity::create(&server, &name),
             IdentityCommands::List => commands::identity::list(),
             IdentityCommands::Logout => commands::identity::log_out(),
+            IdentityCommands::Pds { url } => commands::identity::pds(url.as_deref()),
+            IdentityCommands::PdsForget => commands::identity::pds_forget(),
+            IdentityCommands::Recover => commands::identity::recover(),
         },
         Commands::Inject => commands::inject::inject(),
     }

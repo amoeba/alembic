@@ -68,6 +68,15 @@ fn info_plist() -> String {
     <string>AppIcon</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>net.treestats.ac</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 "#
@@ -86,5 +95,12 @@ mod tests {
                 .is_file()
         );
         assert!(info_plist().contains("<key>CFBundleIconFile</key>"));
+    }
+
+    #[test]
+    fn the_app_can_be_opened_with_the_oauth_scheme() {
+        // The OAuth callback lands at net.treestats.ac:/callback; the app
+        // must claim that scheme or the browser has nowhere to send it.
+        assert!(info_plist().contains("net.treestats.ac"));
     }
 }
