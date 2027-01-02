@@ -3021,6 +3021,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn commands_can_go_to_several_clients(cx: &mut TestAppContext) {
+        let (wall, _, cx) = walking(cx);
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let lines = typed.clone();
+        wall.update(cx, |wall, _| {
+            wall.type_line = Box::new(move |pid, line| {
+                anyhow::ensure!(pid != 4, "can't be reached");
+                lines.borrow_mut().push((pid, line));
+                Ok(())
+            });
+            for pid in [1, 2, 3, 4] {
+                wall.handle(Event::Appeared(pid));
+                wall.handle(Event::ReportsStarted(pid, pid as usize));
+            }
+            for pid in [1, 2, 3, 4] {
+                wall.handle(Event::Report(pid, Report::Status(Some(Status::default()))));
+            }
+            // Client 3 isn't in the world, and client 4 can't be reached.
+            wall.handle(Event::Report(3, Report::Status(None)));
+        });
+
+        wall.update(cx, |wall, _| {
+            assert!(wall.type_into_all(&[1, 2], "@lifestone"));
+            assert!(wall.error.is_none());
+            assert_eq!(
+                *typed.borrow(),
+                [(1, "@lifestone".to_string()), (2, "@lifestone".to_string())]
+            );
+            typed.borrow_mut().clear();
+
+            assert!(!wall.type_into_all(&[1, 2, 3, 4], "@lifestone"));
+            assert_eq!(
+                *typed.borrow(),
+                [(1, "@lifestone".to_string()), (2, "@lifestone".to_string())]
+            );
+            assert_eq!(
+                wall.error.as_deref(),
+                Some(
+                    "Couldn't send @lifestone to 2 of 4 clients: Client 3: isn't in the \
+                     world; Client 4: can't be reached"
+                )
+            );
+            typed.borrow_mut().clear();
+
+            assert!(!wall.type_into_all(&[3, 4], "@house recall"));
+            assert!(typed.borrow().is_empty());
+            assert_eq!(
+                wall.error.as_deref(),
+                Some(
+                    "Couldn't send @house recall to any of 2 clients: Client 3: isn't in \
+                     the world; Client 4: can't be reached"
+                )
+            );
+        });
+    }
+
+    #[gpui::test]
     fn losing_touch_for_a_moment_keeps_what_is_typed(cx: &mut TestAppContext) {
         let (wall, _, cx) = walking(cx);
         decorate(cx);

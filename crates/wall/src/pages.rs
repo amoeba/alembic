@@ -339,25 +339,65 @@ impl Wall {
         self.page == Page::Chat && self.playing.is_none() && self.chat.only.is_some()
     }
 
+    /// What's wrong with typing a command into a client, if anything.
+    fn command_problem(&self, pid: u32) -> Option<String> {
+        let client = self.clients.get(&pid);
+        if client.is_none_or(|client| client.links.is_empty()) {
+            Some(format!("{}: doesn't have Alembic's DLL", self.name(pid)))
+        } else if client.is_none_or(|client| client.status.is_none()) {
+            Some(format!("{}: isn't in the world", self.name(pid)))
+        } else {
+            None
+        }
+    }
+
+    /// Type a command into one client, and send it. What went wrong, if anything.
+    fn try_type(&self, pid: u32, line: &str) -> Option<String> {
+        self.command_problem(pid).or_else(|| {
+            (self.type_line)(pid, line.into())
+                .err()
+                .map(|error| format!("{}: {error:#}", self.name(pid)))
+        })
+    }
+
     /// Type a command into a client. Returns whether it could be.
     pub fn type_into(&mut self, pid: u32, line: &str) -> bool {
-        let client = self.clients.get(&pid);
-        let error = if !is_command(line) {
-            format!(
-                "Commands start with @ or /, and have up to {LONGEST_LINE} characters. \
-                 To talk to everyone nearby, use @say"
-            )
-        } else if client.is_none_or(|client| client.links.is_empty()) {
-            format!("{}: doesn't have Alembic's DLL", self.name(pid))
-        } else if client.is_none_or(|client| client.status.is_none()) {
-            format!("{}: isn't in the world", self.name(pid))
-        } else if let Err(error) = (self.type_line)(pid, line.into()) {
-            format!("{}: {error:#}", self.name(pid))
-        } else {
+        self.type_into_all(&[pid], line)
+    }
+
+    /// Type a command into each of several clients. Returns whether all of them got it.
+    /// What went wrong says how many did not, and why.
+    pub fn type_into_all(&mut self, pids: &[u32], line: &str) -> bool {
+        if !is_command(line) {
+            self.error = Some(
+                format!(
+                    "Commands start with @ or /, and have up to {LONGEST_LINE} characters. \
+                     To talk to everyone nearby, use @say"
+                )
+                .into(),
+            );
+            return false;
+        }
+        let failures: Vec<_> = pids
+            .iter()
+            .filter_map(|&pid| self.try_type(pid, line))
+            .collect();
+        if failures.is_empty() {
             self.error = None;
             return true;
+        }
+        if pids.len() == 1 {
+            self.error = Some(failures[0].clone().into());
+            return false;
+        }
+        let total = pids.len();
+        let failed = failures.len();
+        let head = if failed == total {
+            format!("Couldn't send {line} to any of {total} clients")
+        } else {
+            format!("Couldn't send {line} to {failed} of {total} clients")
         };
-        self.error = Some(error.into());
+        self.error = Some(format!("{head}: {}", failures.join("; ")).into());
         false
     }
 

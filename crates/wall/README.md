@@ -71,7 +71,7 @@ Right-click for more:
 
 - **An account that isn't running:** launch only that one, with or without the relay this once, or pick it.
 - **A group's heading, or a server on the rail:** launch or pick every account in it that isn't running. **Launch All** leaves what you've picked in other groups.
-- **A running client**, in the list or on the wall: play it, show its chat, recall its character, inject or eject the relay, or close it. Chat and recalls need the relay, and recalls need a character in the world.
+- **A running client**, in the list or on the wall: play it, show its chat, recall its character, inject or eject the relay, or close it. Chat and recalls need the relay, and recalls need a character in the world. With several running clients picked in the list, right-clicking one of them recalls all of the picked clients, and the menu says how many it will send to. The other actions there are only for the client clicked.
 
 ### New versions
 
