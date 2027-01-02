@@ -892,7 +892,10 @@ impl Wall {
                 .filter_map(|entry| entry.pid)
                 .collect();
             if picked.len() > 1 {
-                return Some(Target::Clients { clicked: pid, picked });
+                return Some(Target::Clients {
+                    clicked: pid,
+                    picked,
+                });
             }
         }
         Some(Target::Client(pid))

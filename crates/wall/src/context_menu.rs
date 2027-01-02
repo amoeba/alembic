@@ -559,15 +559,15 @@ mod tests {
         press(cx, "client-7", MouseButton::Right);
         assert!(cx.debug_bounds("menu-Recall to Lifestone").is_none());
         press(cx, "menu-Recall 2 Clients to Lifestone", MouseButton::Left);
-        assert_eq!(
-            *log.borrow(),
-            ["type 7 @lifestone", "type 8 @lifestone"]
-        );
+        assert_eq!(*log.borrow(), ["type 7 @lifestone", "type 8 @lifestone"]);
         log.borrow_mut().clear();
 
         // Right-clicking a client that isn't picked only recalls it, even while others are.
         press(cx, "client-9", MouseButton::Right);
-        assert!(cx.debug_bounds("menu-Recall 2 Clients to Lifestone").is_none());
+        assert!(
+            cx.debug_bounds("menu-Recall 2 Clients to Lifestone")
+                .is_none()
+        );
         press(cx, "menu-Recall to Lifestone", MouseButton::Left);
         assert_eq!(*log.borrow(), ["type 9 @lifestone"]);
     }
