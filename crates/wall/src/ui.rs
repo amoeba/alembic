@@ -73,6 +73,8 @@ impl Render for Tooltip {
             .border_color(rgb(BORDER))
             .bg(rgb(RAISED))
             .shadow_lg()
+            // Long tips wrap instead of running off the window.
+            .max_w(px(420.0))
             .text_xs()
             .text_color(rgb(TEXT))
             .child(self.0.clone())

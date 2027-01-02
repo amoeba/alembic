@@ -15,10 +15,17 @@ use crate::setup::Pane;
 use crate::ui::{BAD, BORDER, HOVER, MUTED};
 
 /// What was clicked.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     /// A running client, in the sidebar or on the wall.
     Client(u32),
+    /// Several running clients picked in the sidebar, when one of them is right-clicked.
+    Clients {
+        /// The client that was clicked. Actions that only make sense for one client use it.
+        clicked: u32,
+        /// Every running client that's picked, including the one clicked.
+        picked: Vec<u32>,
+    },
     /// An account that isn't running, by its index.
     Account(usize),
     /// A group or server in the sidebar.
@@ -36,11 +43,12 @@ pub struct Menu {
     groups: Vec<Vec<Item>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Action {
     Play(u32),
     Chat(u32),
-    Type(u32, &'static str),
+    /// Send a command to one or more clients.
+    Type(Vec<u32>, &'static str),
     /// Draw a part of the game, or leave it out.
     Show(u32, Part, bool),
     ToggleDll(u32),
@@ -64,57 +72,26 @@ impl Wall {
             return;
         }
         self.view_open = false;
-        self.menu = Some(Menu {
-            target,
-            at,
-            groups: self.menu_items(target, cx),
-        });
+        let groups = self.menu_items(&target, cx);
+        self.menu = Some(Menu { target, at, groups });
         cx.notify();
     }
 
     /// What can be done with it now, in groups.
-    fn menu_items(&self, target: Target, cx: &App) -> Vec<Vec<Item>> {
+    fn menu_items(&self, target: &Target, cx: &App) -> Vec<Vec<Item>> {
         match target {
-            Target::Client(pid) => {
-                let Some(client) = self.clients.get(&pid).filter(|client| client.open) else {
-                    return Vec::new();
-                };
-                let linked = !client.links.is_empty();
-                let mut groups = vec![vec![("Play".into(), Action::Play(pid))]];
-                if linked {
-                    groups[0].push(("Show Chat".into(), Action::Chat(pid)));
-                }
-                if linked && client.status.is_some() {
-                    let recall = |&(label, command): &(&str, &'static str)| {
-                        (
-                            format!("Recall to {label}").into(),
-                            Action::Type(pid, command),
-                        )
-                    };
-                    groups.push(RECALLS.iter().map(recall).collect());
-                }
-                if let Some(shown) = client.shown {
-                    let item = |part, name| {
-                        let on = !shown.get(part);
-                        let verb = if on { "Show" } else { "Hide" };
-                        (format!("{verb} {name}").into(), Action::Show(pid, part, on))
-                    };
-                    groups.push(vec![item(Part::Ui, "UI"), item(Part::World, "World")]);
-                }
-                if !client.injecting {
-                    let label = if linked {
-                        "Eject Relay"
-                    } else {
-                        "Inject Relay"
-                    };
-                    groups.push(vec![(label.into(), Action::ToggleDll(pid))]);
-                }
-                groups.push(vec![("Close Client…".into(), Action::Close(pid))]);
-                groups
+            Target::Client(pid) => self.client_menu(*pid, std::slice::from_ref(pid)),
+            Target::Clients { clicked, picked } => {
+                let open: Vec<u32> = picked
+                    .iter()
+                    .copied()
+                    .filter(|&pid| self.clients.get(&pid).is_some_and(|client| client.open))
+                    .collect();
+                self.client_menu(*clicked, &open)
             }
             Target::Account(i) => {
                 // It may have started since, or be about to.
-                if !self.is_stopped(i) || self.may_have_client(i) {
+                if !self.is_stopped(*i) || self.may_have_client(*i) {
                     return Vec::new();
                 }
                 let chosen = self.view.launch;
@@ -127,17 +104,17 @@ impl Wall {
                 } else {
                     "Launch with Relay"
                 };
-                let pick = if self.ticked.contains(&i) {
+                let pick = if self.ticked.contains(i) {
                     "Unpick"
                 } else {
                     "Pick"
                 };
                 vec![
                     vec![
-                        ("Launch".into(), Action::Launch(i, chosen)),
-                        (other_label.into(), Action::Launch(i, other)),
+                        ("Launch".into(), Action::Launch(*i, chosen)),
+                        (other_label.into(), Action::Launch(*i, other)),
                     ],
-                    vec![(pick.into(), Action::Pick(i))],
+                    vec![(pick.into(), Action::Pick(*i))],
                 ]
             }
             Target::Profile => {
@@ -154,18 +131,66 @@ impl Wall {
                 ]
             }
             Target::Batch(id) => {
-                let stopped = self.stopped_in(id);
+                let stopped = self.stopped_in(*id);
                 if stopped.is_empty() {
                     return Vec::new();
                 }
                 let all = stopped.iter().all(|i| self.ticked.contains(i));
                 let pick = if all { "Unpick All" } else { "Pick All" };
                 vec![
-                    vec![("Launch All".into(), Action::LaunchBatch(id))],
-                    vec![(pick.into(), Action::PickBatch(id, !all))],
+                    vec![("Launch All".into(), Action::LaunchBatch(*id))],
+                    vec![(pick.into(), Action::PickBatch(*id, !all))],
                 ]
             }
         }
+    }
+
+    /// What can be done with one or more clients, in groups. `picked` are the clients that
+    /// selection-wide actions, like recalling, apply to. Single-client actions use `pid`, the
+    /// client that was clicked.
+    fn client_menu(&self, pid: u32, picked: &[u32]) -> Vec<Vec<Item>> {
+        let Some(client) = self.clients.get(&pid).filter(|client| client.open) else {
+            return Vec::new();
+        };
+        let linked = !client.links.is_empty();
+        let mut groups = vec![vec![("Play".into(), Action::Play(pid))]];
+        if linked {
+            groups[0].push(("Show Chat".into(), Action::Chat(pid)));
+        }
+        let recallable = picked.iter().any(|pid| {
+            self.clients
+                .get(pid)
+                .is_some_and(|client| !client.links.is_empty() && client.status.is_some())
+        });
+        if recallable {
+            let recall = |&(label, command): &(&str, &'static str)| {
+                let text = if picked.len() > 1 {
+                    format!("Recall {} Clients to {label}", picked.len())
+                } else {
+                    format!("Recall to {label}")
+                };
+                (text.into(), Action::Type(picked.to_vec(), command))
+            };
+            groups.push(RECALLS.iter().map(recall).collect());
+        }
+        if let Some(shown) = client.shown {
+            let item = |part, name| {
+                let on = !shown.get(part);
+                let verb = if on { "Show" } else { "Hide" };
+                (format!("{verb} {name}").into(), Action::Show(pid, part, on))
+            };
+            groups.push(vec![item(Part::Ui, "UI"), item(Part::World, "World")]);
+        }
+        if !client.injecting {
+            let label = if linked {
+                "Eject Relay"
+            } else {
+                "Inject Relay"
+            };
+            groups.push(vec![(label.into(), Action::ToggleDll(pid))]);
+        }
+        groups.push(vec![("Close Client…".into(), Action::Close(pid))]);
+        groups
     }
 
     /// Do what was chosen, unless it can't be done any more.
@@ -174,41 +199,41 @@ impl Wall {
             return;
         };
         cx.notify();
-        let now = self.menu_items(menu.target, cx);
+        let now = self.menu_items(&menu.target, cx);
         if !now.iter().flatten().any(|now| now == item) {
             return;
         }
-        match item.1 {
-            Action::Play(pid) => self.play(Some(pid)),
+        match &item.1 {
+            Action::Play(pid) => self.play(Some(*pid)),
             Action::Chat(pid) => {
                 self.show(Page::Chat);
-                self.show_chat_of(Some(pid), cx);
+                self.show_chat_of(Some(*pid), cx);
             }
-            Action::Type(pid, command) => {
-                self.type_into(pid, command);
+            Action::Type(pids, command) => {
+                self.type_into_all(pids, command);
             }
             Action::Show(pid, part, on) => {
                 self.error = None;
-                self.show_part_of(pid, part, on);
+                self.show_part_of(*pid, *part, *on);
             }
-            Action::ToggleDll(pid) => self.toggle_dll(pid),
-            Action::Close(pid) => self.ask_to_close(pid, cx),
+            Action::ToggleDll(pid) => self.toggle_dll(*pid),
+            Action::Close(pid) => self.ask_to_close(*pid, cx),
             Action::Launch(i, options) => {
-                self.ticked.remove(&i);
-                self.launch_accounts(vec![i], options);
+                self.ticked.remove(i);
+                self.launch_accounts(vec![*i], *options);
             }
-            Action::Pick(i) => self.toggle_picked(i),
+            Action::Pick(i) => self.toggle_picked(*i),
             Action::LaunchBatch(id) => {
-                let stopped = self.stopped_in(id);
+                let stopped = self.stopped_in(*id);
                 self.ticked.retain(|i| !stopped.contains(i));
                 self.launch_accounts(stopped, self.view.launch);
             }
             Action::CreateAccount => cx.defer(|cx| settings::open_at(Some(Pane::Accounts), cx)),
             Action::CancelSignIn => self.config.update(cx, |config, cx| config.cancel_sign_in(cx)),
             Action::SignOut => self.config.update(cx, |config, cx| config.sign_out(cx)),
-            Action::PickBatch(id, true) => self.ticked.extend(self.stopped_in(id)),
+            Action::PickBatch(id, true) => self.ticked.extend(self.stopped_in(*id)),
             Action::PickBatch(id, false) => {
-                let stopped = self.stopped_in(id);
+                let stopped = self.stopped_in(*id);
                 self.ticked.retain(|i| !stopped.contains(i));
             }
         }
@@ -219,7 +244,8 @@ impl Wall {
         let menu = self.menu.as_ref()?;
         let at = menu.at;
         let groups = menu.groups.clone();
-        let now: Vec<Item> = self.menu_items(menu.target, cx).into_iter().flatten().collect();
+        let target = menu.target.clone();
+        let now: Vec<Item> = self.menu_items(&target, cx).into_iter().flatten().collect();
         if now.is_empty() {
             // It's gone.
             self.menu = None;
@@ -242,7 +268,7 @@ impl Wall {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .when(matches!(item.1, Action::Close(_)), |row| {
+                    .when(matches!(&item.1, Action::Close(_)), |row| {
                         row.text_color(rgb(BAD))
                     })
                     .child(label)
@@ -370,6 +396,13 @@ mod tests {
         press(cx, on, MouseButton::Right);
         press(cx, item, MouseButton::Left);
         assert!(cx.debug_bounds("context-menu").is_none());
+    }
+
+    fn click_with(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modifiers) {
+        let bounds = cx.debug_bounds(selector);
+        let at = bounds.unwrap_or_else(|| panic!("{selector} isn't shown"));
+        cx.simulate_click(at.center(), modifiers);
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -501,6 +534,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn picked_clients_share_recalls(cx: &mut TestAppContext) {
+        let (wall, log, cx) = open(cx);
+        let keys = wall.read_with(cx, |wall, _| {
+            [0usize, 1, 2].map(|i| {
+                let account = &wall.accounts[i];
+                AccountKey::new(&wall.servers[account.server_index], account)
+            })
+        });
+        wall.update(cx, |wall, cx| {
+            for (pid, key) in [7, 8, 9].into_iter().zip(keys) {
+                wall.handle(Event::Launched(pid, key));
+                wall.handle(Event::Appeared(pid));
+                wall.handle(Event::ReportsStarted(pid, pid as usize));
+                wall.handle(Event::Report(pid, Report::Status(Some(Status::default()))));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        click_with(cx, "client-7", Modifiers::default());
+        let toggle = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        click_with(cx, "client-8", toggle);
+        press(cx, "client-7", MouseButton::Right);
+        assert!(cx.debug_bounds("menu-Recall to Lifestone").is_none());
+        press(cx, "menu-Recall 2 Clients to Lifestone", MouseButton::Left);
+        assert_eq!(*log.borrow(), ["type 7 @lifestone", "type 8 @lifestone"]);
+        log.borrow_mut().clear();
+
+        // Right-clicking a client that isn't picked only recalls it, even while others are.
+        press(cx, "client-9", MouseButton::Right);
+        assert!(
+            cx.debug_bounds("menu-Recall 2 Clients to Lifestone")
+                .is_none()
+        );
+        press(cx, "menu-Recall to Lifestone", MouseButton::Left);
+        assert_eq!(*log.borrow(), ["type 9 @lifestone"]);
+    }
+
+    #[gpui::test]
     fn clients_offer_what_they_can_do(cx: &mut TestAppContext) {
         let (wall, log, cx) = open(cx);
         let handle = |cx: &mut VisualTestContext, event| {
@@ -606,7 +678,10 @@ mod tests {
             // Before it's drawn again.
             wall.handle(Event::Report(7, Report::Status(None)));
             wall.choose(
-                &("Recall to House".into(), Action::Type(7, "@house recall")),
+                &(
+                    "Recall to House".into(),
+                    Action::Type(vec![7], "@house recall"),
+                ),
                 cx,
             );
             assert!(wall.menu.is_none());

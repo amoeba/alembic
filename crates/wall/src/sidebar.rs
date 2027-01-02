@@ -816,11 +816,6 @@ impl Wall {
             _ => None,
         };
 
-        let target = match (entry.pid, entry.account) {
-            (Some(pid), _) => Some(Target::Client(pid)),
-            (None, account) => account.map(Target::Account),
-        };
-
         let row = Row {
             pid: entry.pid,
             account: entry.account,
@@ -873,12 +868,37 @@ impl Wall {
                 wall.click_row(row, modifiers, modifiers.secondary(cx));
                 cx.notify();
             }))
-            .when_some(target, |row, target| {
-                row.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |wall, event: &MouseDownEvent, _, cx| wall.open_menu(target, event.position, cx)),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |wall, event: &MouseDownEvent, _, cx| {
+                    if let Some(target) = wall.menu_target(row) {
+                        wall.open_menu(target, event.position, cx);
+                    }
+                }),
+            )
+    }
+
+    /// What right-clicking a row offers. Right-clicking one of several picked running
+    /// clients offers selection-wide actions, like recalls, for all of them.
+    fn menu_target(&self, row: Row) -> Option<Target> {
+        let Some(pid) = row.pid else {
+            return row.account.map(Target::Account);
+        };
+        if row.account.is_some_and(|i| self.ticked.contains(&i)) {
+            let picked: Vec<u32> = self
+                .entries()
+                .into_iter()
+                .filter(|entry| entry.account.is_some_and(|i| self.ticked.contains(&i)))
+                .filter_map(|entry| entry.pid)
+                .collect();
+            if picked.len() > 1 {
+                return Some(Target::Clients {
+                    clicked: pid,
+                    picked,
+                });
+            }
+        }
+        Some(Target::Client(pid))
     }
 
     /// Pick accounts like a file manager selects files. Clients are played from their wall
