@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 mod create;
+pub mod pds;
 pub mod sign_in;
 
 /// Everything we remember. It's not in the settings, as people share those, and the session is as
@@ -149,6 +150,24 @@ impl Identity {
         let accounts = self.accounts.iter();
         let same = accounts.filter(move |it| it.server == server && it.account == account);
         same.map(|it| &*it.did)
+    }
+
+    /// Add an account without touching the server, such as when recovering from the PDS.
+    /// Returns true if the identity learned about the account.
+    pub fn recover(&mut self, did: &str, server: &str, account: &str) -> bool {
+        if self.owners(server, account).any(|it| it == did) {
+            return false;
+        }
+        let account = Account {
+            did: did.into(),
+            server: server.into(),
+            account: account.into(),
+            at: None,
+        };
+        if !self.accounts.contains(&account) {
+            self.accounts.push(account);
+        }
+        true
     }
 
     /// Whoever is signed in, if this account is theirs.

@@ -3,7 +3,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 
-use anyhow::{Error, Result};
+use anyhow::{Context, Error, Result};
 use clap::Args;
 use identity::sign_in::{DEFAULT_SITE, SignIn};
 use identity::{Identity, SignedOut};
@@ -133,4 +133,89 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(quoted("Bob's $Name"), r"'Bob'\''s $Name'");
     }
+}
+
+/// Connect to a PDS, so the account state is written there as it changes.
+pub fn pds(url: &str) -> Result<()> {
+    use identity::pds::Pds;
+    println!("Getting an app password:");
+    println!("  Open your PDS's settings, find \"App passwords\", and create one.");
+    println!("  The account is what you call yourself -- often your handle, such as you@example.org.");
+    let identifier = prompt("Your identifier: ");
+    if identifier.is_empty() {
+        anyhow::bail!("Your identifier is empty");
+    }
+    let password = rpassword::prompt_password("App password: ")
+        .map_err(|error| anyhow::anyhow!("Couldn't read the app password: {error}"))?;
+    let pds = Pds::connect(url, &identifier, &password)
+        .map_err(|error| anyhow::anyhow!("Couldn't connect to {url}: {error:#}"))?;
+    println!("Connected to {} ({}).", pds.handle(), pds.did());
+    println!("Each account's state, encrypted, is now written to that PDS as it changes.");
+    println!("It is read back with 'alembic account recover'.");
+    Ok(())
+}
+
+/// Forget the PDS connection. The records stay on the PDS, private to you.
+pub fn pds_forget() -> Result<()> {
+    identity::pds::Pds::forget()?;
+    println!("Not connected to a PDS anymore. Your records stay on it.");
+    Ok(())
+}
+
+/// Rebuild the accounts from the PDS. Doesn't contact the servers.
+pub fn recover() -> Result<()> {
+    let mut pds = identity::pds::Pds::load()
+        .context("Not connected to a PDS. Use 'alembic account pds <url>' first")?;
+    let states = pds.read_all().context("Couldn't read the records from your PDS")?;
+    if states.is_empty() {
+        println!("No account state records on your PDS yet.");
+        println!("Play one or more accounts first, and they'll be written there.");
+        return Ok(());
+    }
+    let identity = Identity::load()?;
+    let signed_in = identity.signed_in().map_err(hint)?;
+    let did = signed_in.did.clone();
+    if pds.did() != did {
+        println!("Warning: connected to the PDS as {}, but signed in here as {}.", pds.handle(), did);
+        println!("Records from that PDS should be read with the account that signed in there.");
+    }
+    let mut added = 0;
+    let mut skipped = 0;
+    let mut by_server: Vec<(String, String)> = Vec::new();
+    let did_owned = did.clone();
+    identity::Identity::change(|identity| {
+        for state in states {
+            if identity.recover(&did_owned, &state.server, &state.account) {
+                added += 1;
+                by_server.push((state.server.clone(), state.account.clone()));
+            } else {
+                skipped += 1;
+            }
+        }
+    })?;
+    println!("Accounts recovered from the PDS:");
+    for (server, account) in by_server {
+        println!("  {} on {}", account, server);
+    }
+    if added == 0 && skipped == 0 {
+        println!("  nothing to add.");
+    }
+    if skipped > 0 {
+        println!("\n{skipped} were already here.");
+    }
+    Ok(())
+}
+
+fn prompt(text: &str) -> String {
+    use std::io::{BufRead, Write};
+    print!("{text}");
+    std::io::stdout().flush().ok();
+    std::io::stdin()
+        .lock()
+        .lines()
+        .next()
+        .and_then(|line| line.ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
